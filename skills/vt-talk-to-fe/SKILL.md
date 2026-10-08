@@ -1,5 +1,5 @@
 ---
-name: be-fe-api-comment
+name: vt-talk-to-fe
 description: Soạn nội dung comment Jira (tiếng Việt) để giao tiếp giữa BE và FE trong một feature. Use this skill whenever the user muốn thông báo API đã xong cho FE, cần giải thích API cung cấp những gì, viết hướng dẫn tích hợp cho FE, tạo contract/API spec để FE hiểu, comment lên Jira về API backend, hoặc mô tả request/response/error handling cho frontend. Generic, áp dụng cho mọi dự án, không gắn project cụ thể.
 ---
 

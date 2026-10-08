@@ -25,6 +25,7 @@ Nhiều flag cùng lúc: `--release --rc` = RC + release note. Flag chưa có tr
 
 - **Làm**: load tag gần nhất (hoặc version file) → check changelog sau tag → phân loại change theo SemVer → tính version mới → tạo **annotated tag** mang version mới + summary changelog → push tag → (nếu `--release`/`--note`) đăng release note → báo cáo.
 - **Không làm**: không chạy build; không sửa code; không ghi/commit file version (trừ fallback repo chưa có tag); không tạo branch mới.
+- **Tiền điều kiện**: tag đánh trên commit đã push/merge lên branch chính. Change còn uncommitted hoặc chưa có MR → skill `vt-git` (`--cm`, `--pr <branch>`) làm trước, quay lại đây sau khi merge.
 
 ## Khi nào dùng
 
