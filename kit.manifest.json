@@ -1,0 +1,126 @@
+{
+  "name": "intec-kit",
+  "version": "0.1.0",
+  "resources": [
+    {
+      "type": "skill",
+      "path": "skills/herdr",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/herdr-cook-plan",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/intec-cli",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/impeccable",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/shadcn",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/test-audit",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/vt-build",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/vt-context-improver",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/vt-fe-handoff",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/vt-git",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/vt-jira",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/vt-talk-to-fe",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    }
+  ]
+}
