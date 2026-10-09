@@ -1,0 +1,27 @@
+{
+  "name": "intec-kit",
+  "version": "0.1.0",
+  "description": "Sync a skills kit into agent harnesses (pi, omp, codex, claude) via copy + lockfile hashing",
+  "type": "module",
+  "bin": {
+    "intec": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "kit.manifest.json",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "intec": "node dist/cli.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  }
+}
