@@ -1,6 +1,7 @@
-# Template Bàn Giao Release BE → FE
+# Template Bàn Giao BE → FE
 
-Khung nội dung khi BE chuyển giao một release cho FE. Điền nội dung thật từ diff `PREV..TAG`.
+Khung nội dung khi BE chuyển giao một release (diff `PREV..TAG`) hoặc một PR/MR
+(diff `BASE...HEAD`, chế độ `--pr`). Điền nội dung thật từ diff — không chép commit message.
 Mục nào không có thay đổi thì ghi rõ "không có" — đừng bỏ mục, FE cần biết là đã kiểm tra.
 
 ---
@@ -9,6 +10,13 @@ Mục nào không có thay đổi thì ghi rõ "không có" — đừng bỏ m�
 
 **@FE** — Từ `[PREV]` lên `[TAG]` có **[N]** thay đổi FE cần biết: **[a]** thay đổi phá vỡ,
 **[b]** API mới, **[c]** thay đổi hành vi. Mình ghi rõ phần FE cần sửa ở dưới. Anh/chị xem nhé.
+
+<!-- Chế độ --pr: thay 2 block trên bằng:
+## PR `#[prId]` — Bàn giao FE `[headRef] → [baseRef]`
+
+**@FE** — PR #[prId] "[title]" có **[N]** thay đổi FE cần biết: **[a]** thay đổi phá vỡ,
+**[b]** API mới, **[c]** thay đổi hành vi. Review/implement theo phần dưới trước khi merge.
+-->
 
 ---
 
@@ -65,7 +73,7 @@ format đó vào đây — chỉ liệt kê endpoint nào là mới trong releas
 
 ### 5. Ghi chú triển khai
 
-- **Tag deploy:** `[TAG]` — [env/registry nếu có]
+- **Mốc deploy:** `[TAG]` / `PR #[prId]` ([đã merge hay cần merge trước]) — [env/registry nếu có]
 - **Migration:** [có/không; bắt buộc chạy trước khi FE test]
 - **Base URL:** `[BASE_URL]`
 - **Thứ tự triển khai:** [BE trước / FE trước / đồng thời] — chỉ ghi khi có ràng buộc thật.
