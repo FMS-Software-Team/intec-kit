@@ -3,43 +3,378 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
     <title>Taskdeck</title>
     <style>
-      :root { color-scheme: light dark; }
-      body { font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; margin: 0; padding: 24px; max-width: 900px; }
-      h1 { font-size: 18px; margin: 0 0 16px; }
-      form, .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-      input, select, button { font: inherit; padding: 6px 8px; }
-      ul { list-style: none; padding: 0; }
-      li { border: 1px solid #8884; border-radius: 8px; padding: 12px; margin-bottom: 10px; }
-      .status { font-weight: 600; }
-      .muted { opacity: .7; font-size: 13px; }
-      .ok { color: #157f3d; }
-      .bad { color: #b3261e; }
-      pre { background: #8881; padding: 8px; border-radius: 6px; overflow: auto; max-height: 240px; font-size: 12px; }
+      /* Design tokens — palette "Developer Tool / IDE": slate đậm + accent xanh lá cho run. */
+      :root {
+        --bg: #0f172a;
+        --surface: #1b2336;
+        --surface-2: #232c42;
+        --border: #2e3a52;
+        --fg: #f8fafc;
+        --muted: #94a3b8;
+        --accent: #22c55e;
+        --accent-fg: #06270f;
+        --blue: #60a5fa;
+        --amber: #fbbf24;
+        --violet: #a78bfa;
+        --teal: #2dd4bf;
+        --red: #f87171;
+        --orange: #fb923c;
+        --radius: 10px;
+        --font: "Inter", ui-sans-serif, system-ui, sans-serif;
+        --mono: ui-monospace, "SF Mono", "Cascadia Code", monospace;
+      }
+
+      * { box-sizing: border-box; }
+      [hidden] { display: none !important; }
+      body {
+        font: 14px/1.55 var(--font);
+        background: var(--bg);
+        color: var(--fg);
+        margin: 0;
+        min-height: 100vh;
+      }
+      button, input, select { font: inherit; }
+      button { cursor: pointer; }
+      :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+
+      /* ---------- Shell ---------- */
+      .topbar {
+        position: sticky; top: 0; z-index: 20;
+        display: flex; align-items: center; gap: 14px;
+        padding: 12px 20px;
+        background: color-mix(in srgb, var(--bg) 88%, transparent);
+        backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--border);
+      }
+      .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+      .brand svg { color: var(--accent); }
+      .pipeline-mini { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; }
+      .pipeline-mini .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--border); }
+      .pipeline-mini .sep { opacity: .4; }
+      .spacer { flex: 1; }
+      .who { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+      .role-chip {
+        font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+        padding: 2px 8px; border-radius: 99px;
+        background: var(--surface-2); color: var(--muted); border: 1px solid var(--border);
+      }
+      .role-chip.approver { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+
+      main { max-width: 1080px; margin: 0 auto; padding: 20px; }
+
+      /* ---------- Buttons / inputs ---------- */
+      .btn {
+        display: inline-flex; align-items: center; gap: 6px;
+        padding: 7px 14px; border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface-2); color: var(--fg);
+        font-weight: 500; font-size: 13px;
+        transition: background .18s ease, border-color .18s ease, transform .12s ease;
+      }
+      .btn:hover { background: #2b3650; border-color: #3d4a68; }
+      .btn:active { transform: translateY(1px); }
+      .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
+      .btn.primary:hover { background: #2ed573; }
+      .btn.ghost { background: transparent; }
+      .btn.danger { color: var(--red); }
+      .btn.sm { padding: 5px 10px; font-size: 12px; }
+      .btn[disabled] { opacity: .5; cursor: not-allowed; }
+      .icon-btn {
+        display: inline-flex; align-items: center; justify-content: center;
+        width: 32px; height: 32px; border-radius: 8px;
+        border: 1px solid transparent; background: transparent; color: var(--muted);
+        transition: background .18s, color .18s;
+      }
+      .icon-btn:hover { background: var(--surface-2); color: var(--fg); }
+
+      input[type="text"], input[type="password"], select, textarea {
+        background: var(--surface); color: var(--fg);
+        border: 1px solid var(--border); border-radius: 8px;
+        padding: 8px 12px; font: inherit;
+      }
+      input:focus, select:focus { border-color: var(--blue); outline: none; }
+      input::placeholder { color: var(--muted); opacity: .7; }
+
+      /* ---------- Login ---------- */
+      .login-wrap { min-height: calc(100vh - 60px); display: grid; place-items: center; padding: 24px; }
+      .login-card {
+        width: min(380px, 100%);
+        background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+        padding: 28px;
+      }
+      .login-card h1 { font-size: 18px; margin: 14px 0 4px; }
+      .login-card .sub { color: var(--muted); font-size: 13px; margin: 0 0 20px; }
+      .login-card label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 6px; text-transform: uppercase; letter-spacing: .05em; }
+      .login-card .field { margin-bottom: 14px; }
+      .login-card input { width: 100%; }
+      .login-card .btn { width: 100%; justify-content: center; margin-top: 6px; }
+      .login-logo { display: flex; align-items: center; gap: 10px; color: var(--accent); }
+      .login-error { color: var(--red); font-size: 13px; min-height: 18px; margin: 10px 0 0; }
+
+      /* ---------- Board ---------- */
+      .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
+      .toolbar h1 { font-size: 17px; margin: 0; }
+      .count { color: var(--muted); font-size: 13px; }
+      .filters { display: flex; gap: 6px; flex-wrap: wrap; }
+      .filter-chip {
+        padding: 5px 12px; border-radius: 99px; font-size: 12px; font-weight: 500;
+        border: 1px solid var(--border); background: transparent; color: var(--muted);
+        transition: all .15s;
+      }
+      .filter-chip:hover { color: var(--fg); border-color: #3d4a68; }
+      .filter-chip.active { background: var(--surface-2); color: var(--fg); border-color: #3d4a68; }
+      .refresh-note { margin-left: auto; color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 6px; }
+      .pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: pulse 3s ease-in-out infinite; }
+      @keyframes pulse { 0%,100% { opacity: .35; } 50% { opacity: 1; } }
+      @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } * { transition: none !important; } }
+
+      .board-error {
+        display: none; margin-bottom: 14px; padding: 10px 14px; border-radius: 8px;
+        background: color-mix(in srgb, var(--red) 12%, transparent);
+        border: 1px solid color-mix(in srgb, var(--red) 40%, transparent);
+        color: var(--red); font-size: 13px;
+      }
+      .board-error.show { display: block; }
+
+      ul.tasks { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+      .task-card {
+        background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+        padding: 13px 16px;
+        display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; align-items: center;
+        transition: border-color .18s, transform .12s;
+      }
+      .task-card:hover { border-color: #3d4a68; }
+      .task-title-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+      .task-title { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .task-meta { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 12px; min-width: 0; }
+      .task-meta .mono { font-family: var(--mono); font-size: 11px; }
+      .task-actions { display: flex; align-items: center; gap: 8px; grid-row: span 2; }
+
+      /* ---------- Chips & badges ---------- */
+      .chip {
+        display: inline-flex; align-items: center; gap: 6px;
+        padding: 3px 10px; border-radius: 99px;
+        font-size: 11px; font-weight: 600; letter-spacing: .02em;
+        border: 1px solid; white-space: nowrap;
+      }
+      .chip .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+      .chip.c-neutral { color: var(--muted); border-color: var(--border); background: var(--surface-2); }
+      .chip.c-blue { color: var(--blue); border-color: color-mix(in srgb, var(--blue) 40%, transparent); background: color-mix(in srgb, var(--blue) 12%, transparent); }
+      .chip.c-violet { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 40%, transparent); background: color-mix(in srgb, var(--violet) 12%, transparent); }
+      .chip.c-amber { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 40%, transparent); background: color-mix(in srgb, var(--amber) 12%, transparent); }
+      .chip.c-teal { color: var(--teal); border-color: color-mix(in srgb, var(--teal) 40%, transparent); background: color-mix(in srgb, var(--teal) 12%, transparent); }
+      .chip.c-green { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+      .chip.c-red { color: var(--red); border-color: color-mix(in srgb, var(--red) 40%, transparent); background: color-mix(in srgb, var(--red) 12%, transparent); }
+      .chip.c-orange { color: var(--orange); border-color: color-mix(in srgb, var(--orange) 40%, transparent); background: color-mix(in srgb, var(--orange) 12%, transparent); }
+      .chip.c-slate { color: var(--muted); border-color: var(--border); background: transparent; }
+
+      .route-tag { font-family: var(--mono); font-size: 11px; color: var(--muted); background: var(--surface-2); padding: 2px 8px; border-radius: 6px; }
+
+      /* ---------- Detail drawer ---------- */
+      .overlay {
+        position: fixed; inset: 0; z-index: 30;
+        background: rgb(2 6 23 / .6);
+        opacity: 0; pointer-events: none; transition: opacity .2s;
+      }
+      .overlay.open { opacity: 1; pointer-events: auto; }
+      .drawer {
+        position: fixed; top: 0; right: 0; bottom: 0; z-index: 31;
+        width: min(560px, 94vw);
+        background: var(--surface); border-left: 1px solid var(--border);
+        transform: translateX(100%); transition: transform .22s ease;
+        display: flex; flex-direction: column;
+      }
+      .drawer.open { transform: translateX(0); }
+      .drawer-head {
+        display: flex; align-items: flex-start; gap: 12px;
+        padding: 18px 20px 14px; border-bottom: 1px solid var(--border);
+      }
+      .drawer-head h2 { font-size: 16px; margin: 0 0 4px; line-height: 1.35; }
+      .drawer-head .sub { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+      .drawer-body { flex: 1; overflow-y: auto; padding: 16px 20px 28px; }
+      .drawer-section { margin-top: 20px; }
+      .drawer-section > h3 {
+        font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .07em;
+        color: var(--muted); margin: 0 0 10px;
+        display: flex; align-items: center; gap: 8px;
+      }
+      .drawer-section > h3 .n { font-weight: 500; opacity: .7; }
+
+      /* Pipeline stepper */
+      .stepper { display: flex; align-items: center; margin: 16px 0 4px; }
+      .step { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; }
+      .step .s-dot {
+        width: 22px; height: 22px; border-radius: 50%;
+        display: grid; place-items: center;
+        border: 2px solid var(--border); background: var(--surface-2); color: var(--muted);
+        font-size: 10px; font-weight: 700;
+      }
+      .step .s-label { font-size: 10px; color: var(--muted); text-align: center; white-space: nowrap; }
+      .step.done .s-dot { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
+      .step.done .s-label { color: var(--fg); }
+      .step.active .s-dot { border-color: var(--blue); background: color-mix(in srgb, var(--blue) 18%, transparent); color: var(--blue); box-shadow: 0 0 0 4px color-mix(in srgb, var(--blue) 15%, transparent); }
+      .step.active .s-label { color: var(--blue); font-weight: 600; }
+      .step.error .s-dot { border-color: var(--red); background: color-mix(in srgb, var(--red) 18%, transparent); color: var(--red); }
+      .step.error .s-label { color: var(--red); }
+      .step-link { flex: 1; height: 2px; background: var(--border); margin: 0 4px; margin-bottom: 22px; min-width: 14px; }
+      .step-link.done { background: var(--accent); }
+      .step-link.error { background: var(--red); }
+
+      /* Info grid + blocks */
+      .kv { display: grid; grid-template-columns: 110px 1fr; gap: 4px 12px; font-size: 13px; }
+      .kv dt { color: var(--muted); }
+      .kv dd { margin: 0; overflow-wrap: anywhere; }
+      .mono { font-family: var(--mono); font-size: 12px; }
+      .desc { color: var(--fg); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+      .empty { color: var(--muted); font-size: 13px; font-style: italic; margin: 0; }
+
+      .row-item {
+        display: flex; align-items: flex-start; gap: 10px;
+        padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px;
+        background: var(--bg); margin-bottom: 8px; font-size: 13px;
+      }
+      .row-item .grow { flex: 1; min-width: 0; }
+      .row-item .detail { color: var(--fg); overflow-wrap: anywhere; }
+      .row-item .meta { color: var(--muted); font-size: 11px; margin-top: 3px; }
+      .sev {
+        flex: none; font-size: 10px; font-weight: 700; text-transform: uppercase;
+        padding: 2px 7px; border-radius: 5px; letter-spacing: .04em; margin-top: 1px;
+      }
+      .sev.info { color: var(--blue); background: color-mix(in srgb, var(--blue) 14%, transparent); }
+      .sev.warn { color: var(--amber); background: color-mix(in srgb, var(--amber) 14%, transparent); }
+      .sev.blocker { color: var(--red); background: color-mix(in srgb, var(--red) 14%, transparent); }
+      .resolved { text-decoration: line-through; opacity: .55; }
+
+      .banner {
+        display: flex; align-items: center; gap: 10px;
+        padding: 11px 14px; border-radius: 8px; font-size: 13px;
+        border: 1px solid;
+      }
+      .banner.ok { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+      .banner.bad { color: var(--red); border-color: color-mix(in srgb, var(--red) 40%, transparent); background: color-mix(in srgb, var(--red) 10%, transparent); }
+      .banner .mono { font-size: 11px; }
+
+      .skeleton { color: var(--muted); font-size: 13px; padding: 24px; text-align: center; }
+
+      @media (max-width: 640px) {
+        main { padding: 14px; }
+        .pipeline-mini { display: none; }
+        .task-card { grid-template-columns: 1fr; }
+        .task-actions { grid-row: auto; margin-top: 8px; }
+        .kv { grid-template-columns: 1fr; gap: 0 0; }
+        .kv dt { margin-top: 8px; }
+      }
     </style>
   </head>
   <body>
-    <h1>Taskdeck — task orchestration</h1>
+    <header class="topbar">
+      <div class="brand">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        Taskdeck
+      </div>
+      <nav class="pipeline-mini" aria-label="Pipeline">
+        <span class="dot"></span><span>route</span><span class="sep">→</span>
+        <span class="dot"></span><span>review</span><span class="sep">→</span>
+        <span class="dot"></span><span>approve</span><span class="sep">→</span>
+        <span class="dot"></span><span>cook</span>
+      </nav>
+      <div class="spacer"></div>
+      <div class="who" id="who" hidden>
+        <span id="who-name"></span>
+        <span class="role-chip" id="who-role"></span>
+        <button class="icon-btn" id="logout" title="Đăng xuất" aria-label="Đăng xuất">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        </button>
+      </div>
+    </header>
 
-    <form id="login">
-      <input id="username" placeholder="username" autocomplete="username" required />
-      <input id="password" type="password" placeholder="password" autocomplete="current-password" required />
-      <button type="submit">Đăng nhập</button>
-    </form>
-    <p id="error" class="bad"></p>
-    <div class="row">
-      <button id="logout">Đăng xuất</button>
-      <span id="who" class="muted"></span>
-    </div>
+    <main id="main">
+      <!-- View: login -->
+      <div class="login-wrap" id="view-login" hidden>
+        <form class="login-card" id="login">
+          <div class="login-logo">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          </div>
+          <h1>Đăng nhập Taskdeck</h1>
+          <p class="sub">Pipeline điều phối task: route → review → approve → cook</p>
+          <div class="field">
+            <label for="username">Tên đăng nhập</label>
+            <input id="username" type="text" autocomplete="username" required />
+          </div>
+          <div class="field">
+            <label for="password">Mật khẩu</label>
+            <input id="password" type="password" autocomplete="current-password" required />
+          </div>
+          <button class="btn primary" type="submit">Đăng nhập</button>
+          <p class="login-error" id="login-error" role="alert"></p>
+        </form>
+      </div>
 
-    <div id="board"></div>
+      <!-- View: board -->
+      <div id="view-board" hidden>
+        <div class="toolbar">
+          <h1>Tasks</h1>
+          <span class="count" id="task-count"></span>
+          <div class="filters" id="filters" role="group" aria-label="Lọc theo nhóm trạng thái"></div>
+          <div class="refresh-note"><span class="pulse" aria-hidden="true"></span><span id="last-refresh"></span></div>
+        </div>
+        <div class="board-error" id="board-error" role="alert"></div>
+        <div id="board"></div>
+      </div>
+    </main>
+
+    <!-- Drawer: task detail -->
+    <div class="overlay" id="overlay"></div>
+    <aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+      <div class="drawer-head">
+        <div style="flex:1;min-width:0">
+          <h2 id="drawer-title"></h2>
+          <div class="sub" id="drawer-sub"></div>
+        </div>
+        <button class="icon-btn" id="drawer-close" aria-label="Đóng chi tiết">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="drawer-body" id="drawer-body"></div>
+    </aside>
 
     <script>
       // Không dùng innerHTML: mọi text đi qua textContent, nên nội dung do người/agent nhập không thể thành HTML.
-      const state = { token: localStorage.getItem("taskdeck.token") || "", username: "", role: "" };
+      const state = {
+        token: localStorage.getItem("taskdeck.token") || "",
+        username: localStorage.getItem("taskdeck.username") || "",
+        role: localStorage.getItem("taskdeck.role") || "",
+      };
       let tasks = [];
       let routes = [];
+      let activeFilter = "all";
+      let openTaskId = null;
+
+      // Nhãn + màu theo state machine 11 trạng thái (src/state.ts).
+      const STATUS = {
+        created: { label: "Created", cls: "c-slate", step: 0 },
+        routing: { label: "Routing", cls: "c-blue", step: 0 },
+        preparing: { label: "Preparing", cls: "c-violet", step: 1 },
+        reviewing: { label: "Reviewing", cls: "c-violet", step: 1 },
+        blocked: { label: "Blocked", cls: "c-amber", step: 1 },
+        awaiting_approval: { label: "Chờ duyệt", cls: "c-amber", step: 2 },
+        approved: { label: "Đã duyệt", cls: "c-teal", step: 3 },
+        running: { label: "Running", cls: "c-blue", step: 3 },
+        succeeded: { label: "Succeeded", cls: "c-green", step: 4 },
+        failed: { label: "Failed", cls: "c-red", step: 3 },
+        cancelled: { label: "Cancelled", cls: "c-slate", step: -1 },
+      };
+      const STEPS = ["Route", "Prepare", "Duyệt", "Cook", "Xong"];
+      const FILTERS = [
+        { id: "all", label: "Tất cả", match: () => true },
+        { id: "attention", label: "Cần xử lý", match: (t) => ["routing", "awaiting_approval", "blocked", "failed"].includes(t.status) },
+        { id: "running", label: "Đang chạy", match: (t) => ["created", "preparing", "reviewing", "approved", "running"].includes(t.status) },
+        { id: "done", label: "Xong", match: (t) => ["succeeded", "failed", "cancelled"].includes(t.status) },
+      ];
+      const SEV_CLS = { info: "info", warn: "warn", blocker: "blocker" };
 
       function el(tag, props, children = []) {
         const node = document.createElement(tag);
@@ -53,8 +388,48 @@
         return node;
       }
 
-      function showError(message) {
-        document.getElementById("error").textContent = message || "";
+      function icon(paths, size = 15) {
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("width", size); svg.setAttribute("height", size);
+        svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("fill", "none");
+        svg.setAttribute("stroke", "currentColor"); svg.setAttribute("stroke-width", "2");
+        svg.setAttribute("stroke-linecap", "round"); svg.setAttribute("stroke-linejoin", "round");
+        svg.setAttribute("aria-hidden", "true");
+        for (const d of paths) {
+          const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+          p.setAttribute("d", d);
+          svg.append(p);
+        }
+        return svg;
+      }
+      const ICONS = {
+        check: ["M20 6 9 17l-5-5"],
+        alert: ["M12 9v4", "M12 17h.01", "M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"],
+        x: ["M18 6 6 18", "M6 6l12 12"],
+        clock: ["M12 6v6l4 2", "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z"],
+        play: ["m6 4 14 8-14 8V4Z"],
+        file: ["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z", "M14 2v6h6"],
+      };
+
+      function statusChip(status) {
+        const meta = STATUS[status] || { label: status, cls: "c-slate" };
+        return el("span", { class: `chip ${meta.cls}` }, [el("span", { class: "dot" }), el("span", { text: meta.label })]);
+      }
+
+      function fmtTime(iso) {
+        if (!iso) return "—";
+        const d = new Date(iso);
+        return d.toLocaleString("vi-VN", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+      }
+      function shortId(id) { return id ? id.slice(0, 8) : "—"; }
+
+      function showLoginError(message) {
+        document.getElementById("login-error").textContent = message || "";
+      }
+      function showBoardError(message) {
+        const node = document.getElementById("board-error");
+        node.textContent = message || "";
+        node.classList.toggle("show", Boolean(message));
       }
 
       async function api(path, options = {}) {
@@ -69,131 +444,333 @@
         const text = await response.text();
         let payload = {};
         if (text) {
-          try {
-            payload = JSON.parse(text);
-          } catch {
-            payload = { error: text.slice(0, 200) };
-          }
+          try { payload = JSON.parse(text); }
+          catch { payload = { error: text.slice(0, 200) }; }
+        }
+        if (response.status === 401 && state.token) {
+          // Token hết hạn: đăng xuất mềm để không kẹt vòng lặp lỗi.
+          logout(false);
         }
         if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
         return payload;
       }
 
+      // ---------- Auth ----------
       document.getElementById("login").addEventListener("submit", async (event) => {
         event.preventDefault();
-        showError("");
+        showLoginError("");
+        const btn = event.target.querySelector("button[type=submit]");
+        btn.disabled = true;
         try {
-          const username = document.getElementById("username").value;
-          const password = document.getElementById("password").value;
-          const result = await api("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) });
+          const result = await api("/api/auth/login", {
+            method: "POST",
+            body: JSON.stringify({
+              username: document.getElementById("username").value,
+              password: document.getElementById("password").value,
+            }),
+          });
           state.token = result.token;
           state.username = result.username;
           state.role = result.role;
           localStorage.setItem("taskdeck.token", result.token);
+          localStorage.setItem("taskdeck.username", result.username);
+          localStorage.setItem("taskdeck.role", result.role);
           render();
           await refresh();
         } catch (error) {
-          showError(error.message);
+          showLoginError(error.message);
+        } finally {
+          btn.disabled = false;
         }
       });
 
-      document.getElementById("logout").addEventListener("click", () => {
-        state.token = "";
-        state.username = "";
-        state.role = "";
+      function logout(repaint = true) {
+        state.token = ""; state.username = ""; state.role = "";
         localStorage.removeItem("taskdeck.token");
-        tasks = [];
-        render();
-      });
+        localStorage.removeItem("taskdeck.username");
+        localStorage.removeItem("taskdeck.role");
+        tasks = []; closeDrawer();
+        if (repaint) render();
+      }
+      document.getElementById("logout").addEventListener("click", () => logout());
 
+      // ---------- Actions ----------
       async function approve(id) {
         try {
           await api(`/api/tasks/${id}/approve`, { method: "POST" });
+          showBoardError("");
         } catch (error) {
-          showError(error.message);
+          showBoardError(error.message);
         }
         await refresh();
+        if (openTaskId === id) await openDetail(id);
       }
 
       async function chooseRoute(id, route) {
         try {
           await api(`/api/tasks/${id}/route`, { method: "POST", body: JSON.stringify({ route }) });
+          showBoardError("");
         } catch (error) {
-          showError(error.message);
+          showBoardError(error.message);
         }
         await refresh();
+        if (openTaskId === id) await openDetail(id);
       }
 
+      // ---------- Data ----------
       async function refresh() {
         if (!state.token) return;
         try {
           const result = await api("/api/tasks");
           tasks = result.tasks;
           routes = result.routes;
-          showError("");
+          showBoardError("");
+          document.getElementById("last-refresh").textContent =
+            "cập nhật " + new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
         } catch (error) {
-          tasks = [];
-          showError(error.message);
+          if (!state.token) return; // vừa bị logout do 401
+          showBoardError(error.message);
         }
-        render();
+        renderBoard();
       }
 
+      // ---------- Board ----------
       function taskCard(task) {
-        const header = el("div", { class: "row" }, [
-          el("span", { class: "status", text: task.status }),
-          el("strong", { text: task.title }),
-          el("span", { class: "muted", text: task.id }),
+        const titleRow = el("div", { class: "task-title-row" }, [
+          statusChip(task.status),
+          el("span", { class: "task-title", text: task.title, title: task.title }),
         ]);
-        const meta = el("div", {
-          class: "muted",
-          text: `route: ${task.route || "—"} · last run: ${task.last_run_status || "—"}`,
-        });
-        const actions = el("div", { class: "row" });
+        const meta = el("div", { class: "task-meta" }, [
+          el("span", { class: "mono", text: shortId(task.id) }),
+          task.route ? el("span", { class: "route-tag", text: task.route }) : el("span", { text: "chưa route" }),
+          el("span", { text: `run: ${task.last_run_status || "—"}` }),
+          el("span", { text: fmtTime(task.updated_at) }),
+        ]);
 
+        const actions = el("div", { class: "task-actions" });
         if (task.status === "routing") {
-          const select = el("select", {});
-          select.append(el("option", { value: "", text: "chọn route..." }));
+          const select = el("select", { "aria-label": "Chọn route cho task" });
+          select.append(el("option", { value: "", text: "chọn route…" }));
           for (const route of routes) select.append(el("option", { value: route, text: route }));
           select.addEventListener("change", () => select.value && chooseRoute(task.id, select.value));
           actions.append(select);
         }
-        if (task.status === "awaiting_approval") {
-          actions.append(el("button", { text: "Approve", onclick: () => approve(task.id) }));
+        if (task.status === "awaiting_approval" && state.role === "approver") {
+          actions.append(el("button", {
+            class: "btn primary sm", onclick: () => approve(task.id),
+          }, [icon(ICONS.check, 13), el("span", { text: "Approve" })]));
         }
+        actions.append(el("button", {
+          class: "btn ghost sm", onclick: () => openDetail(task.id),
+        }, [el("span", { text: "Chi tiết" })]));
 
-        const detail = el("div", {});
-        actions.append(
-          el("button", {
-            text: "Xem chi tiết",
-            onclick: async () => {
-              detail.replaceChildren();
-              try {
-                detail.append(el("pre", { text: JSON.stringify(await api(`/api/tasks/${task.id}`), null, 2) }));
-              } catch (error) {
-                detail.append(el("p", { class: "bad", text: error.message }));
-              }
-            },
-          }),
-        );
-
-        return el("li", {}, [header, meta, actions, detail]);
+        return el("li", { class: "task-card" }, [titleRow, actions, meta]);
       }
 
-      function render() {
-        document.getElementById("login").style.display = state.token ? "none" : "flex";
-        document.getElementById("logout").style.display = state.token ? "inline-block" : "none";
-        document.getElementById("who").textContent = state.token ? `${state.username} (${state.role})` : "";
-
+      function renderBoard() {
         const board = document.getElementById("board");
-        if (!state.token) {
-          board.replaceChildren(el("p", { class: "muted", text: "Đăng nhập để xem task." }));
+        if (!state.token) return;
+
+        const filter = FILTERS.find((f) => f.id === activeFilter) || FILTERS[0];
+        const visible = tasks.filter(filter.match);
+        document.getElementById("task-count").textContent = `${visible.length}/${tasks.length}`;
+
+        const filtersBox = document.getElementById("filters");
+        filtersBox.replaceChildren(...FILTERS.map((f) => {
+          const n = tasks.filter(f.match).length;
+          return el("button", {
+            class: `filter-chip${f.id === activeFilter ? " active" : ""}`,
+            text: `${f.label} · ${n}`,
+            onclick: () => { activeFilter = f.id; renderBoard(); },
+          });
+        }));
+
+        if (visible.length === 0) {
+          board.replaceChildren(el("p", { class: "empty", text: tasks.length ? "Không có task nào trong nhóm này." : "Chưa có task nào." }));
           return;
         }
-        if (tasks.length === 0) {
-          board.replaceChildren(el("p", { class: "muted", text: "Chưa có task nào." }));
-          return;
+        board.replaceChildren(el("ul", { class: "tasks" }, visible.map(taskCard)));
+      }
+
+      // ---------- Detail drawer ----------
+      function stepper(status) {
+        const meta = STATUS[status] || { step: 0 };
+        const active = meta.step;
+        const box = el("div", { class: "stepper" });
+        STEPS.forEach((label, i) => {
+          const cls = status === "failed" && i === active ? "error"
+            : status === "cancelled" ? ""
+            : i < active ? "done"
+            : i === active ? (status === "succeeded" ? "done" : "active") : "";
+          box.append(el("div", { class: `step ${cls}` }, [
+            el("div", { class: "s-dot" }, [i < active || status === "succeeded" ? icon(ICONS.check, 10) : el("span", { text: String(i + 1) })]),
+            el("div", { class: "s-label", text: label }),
+          ]));
+          if (i < STEPS.length - 1) {
+            box.append(el("div", { class: `step-link ${i < active ? (status === "failed" ? "error" : "done") : ""}` }));
+          }
+        });
+        return box;
+      }
+
+      function section(title, count, children) {
+        const h = el("h3", {}, [el("span", { text: title }), count != null ? el("span", { class: "n", text: `(${count})` }) : ""]);
+        return el("div", { class: "drawer-section" }, [h, ...children]);
+      }
+
+      function kv(pairs) {
+        const dl = el("dl", { class: "kv" });
+        for (const [k, v] of pairs) dl.append(el("dt", { text: k }), el("dd", { class: "mono", text: v }));
+        return dl;
+      }
+
+      async function openDetail(id) {
+        openTaskId = id;
+        document.getElementById("overlay").classList.add("open");
+        document.getElementById("drawer").classList.add("open");
+        const body = document.getElementById("drawer-body");
+        const title = document.getElementById("drawer-title");
+        const sub = document.getElementById("drawer-sub");
+        title.textContent = "Đang tải…"; sub.textContent = "";
+        body.replaceChildren(el("p", { class: "skeleton", text: "Đang tải chi tiết task…" }));
+
+        let d;
+        try { d = await api(`/api/tasks/${id}`); }
+        catch (error) { body.replaceChildren(el("p", { class: "banner bad", text: error.message })); return; }
+        if (openTaskId !== id) return; // người dùng đã chuyển task khác
+
+        const t = d.task;
+        title.textContent = t.title;
+        sub.textContent = `${t.id} · revision ${t.revision}`;
+
+        const blocks = [];
+
+        // Hành động theo trạng thái hiện tại.
+        const actionRow = el("div", { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap" }, [statusChip(t.status)]);
+        if (t.status === "routing") {
+          const select = el("select", { "aria-label": "Chọn route cho task" });
+          select.append(el("option", { value: "", text: "chọn route…" }));
+          for (const route of routes) select.append(el("option", { value: route, text: route }));
+          select.addEventListener("change", () => select.value && chooseRoute(t.id, select.value));
+          actionRow.append(select);
         }
-        board.replaceChildren(el("ul", {}, tasks.map(taskCard)));
+        if (t.status === "awaiting_approval" && state.role === "approver") {
+          actionRow.append(el("button", { class: "btn primary", onclick: () => approve(t.id) }, [icon(ICONS.check, 14), el("span", { text: "Approve" })]));
+        }
+        if (t.status === "awaiting_approval" && state.role !== "approver") {
+          actionRow.append(el("span", { class: "empty", text: "Cần role approver để duyệt." }));
+        }
+
+        blocks.push(stepper(t.status), actionRow);
+
+        // Approval banner.
+        const appr = d.approval;
+        blocks.push(el("div", { style: "margin-top:14px" }, [
+          appr.valid
+            ? el("div", { class: "banner ok" }, [icon(ICONS.check, 15), el("span", { text: "Approval hợp lệ" }), el("span", { class: "mono", text: appr.digest.slice(0, 12) + "…" })])
+            : el("div", { class: "banner bad" }, [icon(ICONS.alert, 15), el("span", { text: `Approval chưa hợp lệ — ${appr.reason}` })]),
+        ]));
+
+        // Mô tả + meta.
+        blocks.push(section("Thông tin", null, [
+          t.description ? el("p", { class: "desc", text: t.description }) : el("p", { class: "empty", text: "Không có mô tả." }),
+          el("div", { style: "margin-top:12px" }, [kv([
+            ["Route", t.route || "—"],
+            ["Target files", (t.target_files || []).join(", ") || "—"],
+            ["Tạo lúc", fmtTime(t.created_at)],
+            ["Cập nhật", fmtTime(t.updated_at)],
+          ])]),
+        ]));
+
+        // Findings — severity nổi bật, blocker chưa resolved cản approve.
+        const findings = d.findings || [];
+        blocks.push(section("Review findings", findings.length, findings.length === 0
+          ? [el("p", { class: "empty", text: "Chưa có finding." })]
+          : findings.map((f) => el("div", { class: "row-item" }, [
+              el("span", { class: `sev ${SEV_CLS[f.severity] || "info"}`, text: f.severity }),
+              el("div", { class: "grow" }, [
+                el("div", { class: `detail${f.resolved ? " resolved" : ""}`, text: `[${f.kind}] ${f.detail}` }),
+                el("div", { class: "meta", text: f.resolved ? "đã resolved" : "chưa resolved" }),
+              ]),
+            ]))));
+
+        // Runs.
+        const runs = d.runs || [];
+        blocks.push(section("Runs", runs.length, runs.length === 0
+          ? [el("p", { class: "empty", text: "Chưa có run." })]
+          : runs.map((r) => el("div", { class: "row-item" }, [
+              statusChip(r.status),
+              el("div", { class: "grow" }, [
+                el("div", { class: "detail mono", text: `${r.engine || "engine"} · exit ${r.exit_code ?? "—"}` }),
+                el("div", { class: "meta", text: `${fmtTime(r.started_at)} → ${fmtTime(r.finished_at)}${r.diff_ref ? ` · diff ${shortId(r.diff_ref)}` : ""}` }),
+              ]),
+            ]))));
+
+        // Advice artifacts.
+        const advice = d.advice || [];
+        blocks.push(section("Advice", advice.length, advice.length === 0
+          ? [el("p", { class: "empty", text: "Chưa có advice artifact." })]
+          : advice.map((a) => el("div", { class: "row-item" }, [
+              el("div", { class: "grow" }, [
+                el("div", { class: "detail mono", text: `${a.engine || "engine"} · sha ${shortId(a.sha256)}` }),
+                el("div", { class: "meta", text: fmtTime(a.created_at) }),
+              ]),
+            ]))));
+
+        // Approvals + decisions + deps — gộp một khối "audit".
+        const audit = [];
+        for (const a of d.approvals || []) {
+          audit.push(el("div", { class: "row-item" }, [
+            el("div", { class: "grow" }, [
+              el("div", { class: "detail", text: `Approval${a.revoked_at ? " (đã thu hồi)" : ""} — ${a.route}` }),
+              el("div", { class: "meta mono", text: `${fmtTime(a.created_at)} · ${shortId(a.digest)} · by ${shortId(a.approved_by_user_id)}` }),
+            ]),
+          ]));
+        }
+        for (const dc of d.decisions || []) {
+          audit.push(el("div", { class: "row-item" }, [
+            el("div", { class: "grow" }, [
+              el("div", { class: "detail", text: `Route quyết định bởi ${dc.decided_by}${dc.guardrail_fired ? " · guardrail: " + dc.guardrail_fired : ""}` }),
+              el("div", { class: "meta", text: `${fmtTime(dc.created_at)}${dc.confidence != null ? ` · confidence ${dc.confidence}` : ""}` }),
+            ]),
+          ]));
+        }
+        for (const dep of d.dependencies || []) {
+          audit.push(el("div", { class: "row-item" }, [
+            el("div", { class: "grow" }, [
+              el("div", { class: "detail", text: `Phụ thuộc ${shortId(dep.depends_on_task_id)}` }),
+              el("div", { class: "meta", text: `trạng thái: ${dep.status}` }),
+            ]),
+          ]));
+        }
+        blocks.push(section("Audit — approvals / decisions / dependencies", audit.length,
+          audit.length === 0 ? [el("p", { class: "empty", text: "Chưa có bản ghi." })] : audit));
+
+        body.replaceChildren(...blocks);
+      }
+
+      function closeDrawer() {
+        openTaskId = null;
+        document.getElementById("overlay").classList.remove("open");
+        document.getElementById("drawer").classList.remove("open");
+      }
+      document.getElementById("drawer-close").addEventListener("click", closeDrawer);
+      document.getElementById("overlay").addEventListener("click", closeDrawer);
+      document.addEventListener("keydown", (e) => { if (e.key === "Escape" && openTaskId) closeDrawer(); });
+
+      // ---------- Top-level render ----------
+      function render() {
+        const loggedIn = Boolean(state.token);
+        document.getElementById("view-login").hidden = loggedIn;
+        document.getElementById("view-board").hidden = !loggedIn;
+        document.getElementById("who").hidden = !loggedIn;
+        if (loggedIn) {
+          document.getElementById("who-name").textContent = state.username;
+          const roleChip = document.getElementById("who-role");
+          roleChip.textContent = state.role;
+          roleChip.className = `role-chip ${state.role}`;
+        }
+        renderBoard();
       }
 
       render();
