@@ -1,0 +1,31 @@
+{
+  "name": "taskdeck",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Task orchestration pipeline (create -> route -> prepare -> review -> approve -> cook) with Postgres as source of truth",
+  "scripts": {
+    "migrate": "node --experimental-strip-types src/cli.ts migrate",
+    "start": "node --experimental-strip-types src/cli.ts serve",
+    "dev": "node --experimental-strip-types --watch src/cli.ts serve",
+    "taskdeck": "node --experimental-strip-types src/cli.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "fastify": "^5.2.1",
+    "jose": "^5.9.6",
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  },
+  "engines": {
+    "node": ">=22.6"
+  }
+}

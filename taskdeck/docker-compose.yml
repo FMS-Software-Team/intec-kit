@@ -1,0 +1,91 @@
+# Stack selfhost đầy đủ cho taskdeck:
+#   postgres  — source of truth (port 55433 host; đổi qua DB_PORT nếu xung đột)
+#   migrate   — chạy migration một lần trước khi app start
+#   app       — API + UI (:4310) + engine pi (advise/review/cook trong worktree)
+#
+# Mọi biến lấy từ .env ở repo root (copy từ .env.selfhost.example).
+# Không đổi host/port DB: 5432/55432/15432 đã bị project khác chiếm; 55433 đã verify free.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: taskdeck-postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${DB_PORT:-55433}:5432"
+    environment:
+      POSTGRES_DB: taskdeck
+      POSTGRES_USER: taskdeck
+      # Đổi qua .env khi khởi tạo; volume cũ KHÔNG áp password mới.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-taskdeck}
+    volumes:
+      - taskdeck_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskdeck -d taskdeck"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build:
+      context: .
+      args:
+        PI_VERSION: ${PI_VERSION:-1.1.0}
+    image: taskdeck:local
+    container_name: taskdeck-migrate
+    command: ["node", "--experimental-strip-types", "src/cli.ts", "migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://taskdeck:${POSTGRES_PASSWORD:-taskdeck}@postgres:5432/taskdeck
+
+  app:
+    build:
+      context: .
+      args:
+        PI_VERSION: ${PI_VERSION:-1.1.0}
+    image: taskdeck:local
+    container_name: taskdeck-app
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${APP_PORT:-4310}:4310"
+    environment:
+      HOST: 0.0.0.0
+      PORT: "4310"
+      # DSN phía trong mạng compose (postgres:5432), KHÔNG phải 127.0.0.1:55433 của host.
+      DATABASE_URL: postgresql://taskdeck:${POSTGRES_PASSWORD:-taskdeck}@postgres:5432/taskdeck
+      TASKDECK_RUNNER_DSN: postgresql://taskdeck_runner:${RUNNER_PASSWORD:-runner}@postgres:5432/taskdeck
+      TASKDECK_JWT_SECRET: ${TASKDECK_JWT_SECRET:?Set TASKDECK_JWT_SECRET in .env}
+      TASKDECK_REPO: /repo
+      TASKDECK_WORKTREES: /worktrees
+      TASKDECK_BASE_REF: ${TASKDECK_BASE_REF:-HEAD}
+      ENGINE_PROVIDER: ${ENGINE_PROVIDER:-9router}
+      ENGINE_MODEL: ${ENGINE_MODEL:-ocg/deepseek-v4.1-flash}
+      COOK_SKILL_PATH: /home/node/.pi/agent/skills/ak-cook
+      ADVISE_SKILL_PATH: /home/node/.pi/agent/skills/ak-advise
+      RUN_TIMEOUT_MS: ${RUN_TIMEOUT_MS:-1800000}
+      RUN_STALE_MS: ${RUN_STALE_MS:-2700000}
+      TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
+      JEV_ENDPOINT: ${JEV_ENDPOINT:-https://api.typesafe.ai/v1/decide}
+      JEV_DISABLED: ${JEV_DISABLED:-0}
+      JEV_HUMAN_THRESHOLD: ${JEV_HUMAN_THRESHOLD:-0.5}
+      JEV_CONFIDENT_THRESHOLD: ${JEV_CONFIDENT_THRESHOLD:-0.8}
+      JEV_SIGNAL_THRESHOLD: ${JEV_SIGNAL_THRESHOLD:-0.8}
+    volumes:
+      # Repo nguồn: PHẢI rw — `git worktree add` ghi metadata vào /repo/.git/worktrees/.
+      - ${TASKDECK_REPO:?Set TASKDECK_REPO in .env}:/repo
+      # Worktree + _logs: cần ghi. Tạo trước bằng user thường (chown sẽ đúng 1000).
+      - ${TASKDECK_WORKTREES:?Set TASKDECK_WORKTREES in .env}:/worktrees
+      # Home của pi: auth.json + skills. Không mount read-only vì pi ghi session state.
+      - ${PI_HOME:?Set PI_HOME in .env}:/home/node/.pi
+    # pi spawn process group + worktree dùng nhiều RAM; giới hạn để không kéo sập host.
+    mem_limit: 4g
+    cpus: 4
+    init: true
+
+volumes:
+  taskdeck_pgdata:

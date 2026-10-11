@@ -1,3 +1,5 @@
+> Superseded for the task-orchestration scope by docs/TASKDECK_SPEC.md; retained as design reference.
+
 # AGENTDECK: BẢNG CHECKLIST VẤN ĐỀ ĐÃ GIẢI QUYẾT & ĐỀ XUẤT MỞ RỘNG TƯƠNG LAI
 
 - **Dự án:** AgentDeck (Autonomous Agent Worker WebApp & Realtime Monitor)

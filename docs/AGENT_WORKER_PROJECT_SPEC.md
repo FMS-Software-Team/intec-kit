@@ -1,3 +1,5 @@
+> Superseded for the task-orchestration scope by docs/TASKDECK_SPEC.md; retained as design reference.
+
 # TÀI LIỆU ĐẶC TẢ KỸ THUẬT VÀ KẾ HOẠCH PHÁT TRIỂN DỰ ÁN
 # HỆ THỐNG AGENTDECK: BACKGROUND AGENT WORKER & WEB DASHBOARD MONITOR
 

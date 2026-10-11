@@ -1,3 +1,5 @@
+> Superseded for the task-orchestration scope by docs/TASKDECK_SPEC.md; retained as design reference.
+
 # TÀI LIỆU ĐẶC TẢ GIAI ĐOẠN MVP: AGENTDECK
 
 # TẬP TRUNG TỐI ĐA VÀO INFRASTRUCTURE & ORCHESTRATION PIPELINE

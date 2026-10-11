@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Taskdeck</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; margin: 0; padding: 24px; max-width: 900px; }
+      h1 { font-size: 18px; margin: 0 0 16px; }
+      form, .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+      input, select, button { font: inherit; padding: 6px 8px; }
+      ul { list-style: none; padding: 0; }
+      li { border: 1px solid #8884; border-radius: 8px; padding: 12px; margin-bottom: 10px; }
+      .status { font-weight: 600; }
+      .muted { opacity: .7; font-size: 13px; }
+      .ok { color: #157f3d; }
+      .bad { color: #b3261e; }
+      pre { background: #8881; padding: 8px; border-radius: 6px; overflow: auto; max-height: 240px; font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <h1>Taskdeck — task orchestration</h1>
+
+    <form id="login">
+      <input id="username" placeholder="username" autocomplete="username" required />
+      <input id="password" type="password" placeholder="password" autocomplete="current-password" required />
+      <button type="submit">Đăng nhập</button>
+    </form>
+    <p id="error" class="bad"></p>
+    <div class="row">
+      <button id="logout">Đăng xuất</button>
+      <span id="who" class="muted"></span>
+    </div>
+
+    <div id="board"></div>
+
+    <script>
+      // Không dùng innerHTML: mọi text đi qua textContent, nên nội dung do người/agent nhập không thể thành HTML.
+      const state = { token: localStorage.getItem("taskdeck.token") || "", username: "", role: "" };
+      let tasks = [];
+      let routes = [];
+
+      function el(tag, props, children = []) {
+        const node = document.createElement(tag);
+        for (const [key, value] of Object.entries(props || {})) {
+          if (key === "text") node.textContent = value;
+          else if (key === "class") node.className = value;
+          else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+          else node.setAttribute(key, value);
+        }
+        for (const child of children) node.append(child);
+        return node;
+      }
+
+      function showError(message) {
+        document.getElementById("error").textContent = message || "";
+      }
+
+      async function api(path, options = {}) {
+        const response = await fetch(path, {
+          ...options,
+          headers: {
+            "content-type": "application/json",
+            ...(state.token ? { authorization: `Bearer ${state.token}` } : {}),
+            ...(options.headers || {}),
+          },
+        });
+        const text = await response.text();
+        let payload = {};
+        if (text) {
+          try {
+            payload = JSON.parse(text);
+          } catch {
+            payload = { error: text.slice(0, 200) };
+          }
+        }
+        if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+        return payload;
+      }
+
+      document.getElementById("login").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        showError("");
+        try {
+          const username = document.getElementById("username").value;
+          const password = document.getElementById("password").value;
+          const result = await api("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) });
+          state.token = result.token;
+          state.username = result.username;
+          state.role = result.role;
+          localStorage.setItem("taskdeck.token", result.token);
+          render();
+          await refresh();
+        } catch (error) {
+          showError(error.message);
+        }
+      });
+
+      document.getElementById("logout").addEventListener("click", () => {
+        state.token = "";
+        state.username = "";
+        state.role = "";
+        localStorage.removeItem("taskdeck.token");
+        tasks = [];
+        render();
+      });
+
+      async function approve(id) {
+        try {
+          await api(`/api/tasks/${id}/approve`, { method: "POST" });
+        } catch (error) {
+          showError(error.message);
+        }
+        await refresh();
+      }
+
+      async function chooseRoute(id, route) {
+        try {
+          await api(`/api/tasks/${id}/route`, { method: "POST", body: JSON.stringify({ route }) });
+        } catch (error) {
+          showError(error.message);
+        }
+        await refresh();
+      }
+
+      async function refresh() {
+        if (!state.token) return;
+        try {
+          const result = await api("/api/tasks");
+          tasks = result.tasks;
+          routes = result.routes;
+          showError("");
+        } catch (error) {
+          tasks = [];
+          showError(error.message);
+        }
+        render();
+      }
+
+      function taskCard(task) {
+        const header = el("div", { class: "row" }, [
+          el("span", { class: "status", text: task.status }),
+          el("strong", { text: task.title }),
+          el("span", { class: "muted", text: task.id }),
+        ]);
+        const meta = el("div", {
+          class: "muted",
+          text: `route: ${task.route || "—"} · last run: ${task.last_run_status || "—"}`,
+        });
+        const actions = el("div", { class: "row" });
+
+        if (task.status === "routing") {
+          const select = el("select", {});
+          select.append(el("option", { value: "", text: "chọn route..." }));
+          for (const route of routes) select.append(el("option", { value: route, text: route }));
+          select.addEventListener("change", () => select.value && chooseRoute(task.id, select.value));
+          actions.append(select);
+        }
+        if (task.status === "awaiting_approval") {
+          actions.append(el("button", { text: "Approve", onclick: () => approve(task.id) }));
+        }
+
+        const detail = el("div", {});
+        actions.append(
+          el("button", {
+            text: "Xem chi tiết",
+            onclick: async () => {
+              detail.replaceChildren();
+              try {
+                detail.append(el("pre", { text: JSON.stringify(await api(`/api/tasks/${task.id}`), null, 2) }));
+              } catch (error) {
+                detail.append(el("p", { class: "bad", text: error.message }));
+              }
+            },
+          }),
+        );
+
+        return el("li", {}, [header, meta, actions, detail]);
+      }
+
+      function render() {
+        document.getElementById("login").style.display = state.token ? "none" : "flex";
+        document.getElementById("logout").style.display = state.token ? "inline-block" : "none";
+        document.getElementById("who").textContent = state.token ? `${state.username} (${state.role})` : "";
+
+        const board = document.getElementById("board");
+        if (!state.token) {
+          board.replaceChildren(el("p", { class: "muted", text: "Đăng nhập để xem task." }));
+          return;
+        }
+        if (tasks.length === 0) {
+          board.replaceChildren(el("p", { class: "muted", text: "Chưa có task nào." }));
+          return;
+        }
+        board.replaceChildren(el("ul", {}, tasks.map(taskCard)));
+      }
+
+      render();
+      refresh();
+      setInterval(refresh, 3000);
+    </script>
+  </body>
+</html>
