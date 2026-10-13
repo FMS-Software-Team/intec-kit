@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { AgentId, KitManifest, ManifestResource, ResourceType } from './types.js';
 import { ALL_AGENTS } from './agents.js';
 
-const TYPES: ResourceType[] = ['skill', 'agent', 'rule'];
+const TYPES: ResourceType[] = ['skill', 'agent', 'rule', 'extension'];
 
 
 interface RawResource {

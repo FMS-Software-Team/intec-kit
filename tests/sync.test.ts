@@ -151,4 +151,30 @@ describe('planAgent + applyPlan', () => {
     const a = makeAdapter('pi', { dirs: { skill: 'custom-skills' } });
     expect(a.targetDir('skill', home)).toBe(path.join(home, '.pi/agent/custom-skills'));
   });
+
+  it('installs an owned extension without replacing native integration and preserves local edits', () => {
+    const extensionDir = path.join(home, '.pi/agent/extensions');
+    fs.mkdirSync(extensionDir, { recursive: true });
+    const native = path.join(extensionDir, 'orca-agent-status.ts');
+    fs.writeFileSync(native, 'native integration');
+    const source = path.join(kitRoot, 'build/mailbox');
+    fs.mkdirSync(source, { recursive: true });
+    fs.writeFileSync(path.join(source, 'index.js'), 'export const version = 1;');
+    const o = opts({ manifest: manifest([{
+      type: 'extension', path: 'build/mailbox',
+      installAs: 'intec-orca-mailbox', targets: ['pi', 'omp'],
+    }]) });
+    const initial = planAgent(o);
+    applyPlan(o, initial.plan, initial.lockEntries);
+    const installed = path.join(extensionDir, 'intec-orca-mailbox/index.js');
+    expect(fs.readFileSync(installed, 'utf8')).toBe('export const version = 1;');
+    expect(fs.readFileSync(native, 'utf8')).toBe('native integration');
+    fs.writeFileSync(installed, 'local extension edit');
+    fs.writeFileSync(path.join(source, 'index.js'), 'export const version = 2;');
+    const update = planAgent(o);
+    applyPlan(o, update.plan, update.lockEntries);
+    expect(fs.readFileSync(installed, 'utf8')).toBe('local extension edit');
+    expect(fs.readFileSync(native, 'utf8')).toBe('native integration');
+    expect(planAgent(o).plan.find(p => p.type === 'extension')?.status).toBe('local-modified');
+  });
 });

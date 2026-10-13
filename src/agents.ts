@@ -12,21 +12,21 @@ interface Layout {
 const LAYOUTS: Record<AgentId, Layout> = {
   pi: {
     root: '.pi/agent',
-    dirs: { skill: 'skills', agent: 'agents', rule: 'rules' },
+    dirs: { skill: 'skills', agent: 'agents', rule: 'rules', extension: 'extensions' },
   },
   omp: {
     root: '.omp/agent',
-    dirs: { skill: 'skills', agent: 'agents', rule: 'rules' },
+    dirs: { skill: 'skills', agent: 'agents', rule: 'rules', extension: 'extensions' },
   },
   codex: {
     root: '.codex',
     // user skills live beside .system/; codex sub-agents are TOML config-registered
     // (not droppable files) and prompts are unsupported for now.
-    dirs: { skill: 'skills', agent: null, rule: null },
+    dirs: { skill: 'skills', agent: null, rule: null, extension: null },
   },
   claude: {
     root: '.claude',
-    dirs: { skill: 'skills', agent: 'agents', rule: null },
+    dirs: { skill: 'skills', agent: 'agents', rule: null, extension: null },
   },
 };
 

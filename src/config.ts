@@ -8,7 +8,7 @@ export interface IntecConfig {
   agents: Partial<Record<AgentId, AgentOverride>>;
 }
 
-const TYPES: ResourceType[] = ['skill', 'agent', 'rule'];
+const TYPES: ResourceType[] = ['skill', 'agent', 'rule', 'extension'];
 
 /** intec.config.json lives in the kit repo; absent file = defaults. */
 export function loadConfig(kitRoot: string): IntecConfig {

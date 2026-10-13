@@ -4,7 +4,7 @@ export interface ParsedArgs {
   flags: Record<string, string | boolean>;
 }
 
-const VALUE_FLAGS = new Set(['agent', 'skill']);
+const VALUE_FLAGS: Record<string, true> = { agent: true, skill: true, home: true, type: true };
 
 /** Minimal parser: `intec <cmd> [pos] [--flag | --flag=v | --flag v]`. */
 export function parseArgs(argv: string[]): ParsedArgs {
@@ -17,11 +17,17 @@ export function parseArgs(argv: string[]): ParsedArgs {
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       if (eq >= 0) {
-        flags[a.slice(2, eq)] = a.slice(eq + 1);
+        const key = a.slice(2, eq);
+        const value = a.slice(eq + 1);
+        if (VALUE_FLAGS[key] === true && !value) throw new Error(`--${key} requires a value`);
+        flags[key] = value;
       } else {
         const key = a.slice(2);
-        if (VALUE_FLAGS.has(key) && i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
-          flags[key] = argv[++i];
+        if (VALUE_FLAGS[key] === true) {
+          const value = argv[i + 1];
+          if (!value || value.startsWith('--')) throw new Error(`--${key} requires a value`);
+          flags[key] = value;
+          i++;
         } else {
           flags[key] = true;
         }

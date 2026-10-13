@@ -1,6 +1,6 @@
 export type AgentId = 'pi' | 'omp' | 'codex' | 'claude';
 
-export type ResourceType = 'skill' | 'agent' | 'rule';
+export type ResourceType = 'skill' | 'agent' | 'rule' | 'extension';
 
 export interface ManifestResource {
   type: ResourceType;

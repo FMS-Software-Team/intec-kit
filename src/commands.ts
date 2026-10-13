@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import type { AgentId, ManifestResource } from './types.js';
 import { adapters, ALL_AGENTS, makeAdapter } from './agents.js';
 import { loadManifest, saveManifest, destName } from './manifest.js';
@@ -102,11 +102,26 @@ export function status(ctx: Ctx, flags: Record<string, string | boolean>): void 
 }
 
 export function install(ctx: Ctx, flags: Record<string, string | boolean>): void {
-  const manifest = loadManifest(ctx.kitRoot);
   const opts = baseOpts(ctx, flags);
+  const manifest = opts.manifest;
+  const active = selectedAdapters(ctx, typeof flags.agent === 'string' ? flags.agent.split(',') : undefined);
+  const mailboxResource = (resource: ManifestResource): boolean =>
+    (resource.path.startsWith('build/orca-mailbox/') || resource.path === 'skills/orca-plan-coordinator')
+    && (!opts.only || opts.only.has(destName(resource)))
+    && active.some((agent) => !resource.targets || resource.targets.includes(agent.id));
+  if (manifest.resources.some(mailboxResource)) {
+    if (!opts.dryRun) execFileSync('npm', ['run', 'build:mailbox'], { cwd: ctx.kitRoot, stdio: 'inherit' });
+    for (const resource of manifest.resources) {
+      if (!mailboxResource(resource)) continue;
+      const entry = resource.type === 'extension' ? 'index.js' : 'runtime/dist/cli.js';
+      if (!fs.statSync(path.join(ctx.kitRoot, resource.path, entry), { throwIfNoEntry: false })?.isFile()) {
+        throw new Error(`mailbox assets missing for ${resource.path}; run npm run build:mailbox before installation`);
+      }
+    }
+  }
   console.log(`${manifest.name} v${manifest.version}${opts.dryRun ? ' — DRY RUN' : ''}`);
   let totalApplied = 0, totalPruned = 0, totalSkipped = 0;
-  for (const a of selectedAdapters(ctx, flags.agent && typeof flags.agent === 'string' ? flags.agent.split(',') : undefined)) {
+  for (const a of active) {
     const o = { ...opts, adapter: a };
     const { plan, lockEntries } = planAgent(o);
     printPlan(a.id, plan, !!opts.dryRun);
@@ -120,7 +135,7 @@ export function install(ctx: Ctx, flags: Record<string, string | boolean>): void
 }
 
 export function update(ctx: Ctx, flags: Record<string, string | boolean>): void {
-  if (flags['no-pull'] !== true) {
+  if (flags['no-pull'] !== true && flags['dry-run'] !== true) {
     const dirty = execSync('git status --porcelain', { cwd: ctx.kitRoot, encoding: 'utf-8' }).trim();
     if (dirty) {
       throw new Error('kit repo is dirty — commit/stash before `intec update` (or use --no-pull)');
@@ -184,7 +199,10 @@ export function newSkill(ctx: Ctx, flags: Record<string, string | boolean>, posi
   if (!name || !/^[a-z0-9][a-z0-9-]*$/.test(name)) {
     throw new Error('usage: intec new <name>  (lowercase-kebab)');
   }
-  const type = (typeof flags.type === 'string' ? flags.type : 'skill') as ManifestResource['type'];
+  const type = typeof flags.type === 'string' ? flags.type : 'skill';
+  if (type !== 'skill' && type !== 'agent' && type !== 'rule') {
+    throw new Error('intec new supports skill, agent, or rule; extensions require executable package sources');
+  }
   const dir = path.join(ctx.kitRoot, type === 'skill' ? 'skills' : type + 's', name);
   if (flags['dry-run'] === true) {
     console.log(`dry run — would create ${dir} and register in kit.manifest.json`);
