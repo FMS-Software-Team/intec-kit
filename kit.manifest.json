@@ -24,6 +24,16 @@
     },
     {
       "type": "skill",
+      "path": "skills/orca-plan-coordinator",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
       "path": "skills/intec-cli",
       "targets": [
         "pi",

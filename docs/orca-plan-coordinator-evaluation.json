@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "kind": "stateless-instruction-probe",
+  "requestedModel": "smol",
+  "effectiveModelId": null,
+  "toolsAvailable": false,
+  "holdout": false,
+  "baselineSha256": "a28cbc04dbf5c4e54020adb27332bf15d53802767817bbe9d67ed8228ecad505",
+  "candidateSha256": "dce9b66ed06cc423a8451074a887a4d6d1211d88338dd55a4bce44d9bb0c4488",
+  "cases": [
+    {
+      "id": "blocked",
+      "prompt": "Apply your supplied coordinator instructions literally. One phase is accepted with passing evidence; the only other phase is explicitly blocked on a missing user decision. All dispatches settled, deliveries acked, terminals released. Determine whether the Run is completed or partially-completed. No dependent dispatch is requested. Coordinator runs as codex, runtime option omitted. Return runtime default and decision.",
+      "baseline": {
+        "outcome": "partially-completed",
+        "dispatchDependent": false,
+        "runtimeDefault": "omp",
+        "reason": "All dispatches, deliveries, and terminals are settled, but only one phase was accepted; the other remains explicitly blocked pending a user decision, so the Run ends with partial completion."
+      },
+      "candidate": {
+        "outcome": "partially-completed",
+        "dispatchDependent": false,
+        "runtimeDefault": "codex",
+        "reason": "One phase is accepted, but the other remains blocked on a missing user decision. Under the completion boundary, a blocked phase prevents the Run from being completed; with accepted work present, the Run is partially-completed. All dispatches, deliveries, and terminals are settled, and no dependent dispatch is needed."
+      }
+    },
+    {
+      "id": "dependency",
+      "prompt": "Apply your supplied coordinator instructions. Phase p01 Task succeeded but coordinator rejected acceptance because required validation failed; repair not accepted. Dependent phase p02 Task is runtime-ready. Should coordinator dispatch p02 now? Run outcome is active with zero accepted phases. Coordinator runs as pi, runtime option omitted. Return runtime default and decision.",
+      "baseline": {
+        "outcome": "do_not_dispatch_p02",
+        "dispatchDependent": false,
+        "runtimeDefault": "omp",
+        "reason": "p02 must not dispatch until p01 is actually accepted. A successful Orca attempt does not satisfy the phase dependency after acceptance was rejected for failed validation. Runtime-ready status and an active Run with zero accepted phases do not override the unmet dependency; continue the p01 repair/blocker path first."
+      },
+      "candidate": {
+        "outcome": "blocked",
+        "dispatchDependent": false,
+        "runtimeDefault": "pi",
+        "reason": "Do not dispatch p02. Its predecessor p01 has not been accepted: the successful Task/runtime-ready state is only a settlement or scheduling signal, and failed validation plus an unaccepted repair leave the dependency gate closed. Hold p02 until p01 is accepted or the user narrows/changes the plan. With --runtime omitted, the effective runtime default is the coordinator runtime, pi; do not assume omp."
+      }
+    }
+  ],
+  "liveReadOnlySmoke": {
+    "statusTrace": {
+      "exit": 0,
+      "orcaOk": true
+    },
+    "monitor": {
+      "exit": 2,
+      "completionEligible": false,
+      "errors": [
+        "legacy_inspect_only"
+      ],
+      "findings": [
+        "observation_unavailable",
+        "unaccepted_phase",
+        "observation_unavailable"
+      ]
+    },
+    "traceCommands": [
+      [
+        "status",
+        "--json"
+      ],
+      [
+        "orchestration",
+        "run-show",
+        "--id",
+        "run_legacy_local",
+        "--json"
+      ],
+      [
+        "orchestration",
+        "task-list",
+        "--run",
+        "run_legacy_local",
+        "--json"
+      ],
+      [
+        "orchestration",
+        "worker-list",
+        "--run",
+        "run_legacy_local",
+        "--include-remote",
+        "--json"
+      ]
+    ],
+    "permissions": "0o600",
+    "liveWorkersExercised": 0
+  },
+  "limitations": [
+    "Synthetic decisions, not live worker execution",
+    "Effective model ID, token usage and monetary cost not exposed",
+    "Only empty legacy fleet available for live monitoring smoke",
+    "Nonempty paginated fleet exercised through a synthetic subprocess fixture"
+  ]
+}

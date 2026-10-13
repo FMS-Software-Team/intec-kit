@@ -14,6 +14,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
+    "test:orca-workflow": "python3 skills/orca-plan-coordinator/scripts/orca_workflow.py harness",
     "intec": "node dist/cli.js"
   },
   "engines": {
