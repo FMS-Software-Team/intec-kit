@@ -33,6 +33,18 @@
       ]
     },
     {
+      "type": "extension",
+      "path": "build/orca-mailbox/pi",
+      "installAs": "intec-orca-mailbox",
+      "targets": ["pi"]
+    },
+    {
+      "type": "extension",
+      "path": "build/orca-mailbox/omp",
+      "installAs": "intec-orca-mailbox",
+      "targets": ["omp"]
+    },
+    {
       "type": "skill",
       "path": "skills/intec-cli",
       "targets": [

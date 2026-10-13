@@ -12,9 +12,11 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && npm run build:mailbox",
     "test": "vitest run",
     "test:orca-workflow": "python3 skills/orca-plan-coordinator/scripts/orca_workflow.py harness",
+    "build:mailbox": "tsc -p packages/orca-mailbox/tsconfig.json && node packages/orca-mailbox/scripts/stage.mjs",
+    "mailbox": "node packages/orca-mailbox/dist/cli.js",
     "intec": "node dist/cli.js"
   },
   "engines": {
