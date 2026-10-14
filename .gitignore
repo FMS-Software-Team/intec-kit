@@ -3,3 +3,5 @@ dist/
 *.log
 build/
 skills/orca-plan-coordinator/runtime/
+__pycache__/
+*.pyc
