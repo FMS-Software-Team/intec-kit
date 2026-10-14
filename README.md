@@ -31,12 +31,12 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 | `intec status` | bảng trạng thái per-agent: `applied` / `outdated` / `missing` / `local-modified` / `extra` |
 | `intec install` | copy kit vào từng agent + ghi `.intec-lock.json` vào harness root |
 | `intec update` | `git pull --ff-only` repo kit rồi install (fail sớm nếu repo dirty) |
-| `intec remove <name>` | gỡ khỏi manifest + xoá bản cài trên agent (chỉ khi hash khớp lockfile); `--delete-source` xoá luôn thư mục trong kit |
+| `intec remove <name>` | gỡ khỏi manifest + xoá bản cài trên **mọi** agent detect được (chỉ khi hash khớp lockfile); match theo `installAs`/basename hoặc `path` — một `installAs` dùng chung nhiều variant (vd `intec-orca-mailbox` trên pi+omp) gỡ hết các entry khớp; `--delete-source` xoá luôn thư mục trong kit |
 | `intec new <name>` | scaffold skill mới (SKILL.md + frontmatter) và đăng ký vào manifest |
 
 ## Flags
 
-`--agent pi,omp,codex,claude` · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (test)
+`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove)
 
 ## Manifest
 
@@ -54,7 +54,7 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 
 - `targets` vắng mặt = apply cho mọi agent.
 - `installAs` đổi tên thư mục đích (dùng khi agent cần tên khác source).
-- Resource `agent`/`rule` hiện chỉ map được vào harness có thư mục tương ứng (pi, omp; claude chỉ `agents/`); codex hiện chỉ hỗ trợ `skill` (sub-agent codex đăng ký qua TOML config, không phải file drop).
+- Resource `agent`/`rule` hiện chỉ map được vào harness có thư mục tương ứng (pi, omp; claude chỉ `agents/`); codex hiện chỉ hỗ trợ `skill` (sub-agent codex đăng ký qua TOML config, không phải file drop). Resource `extension` chỉ map vào pi/omp (`extensions/`); với codex/claude nó bị skip "unsupported", không phải lỗi.
 
 ## Semantics quan trọng
 
@@ -62,6 +62,8 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 - `status`/`install` so 3 hash: kit source ↔ lockfile ↔ disk. `local-modified` (disk ≠ cả hai) được **giữ nguyên**, chỉ `--force` mới ghi đè — và bảo vệ này bền qua nhiều lần install.
 - Resource biến mất khỏi manifest nhưng còn trong lockfile → prune khỏi agent ở lần apply kế (trừ khi local-modified → kept + warn).
 - Agent không cài trên máy → skip êm, không lỗi.
+- `remove` luôn ghi manifest global trước rồi mới prune trên từng agent; không có chế độ gỡ một-agent (đó là lý do `--agent` bị từ chối).
+
 
 ## Override per-máy — `intec.config.json`
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import os from 'node:os';
-import { parseArgs, csvFlag } from './args.js';
+import { parseArgs } from './args.js';
 import { resolveKitRoot } from './paths.js';
 import * as commands from './commands.js';
 

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { execFileSync, execSync } from 'node:child_process';
 import type { AgentId, ManifestResource } from './types.js';
 import { adapters, ALL_AGENTS, makeAdapter } from './agents.js';
+import { csvFlag } from './args.js';
 import { loadManifest, saveManifest, destName } from './manifest.js';
 import { loadConfig } from './config.js';
 import { planAgent, applyPlan, type ApplyOptions, type Planned } from './sync.js';
@@ -93,7 +94,7 @@ export function list(ctx: Ctx): void {
 export function status(ctx: Ctx, flags: Record<string, string | boolean>): void {
   const manifest = loadManifest(ctx.kitRoot);
   const opts = baseOpts(ctx, flags);
-  for (const a of selectedAdapters(ctx, flags.agent && typeof flags.agent === 'string' ? flags.agent.split(',') : undefined)) {
+  for (const a of selectedAdapters(ctx, csvFlag(flags.agent))) {
     const { plan } = planAgent({ ...opts, manifest, adapter: a });
     printPlan(a.id, plan, true);
     const lock = path.join(a.lockDir(ctx.home), LOCKFILE_NAME);
@@ -149,23 +150,21 @@ export function update(ctx: Ctx, flags: Record<string, string | boolean>): void 
 export function remove(ctx: Ctx, flags: Record<string, string | boolean>, positional: string[]): void {
   const name = positional[0];
   if (!name) throw new Error('usage: intec remove <name>');
+  if (flags.agent !== undefined) throw new Error('remove changes the global manifest; --agent is not supported');
   const manifest = loadManifest(ctx.kitRoot);
-  const i = manifest.resources.findIndex((r) => destName(r) === name || r.path === name);
-  if (i < 0) throw new Error(`"${name}" not in manifest`);
-  const res = manifest.resources[i];
+  const removed = manifest.resources.filter((r) => destName(r) === name || r.path === name);
+  if (removed.length === 0) throw new Error(`"${name}" not in manifest`);
   const dryRun = flags['dry-run'] === true;
-  console.log(`removing ${res.type} ${destName(res)} (${res.path})${dryRun ? ' — DRY RUN' : ''}`);
-
-  // Update manifest first so apply treats it as desired-state removal.
-  manifest.resources.splice(i, 1);
+  console.log(`removing ${name}: ${removed.length} manifest resource(s)${dryRun ? ' — DRY RUN' : ''}`);
+  manifest.resources = manifest.resources.filter((r) => !removed.includes(r));
   if (!dryRun) saveManifest(ctx.kitRoot, manifest);
-
-  const opts = baseOpts(ctx, flags);
+  const opts = { ...baseOpts(ctx, flags), manifest };
+  const names = new Set(removed.map(destName));
   for (const a of selectedAdapters(ctx, undefined)) {
-    const o = { ...opts, adapter: a, only: new Set([destName(res)]) };
+    const o = { ...opts, adapter: a, only: names };
     const { plan, lockEntries } = planAgent(o);
     for (const p of plan) {
-      if (p.dest === destName(res)) {
+      if (names.has(p.dest)) {
         console.log(`  ${a.id}: ${p.status} ${p.destPath || '(unsupported)'} ${p.note ?? ''}`);
       }
     }
