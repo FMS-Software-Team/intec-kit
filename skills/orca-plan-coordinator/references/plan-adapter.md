@@ -33,6 +33,19 @@ Stop before dispatch when a phase lacks enough information to state its target,
 change, ownership, and observable acceptance. Ask for the missing plan decision
 or route back to `ak-plan`; worker improvisation is not plan execution.
 
+## Execution requirements inventory
+
+`execution-requirements.json` sits beside `plan.md` and feeds the mandatory
+execution preflight (see `coordinator-runbook.md`). The inventory must be
+sourced: `schemaVersion: 1`, `inventoryComplete: true`, and a `tools` array
+where every entry declares `id`, `kind` (`executable`, `file`,
+`package-script`, or `service`), `required`, a `source` naming where the
+requirement was declared, and an optional `runtime` restricting it to one
+runtime. Include only what the plan, phase files, or repository instructions
+explicitly require — an empty `tools` array is a valid complete inventory.
+The coordinator never invents entries; when the file is absent or incomplete
+the preflight reports `unknown` and the plan owner authors it.
+
 ## Phase inventory
 
 Create one record per incomplete phase:
@@ -81,9 +94,25 @@ Build a self-contained Task spec for each phase with:
 - **Observable acceptance:** exact tests, build/lint/type checks, artifacts, and
   success criteria from the phase.
 
-Tell the worker to invoke the installed `ak-cook` workflow for that phase, to
-read coordinator follow-ups at natural checkpoints, and to send the lifecycle
-report required by Orca's injected preamble. Explicitly forbid the worker
-from staging files, committing, or editing shared plan files — those
-mutations belong to the coordinator. Do not include hand-written Orca
-lifecycle flags; the live preamble is their authority.
+Tell the worker to invoke the installed `ak-cook` workflow for that phase,
+and give it the absolute path of its private binding JSON inside the run
+directory. That binding — written from the Dispatch's native preamble and
+receipt facts — authorizes the shared mailbox:
+
+- Pi and OMP workers ask the coordinator with `orca_mailbox_ask` and resume a
+  durable pending question with `orca_mailbox_resume` on its exact native
+  message ID; the binding loads from `--orca-mailbox-context`, the
+  `orca_mailbox_bind` tool, or `INTEC_ORCA_MAILBOX_CONTEXT`.
+- Codex and claude workers use the bundled
+  `node SKILL_DIR/runtime/dist/cli.js <command> --context <binding>` for the
+  same operations, running `recover` explicitly after an interrupted call.
+- A timed-out or interrupted `ask` leaves the question durable and
+  unanswered — never an approval. `orca_mailbox_status` reports the recorded
+  pending question; `unknown` means unproven, not failed.
+
+Workers also read coordinator follow-ups delivered through the same mailbox.
+Worker completion, heartbeat, and release signals remain the literal Orca
+CLI commands the live preamble prescribes — mailbox tools never replace
+them. Explicitly forbid the worker from staging files, committing, or editing
+shared plan files — those mutations belong to the coordinator. Do not include
+hand-written Orca lifecycle flags; the live preamble is their authority.

@@ -65,6 +65,17 @@ const behavior = (name, fallback) => {
   return spec;
 };
 
+// Read-only probe commands have no mutation receipt; error/fenced/blocked
+// modes surface as an ok:false envelope with the scenario's code verbatim.
+const probeFail = (spec) => {
+  if (spec.mode === 'fenced' || spec.mode === 'error' || spec.mode === 'blocked') {
+    const code = spec.code ?? (spec.mode === 'fenced' ? 'consumer_fenced' : spec.mode === 'blocked' ? 'invalid_argument' : 'runtime_timeout');
+    fail(code, spec.message ?? `fixture ${code}`);
+    return true;
+  }
+  return false;
+};
+
 const runMutation = async (name, okResult, resolvedSpec) => {
   const spec = resolvedSpec ?? behavior(name, { mode: 'ok' });
   const mode = spec.mode ?? 'ok';
@@ -101,6 +112,7 @@ const main = async () => {
       const spec = behavior('status', { mode: 'ok' });
       if (spec.mode === 'garbage') { process.stdout.write('??\n'); process.exit(0); }
       if (spec.mode === 'crash') { process.stderr.write('down\n'); process.exit(3); }
+      if (probeFail(spec)) return;
       const result = { runtime: { state: 'ready', reachable: true, runtimeId: 'rt-fixture' } };
       if (scenario.callerSessionId !== null && scenario.callerSessionId !== undefined) {
         result.caller = { orcaSessionId: scenario.callerSessionId };
@@ -109,16 +121,22 @@ const main = async () => {
       return;
     }
     case 'orchestration run-show': {
+      const spec = behavior('runShow', { mode: 'ok' });
+      if (probeFail(spec)) return;
       const run = scenario.runs?.[flags.id];
       if (!run) { fail('run_not_found', `Run ${flags.id} was not found.`); return; }
       emit({ run });
       return;
     }
     case 'orchestration run-current': {
+      const spec = behavior('runCurrent', { mode: 'ok' });
+      if (probeFail(spec)) return;
       emit({ run: scenario.currentRunId ? { id: scenario.currentRunId } : null });
       return;
     }
     case 'orchestration dispatch-show': {
+      const spec = behavior('dispatchShow', { mode: 'ok' });
+      if (probeFail(spec)) return;
       emit({ dispatch: scenario.dispatches?.[flags.task] ?? null });
       return;
     }
@@ -156,6 +174,13 @@ const main = async () => {
       }
       if (spec.mode === 'empty' || spec.mode === 'pending') {
         emit({ deliveryId: null, messages: [], count: 0, timedOut: !!flags.wait, cancelled: false, connectionLost: false, mutation: { requestId: `req_check_${nextSeq('checkr')}` } });
+        return;
+      }
+      if (spec.result !== undefined) {
+        // Verbatim receipt body: models deviant wire shapes (shapeless
+        // receipts, wrong acknowledged IDs, conflicting fields). If the spec
+        // lacks `messages` the receipt is intentionally not a faithful batch.
+        emit({ mutation: { requestId: `req_check_${nextSeq('checkr')}` }, ...spec.result });
         return;
       }
       if (spec.mode !== 'ok') {

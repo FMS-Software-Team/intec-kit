@@ -25,6 +25,7 @@ commit, a planned session handoff, and any uncertain operation.
 - Plan: <absolute path>
 - Orca Run: <run id>
 - Coordinator context: <workspace and terminal when known>
+- Mailbox binding: <coordinator binding JSON path inside this directory>
 - Updated: <timestamp>
 
 ## Authorization
@@ -71,20 +72,24 @@ Recovery is reconciliation, not replay:
 4. Inspect Git status, diff, and recorded commits; Git owns workspace results.
 5. Compare those sources with the checkpoint. Correct stale checkpoint rows,
    but never rewrite plan, Orca, or Git facts to match the note.
-6. Process replayed Deliveries idempotently before acknowledging them. Resume a
-   pending worker question by its existing identity rather than creating one.
-7. Continue only the literal safe next action supported by current evidence.
+6. Reconcile the bound mailbox before effects: run `orca_mailbox_recover`
+   (`recover --context ...` on the bundled CLI). `recovery_incomplete` is not
+   a retry signal — an op without a proven native request ID needs manual
+   reconciliation. Re-handle replayed Deliveries idempotently by message ID
+   before acknowledging them, and resume a pending worker or coordinator
+   question by its existing native message ID rather than creating one.
+   Re-bind the coordinator session first when the binding file or session
+   pointer was lost.
 
 ## Unknown and partial operations
 
 If a mutation response was lost, inspect its request identity through the live
-Orca recovery contract before retrying. An absent receipt is not proof the
+Orca recovery contract before retrying — the mailbox does this through
+`recover` and native `request-show`. An absent receipt is not proof the
 mutation never happened; inspect affected Tasks, Dispatches, and terminals.
-
-Treat lost contact, null observations, stale status, unchanged output, timeout,
-and terminal silence as `unverifiable`. Preserve work and keep inspecting or
-waiting. Stop, abandon, retry, or release only with the positive evidence and
-exact action authorized by the current Orca guide.
+While a mailbox mutation stays unresolved it blocks new mutations: run
+`recover`, keep `receive`/`status` as the read channels, and resume a
+durable question by its exact message ID — never re-ask it.
 
 If context is about to compact, finish the current atomic read/write, write the
 checkpoint, and leave the Run active. On the next context, run the recovery

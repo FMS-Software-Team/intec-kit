@@ -105,18 +105,20 @@ export function status(ctx: Ctx, flags: Record<string, string | boolean>): void 
 export function install(ctx: Ctx, flags: Record<string, string | boolean>): void {
   const opts = baseOpts(ctx, flags);
   const manifest = opts.manifest;
-  const active = selectedAdapters(ctx, typeof flags.agent === 'string' ? flags.agent.split(',') : undefined);
+  const active = selectedAdapters(ctx, csvFlag(flags.agent));
   const mailboxResource = (resource: ManifestResource): boolean =>
     (resource.path.startsWith('build/orca-mailbox/') || resource.path === 'skills/orca-plan-coordinator')
     && (!opts.only || opts.only.has(destName(resource)))
     && active.some((agent) => !resource.targets || resource.targets.includes(agent.id));
   if (manifest.resources.some(mailboxResource)) {
     if (!opts.dryRun) execFileSync('npm', ['run', 'build:mailbox'], { cwd: ctx.kitRoot, stdio: 'inherit' });
+    if (opts.dryRun) console.log('DRY RUN: would build mailbox assets; preview uses current assets and does not prove readiness');
     for (const resource of manifest.resources) {
       if (!mailboxResource(resource)) continue;
       const entry = resource.type === 'extension' ? 'index.js' : 'runtime/dist/cli.js';
       if (!fs.statSync(path.join(ctx.kitRoot, resource.path, entry), { throwIfNoEntry: false })?.isFile()) {
-        throw new Error(`mailbox assets missing for ${resource.path}; run npm run build:mailbox before installation`);
+        if (!opts.dryRun) throw new Error(`mailbox assets missing for ${resource.path}; run npm run build:mailbox before installation`);
+        console.log(`DRY RUN: unbuilt mailbox asset ${resource.path}/${entry}`);
       }
     }
   }
@@ -173,14 +175,16 @@ export function remove(ctx: Ctx, flags: Record<string, string | boolean>, positi
   }
 
   // --delete-source also removes the kit-side directory.
-  const srcDir = path.join(ctx.kitRoot, res.path);
-  if (flags['delete-source'] === true) {
-    if (!dryRun && fs.existsSync(srcDir)) fs.rmSync(srcDir, { recursive: true, force: true });
-    console.log(`  source ${dryRun ? 'would delete' : 'deleted'}: ${srcDir}`);
-  } else {
-    console.log(`  source kept: ${srcDir} (--delete-source to remove)`);
+  for (const resource of removed) {
+    const srcDir = path.join(ctx.kitRoot, resource.path);
+    if (flags['delete-source'] === true) {
+      if (!dryRun && fs.existsSync(srcDir)) fs.rmSync(srcDir, { recursive: true, force: true });
+      console.log(`  source ${dryRun ? 'would delete' : 'deleted'}: ${srcDir}`);
+    } else {
+      console.log(`  source kept: ${srcDir} (--delete-source to remove)`);
+    }
   }
-  console.log(dryRun ? 'dry run — nothing changed' : `removed ${destName(res)}`);
+  console.log(dryRun ? 'dry run — nothing changed' : `removed ${name}`);
 }
 
 const SKILL_TEMPLATE = `---

@@ -2,7 +2,7 @@
 // handlers through a minimal fake ExtensionAPI. Only the harness surface is
 // faked; binding persistence is real (temp state dir), and fail-closed paths
 // run the real adapter gating code up to the native boundary they cannot cross.
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -126,6 +126,9 @@ case "$1" in
         ;;
       dispatch-show)
         printf '%s' '{"ok":true,"result":{"dispatch":{"id":"disp-1","run_id":"run-1","status":"dispatched","contract_version":1,"assignee_handle":"term-worker","assignee_orca_session_id":"sess-native"}},"_meta":{"runtimeId":"rt-stub"}}'
+        ;;
+      check)
+        printf '%s' '{"ok":true,"result":{"deliveryId":null,"messages":[],"count":0,"timedOut":false,"mutation":{"requestId":"req-check-1"}},"_meta":{"runtimeId":"rt-stub"}}'
         ;;
       request-show)
         printf '%s' '{"ok":true,"result":{"state":"absent"},"_meta":{"runtimeId":"rt-stub"}}'
@@ -426,6 +429,23 @@ describe('binding lifecycle with a stubbed Orca CLI at the process boundary', ()
     const status = await callTool(api, 'orca_mailbox_status', {}, ctx);
     expect(status.status).toBe('ok');
     expect((status as { receipt?: { core?: { runId?: string } } }).receipt?.core?.runId).toBe('run-1');
+  });
+
+  it('reports unreadable durable state as unknown rather than healthy local status', async () => {
+    const api = fakeApi();
+    api.flags.set(FLAG_STATE, stateDir);
+    registerOrcaMailboxAdapter(api, PI_HOOKS);
+    const ctx = fakeCtx('sess-corrupt');
+    const bound = await callTool(api, 'orca_mailbox_bind', { context: bindingPath }, ctx);
+    expect(bound.status).toBe('ok');
+    const empty = await callTool(api, 'orca_mailbox_receive', {}, ctx);
+    expect(empty.status).toBe('pending');
+    const actor = readdirSync(stateDir, { withFileTypes: true }).find((entry) => entry.isDirectory() && entry.name.startsWith('actor-'));
+    expect(actor).toBeDefined();
+    writeFileSync(join(stateDir, actor!.name, 'state.json'), 'invalid JSON');
+    const status = await callTool(api, 'orca_mailbox_status', {}, ctx);
+    expect(status.status).toBe('unknown');
+    expect(status.error?.code).toBe('state_corrupt');
   });
 
   it('enforces worker-only ask against a coordinator binding before any mailbox op', async () => {

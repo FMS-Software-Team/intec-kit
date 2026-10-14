@@ -11,11 +11,11 @@ status: todo
 
 ## Requirements
 
-- [ ] Sourced explicit inventory, incomplete inventory reported unknown.
-- [ ] Required missing/unknown blocks; unrelated runtime requirements ignored.
-- [ ] Executable, resource, project script and read-only service checks.
-- [ ] Installed/capability/context/smoke evidence levels remain distinct.
-- [ ] CLI uses the same mailbox/recovery core and works without a harness.
+- [x] Sourced explicit inventory, incomplete inventory reported unknown.
+- [x] Required missing/unknown blocks; unrelated runtime requirements ignored.
+- [x] Executable, resource, project script and read-only service checks.
+- [x] Installed/capability/context/smoke evidence levels remain distinct.
+- [x] CLI uses the same mailbox/recovery core and works without a harness.
 
 ## Implementation
 

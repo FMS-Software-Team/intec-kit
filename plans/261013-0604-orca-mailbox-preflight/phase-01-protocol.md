@@ -11,10 +11,10 @@ status: todo
 
 ## Requirements
 
-- [ ] Native identity verification and safe no-shell CLI transport.
-- [ ] Durable question/receipt pointers and same-ID resume.
-- [ ] Unknown mutations block blind retry; fenced actor stops.
-- [ ] Whole Delivery acknowledgment requires every message handled.
+- [x] Native identity verification and safe no-shell CLI transport.
+- [x] Durable question/receipt pointers and same-ID resume.
+- [x] Unknown mutations block blind retry; fenced actor stops.
+- [x] Whole Delivery acknowledgment requires every message handled.
 
 ## Implementation
 

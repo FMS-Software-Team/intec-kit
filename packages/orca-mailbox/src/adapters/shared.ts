@@ -171,7 +171,12 @@ const TOOLS: Record<MailboxToolId, ToolSpec> = {
     description: 'Read durable pointer info (binding role/run, recorded pending op, last delivery). No message payloads, tokens, or capabilities.',
     role: 'any',
     localReadOnly: true,
-    run: async (m) => ({ status: 'ok', receipt: { core: await m.status() } }),
+    run: async (m) => {
+      const core = m.status();
+      return typeof core.storeError === 'string'
+        ? { status: 'unknown', error: { code: 'state_corrupt', message: core.storeError }, receipt: { core } }
+        : { status: 'ok', receipt: { core } };
+    },
     parameters: obj({}),
   },
   orca_plan_preflight: {
@@ -296,7 +301,7 @@ function readPointer(path: string, runtime: RuntimeKind, sessionId: string): Ses
 
 function writePointer(stateDir: string, pointer: SessionPointer): string {
   const path = pointerPath(stateDir, pointer.runtime, pointer.sessionId);
-  mkdirSync(join(stateDir, SESSIONS_DIR), { recursive: true });
+  mkdirSync(join(stateDir, SESSIONS_DIR), { recursive: true, mode: 0o700 });
   const tmp = `${path}.tmp-${process.pid}`;
   writeFileSync(tmp, `${JSON.stringify(pointer, null, 2)}\n`, { mode: 0o600 });
   renameSync(tmp, path);
@@ -308,8 +313,8 @@ function readBinding(contextPath: string): Binding {
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(contextPath, 'utf8'));
-  } catch (error) {
-    throw new ToolParamError(`binding context is not valid JSON: ${messageOf(error)}`);
+  } catch {
+    throw new ToolParamError(`binding context is not valid JSON: ${contextPath}`);
   }
   return validateBinding(parsed);
 }

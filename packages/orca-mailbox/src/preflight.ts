@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { createRequire } from 'node:module';
 import { runCommand, resolveExecutable } from './process.js';
 import type {
   DependencyCheck,
@@ -50,7 +49,33 @@ const MIN_NODE_MAJOR = 20;
 const MIN_PYTHON = [3, 10] as const;
 
 /** Bounded, non-mutating argv allowlist for declared executable probes. */
-const EXECUTABLE_PROBES = ['--version', '--help'] as const;
+const EXECUTABLE_PROBES: Readonly<Record<string, true>> = { '--version': true, '--help': true };
+const DEPENDENCY_PACKAGE_NAME = /^(?:@[a-z0-9_-][a-z0-9_.-]*\/)?[a-z0-9_-][a-z0-9_.-]*$/i;
+
+// OMP's compiled-Bun host misresolves some bare packages. Resolve Node/npm
+// dependencies in the required Node runtime, without importing package code.
+const NODE_DEPENDENCY_PROBE = `
+import { createRequire } from 'node:module';
+import { accessSync, constants, statSync } from 'node:fs';
+const require = createRequire(process.argv[1]);
+const dependencies = JSON.parse(process.argv[2]);
+const rows = dependencies.map((dep) => {
+  let entry;
+  try {
+    entry = require.resolve(dep);
+  } catch {
+    return { dep, status: 'resolve_failed' };
+  }
+  try {
+    accessSync(entry, constants.R_OK);
+    if (!statSync(entry).isFile()) return { dep, status: 'entry_unreadable' };
+    return { dep, status: 'ready' };
+  } catch {
+    return { dep, status: 'entry_unreadable' };
+  }
+});
+process.stdout.write(JSON.stringify(rows));
+`;
 
 /** Native orchestration commands the mailbox core relies on. */
 const REQUIRED_ORCA_COMMANDS = [
@@ -165,8 +190,8 @@ function validateTool(raw: unknown, index: number): ToolRequirement | string {
   switch (tool.kind) {
     case 'executable': {
       if (!isNonEmptyString(raw.executable)) return `${at} (${tool.id}).executable must be a nonempty string`;
-      if (raw.probe !== undefined && !(EXECUTABLE_PROBES as readonly string[]).includes(raw.probe as string)) {
-        return `${at} (${tool.id}).probe must be one of: ${EXECUTABLE_PROBES.join(', ')}`;
+      if (raw.probe !== undefined && (typeof raw.probe !== 'string' || EXECUTABLE_PROBES[raw.probe] !== true)) {
+        return `${at} (${tool.id}).probe must be one of: ${Object.keys(EXECUTABLE_PROBES).join(', ')}`;
       }
       if (raw.minVersion !== undefined) {
         if (!isNonEmptyString(raw.minVersion)) return `${at} (${tool.id}).minVersion must be a version string`;
@@ -222,7 +247,7 @@ function loadRequirements(file: string): LoadResult {
   try {
     parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch (err) {
-    return { ok: false, file, error: `cannot read/parse ${file}: ${(err as Error).message}` };
+    return { ok: false, file, error: `cannot read/parse ${file}: ${err instanceof Error ? err.name : 'unknown_error'}` };
   }
   if (!isPlainObject(parsed)) return { ok: false, file, error: 'requirements root must be an object' };
   if (parsed.schemaVersion !== 1) return { ok: false, file, error: 'schemaVersion must be 1' };
@@ -344,7 +369,7 @@ function probeFile(
   return makeCheck(id, required, source, 'ready', 'context-verified', `${p} present`);
 }
 
-function probePackageScript(
+async function probePackageScript(
   id: string,
   required: boolean,
   source: string,
@@ -352,38 +377,64 @@ function probePackageScript(
   script: string,
   requiresDeps: string[] | undefined,
   baseDir: string,
-): DependencyCheck {
+): Promise<DependencyCheck> {
   const p = path.isAbsolute(packageJsonPath) ? packageJsonPath : path.resolve(baseDir, packageJsonPath);
   let pkg: unknown;
   try {
     pkg = JSON.parse(fs.readFileSync(p, 'utf8'));
   } catch (err) {
     return makeCheck(id, required, source, 'missing', 'context-verified',
-      `cannot read ${p}: ${(err as Error).message}`);
+      `cannot read ${p}: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (!isPlainObject(pkg) || !isPlainObject(pkg.scripts) || typeof pkg.scripts[script] !== 'string') {
     return makeCheck(id, required, source, 'missing', 'context-verified',
       `script '${script}' not declared in ${p}`,
       `declare a '${script}' script in ${p}`);
   }
-  const declaredDeps = isPlainObject(pkg.dependencies) ? pkg.dependencies : {};
-  const declaredDevDeps = isPlainObject(pkg.devDependencies) ? pkg.devDependencies : {};
-  // Declaration alone proves nothing: each required dep must also resolve as a
-  // readable installed module from the package directory.
-  const req = createRequire(p);
-  const unmet = (requiresDeps ?? []).filter((dep) => {
-    if (typeof declaredDeps[dep] !== 'string' && typeof declaredDevDeps[dep] !== 'string') return true;
-    try {
-      req.resolve(dep);
-      return false;
-    } catch {
-      return true;
+  if (requiresDeps?.length) {
+    if (requiresDeps.some((dep) => !DEPENDENCY_PACKAGE_NAME.test(dep))) {
+      return makeCheck(id, required, source, 'missing', 'context-verified',
+        `${p}: requiresDeps must name dependency packages, not paths or module protocols`);
     }
-  });
-  if (unmet.length > 0) {
-    return makeCheck(id, required, source, 'missing', 'context-verified',
-      `${p} declares '${script}' but required deps are undeclared or not resolvable from ${path.dirname(p)}: ${unmet.join(', ')}`,
-      `install/declare ${unmet.join(', ')} for ${p}`);
+    const declaredDeps = isPlainObject(pkg.dependencies) ? pkg.dependencies : undefined;
+    const declaredDevDeps = isPlainObject(pkg.devDependencies) ? pkg.devDependencies : undefined;
+    const undeclared = requiresDeps.filter((dep) => typeof declaredDeps?.[dep] !== 'string' && typeof declaredDevDeps?.[dep] !== 'string');
+    if (undeclared.length) {
+      return makeCheck(id, required, source, 'missing', 'context-verified',
+        `${p} has undeclared required deps: ${undeclared.join(', ')}`, `declare the required deps in ${p}`);
+    }
+    const packageDir = path.dirname(p);
+    const node = resolveExecutable('node', packageDir);
+    if (!node) {
+      return makeCheck(id, required, source, 'unknown', 'context-verified', 'Node dependency resolution is unavailable');
+    }
+    const probe = await runCommand(node, ['--input-type=module', '-e', NODE_DEPENDENCY_PROBE, p, JSON.stringify(requiresDeps)],
+      { cwd: packageDir, timeoutMs: PROBE_TIMEOUT_MS });
+    if (probe.exitCode !== 0 || probe.timedOut || probe.aborted) {
+      return makeCheck(id, required, source, 'unknown', 'context-verified', 'Node dependency resolution did not complete');
+    }
+    let rows: unknown;
+    try {
+      rows = JSON.parse(probe.stdout);
+    } catch {
+      return makeCheck(id, required, source, 'unknown', 'context-verified', 'Node dependency resolution returned no usable receipt');
+    }
+    if (!Array.isArray(rows) || rows.length !== requiresDeps.length) {
+      return makeCheck(id, required, source, 'unknown', 'context-verified', 'Node dependency resolution returned an incomplete receipt');
+    }
+    const unusable: string[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row: unknown = rows[i];
+      if (!isPlainObject(row) || row.dep !== requiresDeps[i]
+        || (row.status !== 'ready' && row.status !== 'resolve_failed' && row.status !== 'entry_unreadable')) {
+        return makeCheck(id, required, source, 'unknown', 'context-verified', 'Node dependency resolution returned an invalid receipt');
+      }
+      if (row.status !== 'ready') unusable.push(`${row.dep}: ${row.status}`);
+    }
+    if (unusable.length) {
+      return makeCheck(id, required, source, 'missing', 'context-verified',
+        `${p} has declared but unusable required deps: ${unusable.join(', ')}`, `restore the installed dependency entries for ${p}`);
+    }
   }
   return makeCheck(id, required, source, 'ready', 'context-verified',
     `${p} declares script '${script}'${requiresDeps?.length ? ' and required deps resolve' : ''}`);
@@ -494,7 +545,7 @@ export async function preflight(options: PreflightOptions): Promise<PreflightRep
     checks.push(makeCheck('plan-artifact', true, '--plan', 'ready', 'context-verified', `${planPath} present`));
   } catch (err) {
     checks.push(makeCheck('plan-artifact', true, '--plan', 'missing', 'context-verified',
-      `plan artifact ${planPath} unreadable: ${(err as Error).message}`,
+      `plan artifact ${planPath} unreadable: ${err instanceof Error ? err.message : String(err)}`,
       'pass --plan pointing at an existing plan.md'));
   }
 
@@ -720,7 +771,7 @@ export async function preflight(options: PreflightOptions): Promise<PreflightRep
           checks.push(probeFile(id, tool.required, tool.source, tool.path!, tool.mustBe ?? 'any', requirementsDir));
           break;
         case 'package-script':
-          checks.push(probePackageScript(id, tool.required, tool.source, tool.packageJson!,
+          checks.push(await probePackageScript(id, tool.required, tool.source, tool.packageJson!,
             tool.script!, tool.requiresDeps, requirementsDir));
           break;
         case 'service':

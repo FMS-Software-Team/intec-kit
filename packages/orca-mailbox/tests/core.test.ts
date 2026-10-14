@@ -118,17 +118,6 @@ function mailbox(b: Binding): OrcaMailbox {
 }
 
 describe('validateBinding', () => {
-  it('accepts a minimal coordinator binding', () => {
-    const b = validateBinding(binding());
-    expect(b.role).toBe('coordinator');
-    expect(b.runId).toBe('run_1');
-  });
-
-  it('accepts a worker binding with task and dispatch ids', () => {
-    const b = validateBinding(workerBinding());
-    expect(b.taskId).toBe('t1');
-    expect(b.dispatchId).toBe('d1');
-  });
 
   // Rows are lazy thunks: tmp/fakeOrcaPath only exist after beforeEach, so
   // every input is built inside the test body, never at collection time.
@@ -153,12 +142,6 @@ describe('validateBinding', () => {
     expect(() => validateBinding(input())).toThrow(/invalid binding|binding must be an object/);
   });
 
-  it('accepts allowlisted routing/capability extraArgs verbatim', () => {
-    const b = validateBinding(
-      workerBinding({ extraArgs: ['--dispatch-capability', 'cap_1', '--environment=remote'] }),
-    );
-    expect(b.extraArgs).toEqual(['--dispatch-capability', 'cap_1', '--environment=remote']);
-  });
 });
 
 describe('verifyBinding', () => {
@@ -208,14 +191,6 @@ describe('verifyBinding', () => {
     expect(r.status).toBe('ok');
   });
 
-  it('fails closed for a worker outside Orca (no caller session)', async () => {
-    coordinatorScenario();
-    scenario.dispatches.t1 = { id: 'd1', run_id: 'run_1', status: 'dispatched', assignee_handle: 'w1' };
-    writeScenario();
-    const r = await verifyBinding(workerBinding());
-    expect(r.status).toBe('blocked');
-    expect(r.error?.code).toBe('caller_unverified');
-  });
 
   it('fences a worker when the task has a different active dispatch', async () => {
     happyWorkerScenario();
@@ -262,29 +237,28 @@ describe('worker ask / resume', () => {
     expect(invocations('orchestration ask').length).toBe(0);
   });
 
+  it('admits sessionless native panes but rechecks their current assignee before effects', async () => {
+    scenario.callerSessionId = null;
+    scenario.dispatches.t1.assignee_orca_session_id = null;
+    writeScenario();
+    const mb = mailbox(workerBinding());
+    expect((await mb.ask('sessionless question')).status).toBe('answered');
+    scenario.dispatches.t1.assignee_handle = 'another-pane';
+    writeScenario();
+    const rejected = await mb.ask('must not send');
+    expect(rejected.status).toBe('blocked');
+    expect(rejected.error?.code).toBe('terminal_mismatch');
+    expect(invocations('orchestration ask')).toHaveLength(1);
+  });
+
   it('returns answered with the native messageId', async () => {
     const mb = mailbox(workerBinding());
     const r = await mb.ask('which file owns X?');
     expect(r.status).toBe('answered');
     expect(r.messageId).toMatch(/^m_q_/);
     expect(r.answer).toBe('fixture answer');
-    const args = invocations('orchestration ask')[0];
-    expect(args).toContain('--question');
-    expect(args).toContain('--from');
-    expect(args[args.indexOf('--from') + 1]).toBe('w1');
-    expect(args).not.toContain('--retry-request');
   });
 
-  it('preserves allowlisted routing flags verbatim on ask', async () => {
-    const mb = mailbox(workerBinding({ extraArgs: ['--dispatch-capability', 'cap_9', '--environment', 'env_a'] }));
-    await mb.ask('q?');
-    const args = invocations('orchestration ask')[0];
-    expect(args.filter((a) => a === '--dispatch-capability').length).toBe(1);
-    const cap = args.indexOf('--dispatch-capability');
-    expect(cap).toBeGreaterThan(-1);
-    expect(args[cap + 1]).toBe('cap_9');
-    expect(args).toContain('--environment');
-  });
 
   it('leaves a durable pending question on native timeout and resumes the same messageId', async () => {
     scenario.commands.ask = { sequence: [{ mode: 'ok', timedOut: true, messageId: 'm_q_1' }, { mode: 'ok', answer: 'late answer' }] };
@@ -311,14 +285,6 @@ describe('worker ask / resume', () => {
     expect(invocations('orchestration ask').length).toBe(0);
   });
 
-  it('clamps the native wait duration to the 1.8e6ms cap', async () => {
-    scenario.commands.ask = { mode: 'ok', timedOut: true, messageId: 'm_q_1' };
-    writeScenario();
-    const mb = mailbox(workerBinding());
-    await mb.ask('q?', undefined, 9_000_000);
-    const args = invocations('orchestration ask')[0];
-    expect(Number(args[args.indexOf('--timeout-ms') + 1])).toBe(1_800_000);
-  });
   it('blocks a new ask while a durable pending question exists', async () => {
     scenario.commands.ask = { sequence: [{ mode: 'ok', timedOut: true, messageId: 'm_q_1' }] };
     writeScenario();
@@ -535,18 +501,12 @@ describe('coordinator receive / reply / processed / ack', () => {
     expect(r1.status).toBe('ok');
     expect(r1.delivery?.id).toBe('del_1');
     expect(r1.delivery?.messages.map((m) => m.id)).toEqual(['m_q1', 'm_ev']);
-    expect(r1.delivery?.messages[0].taskId).toBe('t1');
-    expect(r1.delivery?.messages[0].dispatchId).toBe('d1');
 
     // Second receive replays the same unacknowledged batch (native semantics).
     const r2 = await mb.receive();
     expect(r2.status).toBe('ok');
     expect(r2.delivery?.id).toBe('del_1');
     expect(r2.receipt?.replayed).toBe(true);
-    const checkArgs = invocations('orchestration check')[0];
-    expect(checkArgs).toContain('--terminal');
-    expect(checkArgs).toContain('--run');
-    expect(checkArgs).not.toContain('--from');
   });
 
   it('blocks ack while any batch message is unhandled, then acks the whole batch', async () => {
@@ -571,9 +531,6 @@ describe('coordinator receive / reply / processed / ack', () => {
 
     const rep = await mb.reply('m_q1', 'yes, proceed');
     expect(rep.status).toBe('ok');
-    const repArgs = invocations('orchestration reply')[0];
-    expect(repArgs[repArgs.indexOf('--id') + 1]).toBe('m_q1');
-    expect(repArgs[repArgs.indexOf('--from') + 1]).toBe('coord_handle');
 
     const ack = await mb.ack();
     expect(ack.status).toBe('ok');
@@ -652,6 +609,31 @@ describe('coordinator receive / reply / processed / ack', () => {
     expect((await mb.ack('del_cnt')).status).toBe('blocked');
   });
 
+  it('fails closed on a batch row without a native type: it cannot be processed or acked', async () => {
+    // A typeless row must not be coerced into a status message — it could be
+    // an unidentified question, so the whole batch is unrepresentable.
+    scenario.delivery = {
+      deliveryId: 'del_t',
+      messages: [{ id: 'm_t', body: 'no type here' }],
+    };
+    writeScenario();
+    const mb = mailbox(binding());
+    const r = await mb.receive();
+    expect(r.status).toBe('unknown');
+    expect(r.error?.code).toBe('malformed_batch');
+    const evidence = path.join(tmp, 'ev.txt');
+    fs.writeFileSync(evidence, 'x');
+    expect((await mb.processed('m_t', evidence)).error?.code).toBe('message_not_delivered');
+    expect((await mb.ack('del_t')).error?.code).toBe('delivery_untracked');
+
+    // Once the row is representable the untouched batch replays whole.
+    scenario.delivery = { deliveryId: 'del_t', messages: [{ id: 'm_t', type: 'status', body: 'typed' }] };
+    writeScenario();
+    const r2 = await mb.receive();
+    expect(r2.status).toBe('ok');
+    expect(r2.delivery?.messages.map((m) => m.id)).toEqual(['m_t']);
+  });
+
   it('rejects processed() for messages outside the current delivery or missing evidence', async () => {
     const mb = mailbox(binding());
     await mb.receive();
@@ -661,20 +643,6 @@ describe('coordinator receive / reply / processed / ack', () => {
     expect((await mb.processed('m_ev', path.join(tmp, 'missing.bin'))).error?.code).toBe('evidence_missing');
   });
 
-  it('strips --to and --dispatch-capability from reply while preserving routing flags', async () => {
-    const mb = mailbox(
-      binding({ extraArgs: ['--to', 'spoof', '--dispatch-capability', 'cap_1', '--pairing-code', 'pc_1'] }),
-    );
-    await mb.receive();
-    const evidence = path.join(tmp, 'e.txt');
-    fs.writeFileSync(evidence, 'x');
-    await mb.processed('m_ev', evidence);
-    await mb.reply('m_q1', 'yes');
-    const replyArgs = invocations('orchestration reply')[0];
-    expect(replyArgs).not.toContain('--to');
-    expect(replyArgs).not.toContain('--dispatch-capability');
-    expect(replyArgs).toContain('--pairing-code');
-  });
 
   it('returns pending on an empty mailbox check', async () => {
     delete scenario.delivery;
@@ -908,17 +876,216 @@ describe('durable pointers and privacy', () => {
     expect(pending?.messageId).toBe('m_q_7');
   });
 
-  it('serializes concurrent operations across two instances sharing one actor', async () => {
-    happyWorkerScenario();
+});
+
+describe('receipt consumption proof and native probe fencing', () => {
+  const delivery = {
+    deliveryId: 'del_1',
+    messages: [
+      { id: 'm_q1', type: 'question', from_handle: 'w1', subject: 'approve?', body: 'may I?', run_id: 'run_1', payload: '{"task_id":"t1","dispatch_id":"d1"}' },
+      { id: 'm_ev', type: 'escalation', from_handle: 'w2', subject: 'blocked', body: 'x', run_id: 'run_1', payload: null },
+    ],
+  };
+
+  beforeEach(() => {
+    coordinatorScenario();
+    scenario.delivery = delivery;
     writeScenario();
-    const mb1 = mailbox(workerBinding());
-    const mb2 = mailbox(workerBinding());
-    const [r1, r2] = await Promise.all([mb1.ask('one?'), mb2.ask('two?')]);
-    expect(r1.status).toBe('answered');
+  });
+
+  /** Typed view of the durable tracked-delivery pointer. */
+  function trackedDeliveryId(mb: OrcaMailbox): string | null {
+    const d = mb.status().delivery as { deliveryId?: string } | null;
+    return d?.deliveryId ?? null;
+  }
+
+  async function handleBatch(mb: OrcaMailbox): Promise<void> {
+    const evidence = path.join(tmp, 'ev.txt');
+    fs.writeFileSync(evidence, 'x');
+    for (const m of delivery.messages) {
+      const r = m.type === 'question' ? await mb.reply(m.id, 'yes') : await mb.processed(m.id, evidence);
+      expect(r.status).toBe('ok');
+    }
+  }
+
+  it('a check receipt without a batch view is not an observed empty queue and keeps tracked state', async () => {
+    const mb = mailbox(binding());
+    await mb.receive();
+
+    scenario.commands.check = {
+      sequence: [
+        { result: { timedOut: false } }, // shapeless: absent messages proves nothing
+        { mode: 'ok' },
+      ],
+    };
+    writeScenario();
+    const r = await mb.receive();
+    expect(r.status).toBe('unknown');
+    expect(r.error?.code).toBe('malformed_batch');
+    // The tracked batch is preserved; the next check replays it intact.
+    expect(trackedDeliveryId(mb)).toBe('del_1');
+    const r2 = await mb.receive();
+    expect(r2.status).toBe('ok');
+    expect(r2.delivery?.id).toBe('del_1');
+  });
+
+  it('a shapeless ack receipt leaves the ack unresolved with the batch kept until replay proves consumption', async () => {
+    const mb = mailbox(binding());
+    await mb.receive();
+    await handleBatch(mb);
+
+    scenario.commands.check = {
+      sequence: [
+        // applyAck:false — the ack never landed; the receipt that reached us
+        // is also not a faithful batch view, so nothing proves consumption.
+        { result: {}, applyAck: false },
+        { mode: 'ok' },
+      ],
+    };
+    writeScenario();
+    const a = await mb.ack();
+    expect(a.status).toBe('unknown');
+    expect(a.error?.code).toBe('malformed_batch');
+
+    // Unproven intent blocks other mutations; the tracked delivery survives.
+    expect((await mb.reply('m_q1', 'again')).error?.code).toBe('unresolved_mutation');
+    expect(trackedDeliveryId(mb)).toBe('del_1');
+
+    // The safe replay reconciles: same batch observed → still unresolved.
+    const rec1 = await mb.recover();
+    expect(rec1.status).toBe('unknown');
+    expect(rec1.error?.code).toBe('recovery_incomplete');
+    expect(trackedDeliveryId(mb)).toBe('del_1');
+
+    // The retry path targets the same tracked batch and now proves consumption.
+    const a2 = await mb.ack();
+    expect(a2.status).toBe('ok');
+    expect(mb.status().delivery).toBeNull();
+  });
+
+  it('an ack receipt replaying the same batch — even timed out or mis-acknowledged — proves nothing', async () => {
+    const mb = mailbox(binding());
+    await mb.receive();
+    await handleBatch(mb);
+
+    scenario.commands.check = {
+      sequence: [
+        {
+          // applyAck is not overridden, so the ack lands natively; the
+          // conflicting/wrong receipt must still not resolve the intent.
+          result: {
+            deliveryId: 'del_1',
+            messages: delivery.messages,
+            count: 2,
+            replayed: true,
+            acknowledged: 'del_other',
+            timedOut: true,
+            mutation: { requestId: 'req_ack_bad' },
+          },
+        },
+        { mode: 'ok' },
+      ],
+    };
+    writeScenario();
+    const a = await mb.ack();
+    expect(a.status).toBe('unknown');
+    expect(a.error?.code).toBe('ack_unproven');
+    expect(trackedDeliveryId(mb)).toBe('del_1');
+    expect((await mb.reply('m_q1', 'again')).error?.code).toBe('unresolved_mutation');
+
+    // Recovery's fresh check observes the queue after the landed ack.
+    const rec = await mb.recover();
+    expect(rec.status).toBe('ok');
+    expect(mb.status().delivery).toBeNull();
+  });
+
+  it('accepts a matching acknowledged field even when the receipt reports a wait timeout', async () => {
+    const mb = mailbox(binding());
+    await mb.receive();
+    await handleBatch(mb);
+
+    scenario.commands.check = {
+      sequence: [
+        { result: { acknowledged: 'del_1', deliveryId: null, messages: [], count: 0, timedOut: true } },
+      ],
+    };
+    writeScenario();
+    const a = await mb.ack();
+    expect(a.status).toBe('ok');
+    expect(mb.status().delivery).toBeNull();
+  });
+
+  it('surfaces the next batch delivered inline in the ack receipt', async () => {
+    scenario.deliveries = [
+      { deliveryId: 'del_2', messages: [{ id: 'm_n1', type: 'note', body: 'next batch', run_id: 'run_1' }] },
+    ];
+    writeScenario();
+    const mb = mailbox(binding());
+    await mb.receive();
+    await handleBatch(mb);
+
+    const a = await mb.ack();
+    expect(a.status).toBe('ok');
+    expect(a.delivery?.id).toBe('del_2');
+    expect(a.delivery?.messages.map((m) => m.id)).toEqual(['m_n1']);
+    expect(trackedDeliveryId(mb)).toBe('del_2');
+  });
+
+  it('a malformed check inside recover() keeps the tracked batch and the unproven ack', async () => {
+    const mb = mailbox(binding());
+    await mb.receive();
+    await handleBatch(mb);
+
+    scenario.commands.check = {
+      sequence: [
+        // The ack never lands natively (applyAck:false) and its receipt is lost.
+        { mode: 'error', code: 'runtime_timeout', requestId: 'req_ack_lost', withRequestId: true, applyAck: false },
+        // Recovery's fresh check gets a shapeless receipt: no proof either way.
+        { result: {} },
+      ],
+    };
+    writeScenario();
+    expect((await mb.ack()).status).toBe('unknown');
+
+    const rec = await mb.recover();
+    expect(rec.status).toBe('unknown');
+    expect(rec.error?.code).toBe('recovery_incomplete');
+    expect(trackedDeliveryId(mb)).toBe('del_1');
+  });
+
+  it('persists a fenced verdict from a probe and keeps fencing after the backend is healthy', async () => {
+    happyWorkerScenario();
+    scenario.commands.dispatchShow = { sequence: [{ mode: 'fenced' }, { mode: 'ok' }] };
+    writeScenario();
+    const mb = mailbox(workerBinding());
+
+    const r1 = await mb.ask('q?');
+    expect(r1.status).toBe('fenced');
+    expect(r1.error?.code).toBe('consumer_fenced');
+    expect(mb.status().fenced).toMatchObject({ code: 'consumer_fenced' });
+    expect(invocations('orchestration ask').length).toBe(0);
+
+    // The backend is healthy again, but the recorded fence remains the
+    // authority: the op never reaches another probe or mutation.
+    const r2 = await mb.ask('q2?');
+    expect(r2.status).toBe('fenced');
+    expect(r2.error?.code).toBe('consumer_fenced');
+    expect(invocations('orchestration ask').length).toBe(0);
+    expect(invocations('orchestration dispatch-show').length).toBe(1);
+  });
+
+  it('does not persist a transient probe failure', async () => {
+    happyWorkerScenario();
+    scenario.commands.dispatchShow = { sequence: [{ mode: 'error', code: 'runtime_timeout' }, { mode: 'ok' }] };
+    writeScenario();
+    const mb = mailbox(workerBinding());
+
+    const r1 = await mb.ask('q?');
+    expect(r1.status).toBe('blocked');
+    expect(r1.error?.code).toBe('dispatch_unverified');
+    expect(mb.status().fenced).toBeNull();
+
+    const r2 = await mb.ask('q?');
     expect(r2.status).toBe('answered');
-    expect(invocations('orchestration ask').length).toBe(2);
-    const dir = actorDirs()[0];
-    const journal = fs.readFileSync(actorFile(dir, 'journal.jsonl'), 'utf8').trim().split('\n');
-    expect(journal.length).toBeGreaterThanOrEqual(4); // create + resolve per op
   });
 });

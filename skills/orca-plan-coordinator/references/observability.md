@@ -6,6 +6,10 @@ standard library, Linux/macOS; no Windows support (POSIX file locking).
 The script never replaces Orca as lifecycle authority. `monitor` and `replay`
 do not mutate Orca. `trace` executes the explicitly supplied command once,
 including an authorized mutation; it never chooses or retries that command.
+Route lifecycle commands through `trace`; never route the mailbox's
+`ask`/`resume`/`receive`/`reply`/`processed`/`ack`/`recover` operations
+through it — the bound mailbox tools or bundled `runtime/dist/cli.js` own
+that surface and record their own durable pointers.
 
 ## Trace
 
@@ -93,7 +97,8 @@ python3 SKILL_DIR/scripts/orca_workflow.py monitor --root RUN_ROOT \
 
 - Scoped observations only: `run-show`, `task-list`, and paginated
   `worker-list --include-remote`. No check/inbox reads, no acks, no
-  mutations — the monitor is strictly read-only.
+  mutations — the monitor is strictly read-only and never consumes the
+  mailbox FIFO; Delivery state arrives through `orca_mailbox_receive` only.
 - Writes redacted `snapshots.jsonl` and `monitoring.json` under `--root`.
 - Snapshots are a sequential collection, not an atomic view; workers and
   tasks observed in one pass may have changed between calls.

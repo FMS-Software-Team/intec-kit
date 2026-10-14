@@ -210,8 +210,11 @@ describe('preflight declared tool probes', () => {
     expect(check(report, 'requirements-inventory').status).toBe('unknown');
   });
 
-  it('file and package-script declarations prove declared level from workspace artifacts', async () => {
+  it('verifies installed entries without executing dependency code or declared scripts', async () => {
     fs.writeFileSync(path.join(fixture.planDir, 'worker.sh'), '#!/bin/sh\n');
+    const marker = path.join(fixture.root, 'must-not-execute');
+    const sideEffect = `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'executed');\n`;
+    fs.writeFileSync(path.join(fixture.planDir, 'run.js'), sideEffect);
     fs.writeFileSync(
       path.join(fixture.planDir, 'package.json'),
       JSON.stringify({ scripts: { 'phase:run': 'node run.js' }, devDependencies: { 'fake-dep': '^1' } }),
@@ -222,7 +225,7 @@ describe('preflight declared tool probes', () => {
       path.join(fixture.planDir, 'node_modules', 'fake-dep', 'package.json'),
       JSON.stringify({ name: 'fake-dep', version: '1.0.0', main: 'index.js' }),
     );
-    fs.writeFileSync(path.join(fixture.planDir, 'node_modules', 'fake-dep', 'index.js'), 'module.exports = 1;\n');
+    fs.writeFileSync(path.join(fixture.planDir, 'node_modules', 'fake-dep', 'index.js'), sideEffect);
     writeRequirements(fixture, [
       { id: 'wf', kind: 'file', required: true, source: 'phase', path: 'worker.sh', mustBe: 'file' },
       { id: 'ps', kind: 'package-script', required: true, source: 'phase', packageJson: 'package.json', script: 'phase:run', requiresDeps: ['fake-dep'] },
@@ -230,6 +233,7 @@ describe('preflight declared tool probes', () => {
     const report = await preflight(baseOptions(fixture));
     expect(check(report, 'dep:wf')).toMatchObject({ status: 'ready', level: 'context-verified' });
     expect(check(report, 'dep:ps')).toMatchObject({ status: 'ready', level: 'context-verified' });
+    expect(fs.existsSync(marker)).toBe(false);
   });
 
   it('package-script dep declared but not installed is missing, not ready', async () => {
@@ -256,6 +260,22 @@ describe('preflight declared tool probes', () => {
     const report = await preflight(baseOptions(fixture));
     expect(report.status).toBe('blocked');
     expect(check(report, 'dep:ps').status).toBe('missing');
+  });
+
+  it('blocks required dependency readiness when the Node probe has no usable receipt', async () => {
+    const depDir = path.join(fixture.planDir, 'node_modules', 'fake-dep');
+    fs.mkdirSync(depDir, { recursive: true });
+    fs.writeFileSync(path.join(depDir, 'package.json'), JSON.stringify({ name: 'fake-dep', main: 'index.js' }));
+    fs.writeFileSync(path.join(depDir, 'index.js'), 'module.exports = 1;\n');
+    fs.writeFileSync(path.join(fixture.planDir, 'package.json'),
+      JSON.stringify({ scripts: { build: 'node run.js' }, dependencies: { 'fake-dep': '^1' } }));
+    makeExe(fixture.bin, 'node', '#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v22.0.0; else echo not-json; fi\n');
+    writeRequirements(fixture, [
+      { id: 'ps', kind: 'package-script', required: true, source: 'phase', packageJson: 'package.json', script: 'build', requiresDeps: ['fake-dep'] },
+    ]);
+    const report = await preflight(baseOptions(fixture));
+    expect(report.status).toBe('blocked');
+    expect(check(report, 'dep:ps').status).toBe('unknown');
   });
 
   it('http service: 5xx without explicit expectation is missing, 200 is ready', async () => {

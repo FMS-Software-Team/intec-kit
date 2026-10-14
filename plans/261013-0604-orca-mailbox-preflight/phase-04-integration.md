@@ -12,11 +12,11 @@ skill resources and integration docs.
 
 ## Requirements
 
-- [ ] Independent package tsconfig; no widening root sync CLI source boundary.
-- [ ] Deterministic compiled runtime assets, explicit Pi/OMP extension resources.
-- [ ] Existing lockfile/hash/local-modification protection retained.
-- [ ] Installed CLI and extensions run without source checkout.
-- [ ] Skill/callers use new mailbox/preflight API, not manual protocol.
+- [x] Independent package tsconfig; no widening root sync CLI source boundary.
+- [x] Deterministic compiled runtime assets, explicit Pi/OMP extension resources.
+- [x] Existing lockfile/hash/local-modification protection retained.
+- [x] Installed CLI and extensions run without source checkout.
+- [x] Skill/callers use new mailbox/preflight API, not manual protocol.
 
 ## Implementation
 

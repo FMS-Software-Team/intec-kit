@@ -64,6 +64,31 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 - Agent không cài trên máy → skip êm, không lỗi.
 - `remove` luôn ghi manifest global trước rồi mới prune trên từng agent; không có chế độ gỡ một-agent (đó là lý do `--agent` bị từ chối).
 
+## Orca mailbox (setup vs verification)
+
+`packages/orca-mailbox` (`@intec/orca-mailbox`, Node >= 20, zero runtime deps)
+chứa core + `orca-mailbox` CLI + adapter extension pi/omp — Orca native
+question/reply/FIFO Delivery là authority duy nhất. Chi tiết API, binding,
+preflight và recovery: [packages/orca-mailbox/README.md](packages/orca-mailbox/README.md).
+
+Setup:
+
+- `npm run build:mailbox` build `packages/orca-mailbox` rồi stage payload vào
+  `build/orca-mailbox/{pi,omp}` (extension `intec-orca-mailbox`) và
+  `skills/orca-plan-coordinator/runtime` (CLI compiled, cho codex/claude/chạy
+  headless không cần source checkout).
+- `intec install`/`update` **luôn rebuild** mailbox assets trước khi copy khi
+  manifest có resource mailbox phù hợp filter; asset chưa build → fail sớm.
+  `--dry-run` chỉ preview: không build, không pull, và warn rằng preview
+  **không chứng minh readiness**.
+- Extension cài vào `~/.pi/agent/extensions/intec-orca-mailbox` /
+  `~/.omp/agent/extensions/intec-orca-mailbox`, track bằng `.intec-lock.json`
+  — không có managed overwrite: bản sửa tay được giữ, chỉ `--force` mới ghi đè.
+- Dùng `--home <dir>` để scope install vào home khác (test/staging).
+
+Verification: file đã copy **không** chứng minh tool đã đăng ký hay harness
+ready — dùng `orca-mailbox preflight` / tool `orca_plan_preflight` trong
+session đã bind (xem package README, mục Preflight).
 
 ## Override per-máy — `intec.config.json`
 

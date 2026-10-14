@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -16,10 +17,11 @@ import { setTimeout as delay } from 'node:timers/promises';
  * Serialization: an in-process FIFO queue keyed by store directory orders
  * calls within this process (parallel calls queue; they are never mistaken
  * for reentrant owners), then an atomic mkdir lock serializes across
- * processes. Reclamation is serialized separately and rechecks the current
- * owner before moving a stale directory; claimants verify directory identity.
- * fencing remains the final authority; the lock only keeps local durable
- * state consistent.
+ * processes. Reclamation is serialized by a private gate directory owned by
+ * a unique per-claim owner file and rechecks the current owner before
+ * moving a stale directory; claimants verify directory identity. Fencing
+ * remains the final authority; the lock only keeps local durable state
+ * consistent.
  *
  * Durability/privacy: directories are created 0700, files 0600. State and
  * journal writes fsync before they are considered durable. A corrupt or
@@ -82,20 +84,41 @@ const LOCK_PID_FILE = 'pid';
 const RECLAIM_GATE = '.lock-reclaim';
 const LOCK_ACQUIRE_MS = 15_000;
 const LOCK_POLL_MS = 40;
-/** Grace period for a lock dir whose pid file is not yet written. */
+/** Grace period for a lock dir whose pid file is not yet written; also the
+ *  empty-gate grace between a reclaimer's mkdir and its owner-file write. */
 const LOCK_PID_GRACE_MS = 1_000;
+/** Exact gate owner-file shape: owner-<pid>-<uuid>. Never reused across claims. */
+const RECLAIM_OWNER = /^owner-(\d+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 const EMPTY_STATE: MailboxState = { schemaVersion: 1 };
 /** Canonical record guard for this package; import it instead of re-guarding. */
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
+function hasFsCode(error: unknown, code: string): boolean {
+  return isRecord(error) && error.code === code;
+}
+
 function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
+    return hasFsCode(error, 'EPERM');
+  }
+}
+
+/**
+ * Stricter than isPidAlive: true only on a positive ESRCH ("no such
+ * process"). This is the only signal that authorizes unlinking a named
+ * gate owner file — EPERM, other errors, and unknown PIDs never do.
+ */
+function isPidProvablyDead(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return hasFsCode(error, 'ESRCH');
   }
 }
 
@@ -219,7 +242,7 @@ export class MailboxStore {
     try {
       raw = fs.readFileSync(path.join(this.dir, STATE_FILE), 'utf8');
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ...EMPTY_STATE };
+      if (hasFsCode(error, 'ENOENT')) return { ...EMPTY_STATE };
       throw error;
     }
     let parsed: unknown;
@@ -252,7 +275,7 @@ export class MailboxStore {
     try {
       raw = fs.readFileSync(path.join(this.dir, JOURNAL_FILE), 'utf8');
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      if (hasFsCode(error, 'ENOENT')) return [];
       throw error;
     }
     const file = path.join(this.dir, JOURNAL_FILE);
@@ -361,7 +384,7 @@ export class MailboxStore {
     const gate = path.join(this.dir, RECLAIM_GATE);
     for (;;) {
       try {
-        if (fs.existsSync(gate)) {
+        if (this.reclaimGateHeld(gate)) {
           if (Date.now() >= deadline) throw new Error('mailbox lock acquire timed out');
           await delay(LOCK_POLL_MS);
           continue;
@@ -371,13 +394,13 @@ export class MailboxStore {
         fs.writeFileSync(path.join(lockDir, LOCK_PID_FILE), String(process.pid), { mode: 0o600, flag: 'wx' });
         const current = fs.statSync(lockDir);
         if (current.ino !== created.ino || current.dev !== created.dev) continue;
-        if (fs.existsSync(gate)) {
+        if (this.reclaimGateHeld(gate)) {
           this.releaseLock();
           continue;
         }
         return;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        if (!hasFsCode(error, 'EEXIST')) throw error;
       }
       let holder = 0;
       let holderKnown = false;
@@ -412,18 +435,17 @@ export class MailboxStore {
     }
   }
 
-  /** Serialize stale reapers; recheck ownership while new claimants are gated. */
+  /**
+   * Serialize stale reapers; recheck ownership while new claimants are gated.
+   * The gate is a directory held by a unique owner-<pid>-<uuid> file: a
+   * reaper that dies mid-gate leaves recoverable residue instead of
+   * permanently wedging the lock.
+   */
   private reclaimStaleLock(lockDir: string): boolean {
     const gate = path.join(this.dir, RECLAIM_GATE);
-    let fd: number;
+    const ownerName = `owner-${process.pid}-${randomUUID()}`;
+    if (!this.claimGate(gate, ownerName)) return false;
     try {
-      fd = fs.openSync(gate, 'wx', 0o600);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
-      throw error;
-    }
-    try {
-      fs.writeFileSync(fd, String(process.pid));
       let holder = 0;
       try {
         holder = Number(fs.readFileSync(path.join(lockDir, LOCK_PID_FILE), 'utf8').trim());
@@ -436,12 +458,149 @@ export class MailboxStore {
       fs.rmSync(salvage, { recursive: true, force: true });
       return true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      if (hasFsCode(error, 'ENOENT')) return false;
       throw error;
     } finally {
-      fs.closeSync(fd);
-      fs.unlinkSync(gate);
+      this.releaseGate(gate, ownerName);
     }
+  }
+
+  /**
+   * Claim the reclaim gate by atomically creating a private directory and
+   * proving ownership: verify the directory is still the inode we created
+   * before and after writing our uniquely-named owner file, and that our
+   * file is its sole entry — never join or mutate an existing gate. An
+   * existing gate is only ever tidied by reclaimGateHeld (proven-dead owner
+   * files removed, empty directories removed by rmdir arbitration), never
+   * claimed in place. Returns false when another reaper holds the gate.
+   */
+  private claimGate(gate: string, ownerName: string): boolean {
+    for (let attempts = 0; attempts < 16; attempts += 1) {
+      try {
+        fs.mkdirSync(gate, { mode: 0o700 });
+      } catch (error) {
+        if (!hasFsCode(error, 'EEXIST')) throw error;
+        if (this.reclaimGateHeld(gate)) return false;
+        continue;
+      }
+      let created: fs.Stats;
+      try {
+        created = fs.statSync(gate);
+      } catch (error) {
+        if (hasFsCode(error, 'ENOENT')) continue;
+        throw error;
+      }
+      try {
+        fs.writeFileSync(path.join(gate, ownerName), '', { mode: 0o600, flag: 'wx' });
+      } catch (error) {
+        if (hasFsCode(error, 'ENOENT') || hasFsCode(error, 'ENOTDIR')) continue; // gate vanished mid-claim
+        throw error;
+      }
+      try {
+        const current = fs.statSync(gate);
+        const sole = fs.readdirSync(gate);
+        if (current.ino !== created.ino || current.dev !== created.dev
+          || sole.length !== 1 || sole[0] !== ownerName) {
+          // Lost the identity race: remove only our own marker, try to
+          // free the directory by rmdir arbitration, and retry fresh.
+          try { fs.unlinkSync(path.join(gate, ownerName)); } catch { /* already gone */ }
+          this.tryRemoveEmptyGate(gate);
+          continue;
+        }
+      } catch (error) {
+        if (hasFsCode(error, 'ENOENT')) continue;
+        throw error;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * True when a reaper currently holds the gate (a live or unverifiable
+   * owner file, or an empty directory still inside its mkdir→owner-file
+   * grace window). False when the gate is absent, was fully reclaimed here,
+   * or is empty past the grace window (rmdir is the arbiter — only whoever
+   * actually removes it may proceed to mkdir). Regular files, symlinks,
+   * non-file entries and unknown names fail closed with the offending
+   * path; they are never erased automatically.
+   */
+  private reclaimGateHeld(gate: string): boolean {
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(gate);
+    } catch (error) {
+      if (hasFsCode(error, 'ENOENT')) return false;
+      throw error;
+    }
+    if (!st.isDirectory()) {
+      throw new Error(
+        `mailbox reclaim gate is not a directory (leftover or foreign file): ${gate} — inspect and remove it manually`,
+      );
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(gate, { withFileTypes: true });
+    } catch (error) {
+      if (hasFsCode(error, 'ENOENT')) return false;
+      throw error;
+    }
+    for (const entry of entries) {
+      const match = RECLAIM_OWNER.exec(entry.name);
+      if (match === null || !entry.isFile()) {
+        throw new Error(
+          `mailbox reclaim gate contains an unrecognized entry: ${path.join(gate, entry.name)} — inspect and remove it manually`,
+        );
+      }
+      const ownerPid = Number.parseInt(match[1], 10);
+      if (ownerPid <= 0) {
+        throw new Error(
+          `mailbox reclaim gate contains an unrecognized entry: ${path.join(gate, entry.name)} — inspect and remove it manually`,
+        );
+      }
+      if (!isPidProvablyDead(ownerPid)) return true;
+      try {
+        fs.unlinkSync(path.join(gate, entry.name));
+      } catch (error) {
+        if (!hasFsCode(error, 'ENOENT')) throw error;
+      }
+    }
+    if (entries.length === 0 && Date.now() - st.mtimeMs <= LOCK_PID_GRACE_MS) return true;
+    return !this.tryRemoveEmptyGate(gate);
+  }
+
+  /**
+   * Remove the gate directory only while it is empty; rmdir is the arbiter,
+   * so ENOTEMPTY means another claim landed and the directory stays.
+   */
+  private tryRemoveEmptyGate(gate: string): boolean {
+    try {
+      fs.rmdirSync(gate);
+      return true;
+    } catch (error) {
+      if (
+        hasFsCode(error, 'ENOENT')
+        || hasFsCode(error, 'ENOTEMPTY')
+        || hasFsCode(error, 'EEXIST')
+      ) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Release the gate by unlinking only our own owner file, then rmdir the
+   * directory — never recursively: if an unexpected entry remains, the
+   * directory is left for the next claimant's bounded tidy.
+   */
+  private releaseGate(gate: string, ownerName: string): void {
+    try {
+      fs.unlinkSync(path.join(gate, ownerName));
+    } catch {
+      /* our marker already gone: nothing of ours to release */
+    }
+    this.tryRemoveEmptyGate(gate);
   }
 
   /**

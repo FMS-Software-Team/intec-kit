@@ -187,7 +187,7 @@ export function validateBinding(input: unknown): Binding {
         need(EXTRA_ARG_FLAGS[name] === true, `extraArgs flag ${name} is not in the routing/capability allowlist`);
         if (eq < 0) expectsValue = true;
       } else {
-        need(false, `extraArgs token ${JSON.stringify(t)} is not an allowlisted flag`);
+        need(false, 'extraArgs contains a bare token instead of an allowlisted flag');
       }
     }
     need(!expectsValue, 'extraArgs ends with a flag missing its value');
@@ -220,6 +220,17 @@ function strField(obj: Record<string, unknown>, key: string): string | null {
 }
 
 /**
+ * A fenced verdict from a scoped verifyBinding probe is authoritative on its
+ * own: propagate the native code/message verbatim instead of downgrading it
+ * to a probe-local error. Transient (non-fenced) probe failures keep their
+ * existing verdict and are never persisted as fencing.
+ */
+function probeFencedResult(verdict: TransportVerdict): MailboxResult | null {
+  if (verdict.kind !== 'fenced') return null;
+  return { status: 'fenced', error: err(verdict.code, verdict.message) };
+}
+
+/**
  * Native binding verification. Scoped, read-only probes only:
  *   status            — runtime reachable + caller identity when Orca sees one
  *   run-show          — named Run exists and is not legacy
@@ -229,10 +240,10 @@ function strField(obj: Record<string, unknown>, key: string): string | null {
  * Coordinator: the binding's terminal must equal the Run's coordinator_handle;
  * running outside Orca (no caller) is legitimate — native commands enforce
  * scope and fencing remains the authority.
- * Worker: authority is attempt-scoped; the Dispatch must be active and owned
- * by this terminal, and when Orca reports a caller session it must match the
- * assignee session. Without a caller the worker's own-terminal origin cannot
- * be proven, so verification fails closed.
+ * Worker: the current Dispatch must be active and owned by this terminal.
+ * If its assignee has a reported session, the caller must resolve and match.
+ * Sessionless Pi/OMP panes use the same native scope enforcement as coordinators;
+ * read-only binding checks do not independently authenticate those callers.
  * Legacy or unknown shapes never verify.
  */
 export async function verifyBinding(binding: Binding, signal?: AbortSignal): Promise<MailboxResult> {
@@ -241,12 +252,16 @@ export async function verifyBinding(binding: Binding, signal?: AbortSignal): Pro
 
   const status = await invokeOrca(binding, ['status'], noExtras);
   if (status.verdict.kind !== 'ok') {
+    const fenced = probeFencedResult(status.verdict);
+    if (fenced !== null) return fenced;
     return { status: 'unknown', error: err('runtime_unreachable', 'orca status did not return a usable receipt') };
   }
   const session = callerSessionId(status.verdict.result);
 
   const runShow = await invokeOrca(binding, ['orchestration', 'run-show', '--id', binding.runId], noExtras);
   if (runShow.verdict.kind !== 'ok') {
+    const fenced = probeFencedResult(runShow.verdict);
+    if (fenced !== null) return fenced;
     const code = runShow.verdict.kind === 'blocked' ? runShow.verdict.code : 'run_unverified';
     return { status: 'blocked', error: err(code, `Run ${binding.runId} could not be shown`) };
   }
@@ -275,6 +290,8 @@ export async function verifyBinding(binding: Binding, signal?: AbortSignal): Pro
     if (session !== null) {
       const current = await invokeOrca(binding, ['orchestration', 'run-current'], noExtras);
       if (current.verdict.kind !== 'ok') {
+        const fenced = probeFencedResult(current.verdict);
+        if (fenced !== null) return fenced;
         return { status: 'unknown', error: err('run_current_unverified', 'run-current did not return a usable receipt') };
       }
       const currentRun = current.verdict.result.run;
@@ -286,19 +303,17 @@ export async function verifyBinding(binding: Binding, signal?: AbortSignal): Pro
     return { status: 'ok', receipt: { role: 'coordinator', runId: binding.runId, runtimeId: status.verdict.receipt.runtimeId ?? null } };
   }
 
-  // Worker: the Dispatch attempt itself is the authority.
-  if (session === null) {
-    return {
-      status: 'blocked',
-      error: err('caller_unverified', 'worker origin cannot be proven: Orca resolves no caller session here'),
-    };
-  }
+  // Worker scope comes from the current native Dispatch, not the supplied IDs
+  // alone. Pi/OMP panes can have no reported session; native mutation gates
+  // remain the origin authority, as for sessionless coordinators.
   const dispatchShow = await invokeOrca(
     binding,
     ['orchestration', 'dispatch-show', '--task', binding.taskId as string],
     noExtras,
   );
   if (dispatchShow.verdict.kind !== 'ok') {
+    const fenced = probeFencedResult(dispatchShow.verdict);
+    if (fenced !== null) return fenced;
     const code = dispatchShow.verdict.kind === 'blocked' ? dispatchShow.verdict.code : 'dispatch_unverified';
     return { status: 'blocked', error: err(code, `Dispatch context for task ${binding.taskId} could not be shown`) };
   }
@@ -331,6 +346,9 @@ export async function verifyBinding(binding: Binding, signal?: AbortSignal): Pro
     };
   }
   const assigneeSession = strField(dispatch, 'assignee_orca_session_id');
+  if (assigneeSession !== null && session === null) {
+    return { status: 'blocked', error: err('caller_unverified', 'this Dispatch requires its reported caller session') };
+  }
   if (assigneeSession !== null && assigneeSession !== session) {
     return { status: 'fenced', error: err('session_mismatch', 'caller session is not the Dispatch assignee') };
   }
@@ -342,8 +360,13 @@ export async function verifyBinding(binding: Binding, signal?: AbortSignal): Pro
 
 function toMailMessage(raw: Record<string, unknown>): MailMessage | null {
   const id = strField(raw, 'id');
-  if (id === null) return null;
-  const message: MailMessage = { id, type: strField(raw, 'type') ?? 'status', payload: {} };
+  // A row without an explicit native type is unrepresentable: coercing it to
+  // 'status' could let an unidentified question be processed()ed and acked,
+  // so it fails the whole batch closed instead. Any present non-empty type
+  // string passes through — there is no local type allowlist.
+  const type = strField(raw, 'type');
+  if (id === null || type === null) return null;
+  const message: MailMessage = { id, type, payload: {} };
   let payload = raw.payload;
   if (typeof payload === 'string' && payload.length > 0) {
     try {
@@ -713,7 +736,9 @@ export class OrcaMailbox {
         }
         const denied = await this.admission();
         if (denied) return denied;
-        const summary: Record<string, unknown> = { probed: [], unprobeable: [] };
+        const probed: unknown[] = [];
+        const unprobeable: unknown[] = [];
+        const summary: Record<string, unknown> = { probed, unprobeable };
         const unresolved = this.store.unresolvedOps();
         let needFreshCheck = false;
         for (const entry of unresolved) {
@@ -730,15 +755,15 @@ export class OrcaMailbox {
             continue;
           }
           if (typeof entry.requestId !== 'string' || entry.requestId.length === 0) {
-            (summary.unprobeable as unknown[]).push({ opId: entry.opId, kind: entry.kind, reason: 'no native request ID observed' });
+            unprobeable.push({ opId: entry.opId, kind: entry.kind, reason: 'no native request ID observed' });
             continue;
           }
           const probe = await this.probeRequest(entry.requestId);
           if (probe === null) {
-            (summary.unprobeable as unknown[]).push({ opId: entry.opId, requestId: entry.requestId, probe: 'unreachable' });
+            unprobeable.push({ opId: entry.opId, requestId: entry.requestId, probe: 'unreachable' });
             continue;
           }
-          (summary.probed as unknown[]).push({ opId: entry.opId, requestId: entry.requestId, requestState: probe.state });
+          probed.push({ opId: entry.opId, requestId: entry.requestId, requestState: probe.state });
           if (probe.state === 'completed') {
             this.applyCompletedRecovery(entry, probe.receipt);
           }
@@ -871,50 +896,6 @@ export class OrcaMailbox {
         this.markHandled(target);
         return;
       }
-      case 'check': {
-        if (r === null) return;
-        const parsed = this.parseDelivery(r);
-        if (parsed.kind === 'malformed') return;
-        this.store.updateJournal(entry.opId, {
-          state: 'resolved',
-          outcome: 'ok',
-          ...(parsed.kind === 'delivery' ? { deliveryId: parsed.delivery.id } : {}),
-        });
-        if (parsed.kind === 'delivery') {
-          this.recordDelivery(parsed);
-          this.reconcileAfterCheck(parsed.delivery.id, entry.opId);
-        } else {
-          this.reconcileAfterCheck(null, entry.opId);
-        }
-        return;
-      }
-      case 'ack': {
-        if (r === null || Object.keys(r).length === 0) return;
-        const acked = strField(r, 'acknowledged');
-        if (acked !== null && entry.deliveryId !== undefined && acked !== entry.deliveryId) {
-          return; // the receipt speaks about a different delivery; proves nothing here
-        }
-        this.store.updateJournal(entry.opId, {
-          state: 'resolved',
-          outcome: 'ok',
-          ...(entry.deliveryId !== undefined ? { deliveryId: entry.deliveryId } : {}),
-        });
-        const parsed = this.parseDelivery(r);
-        const state = this.store.readState();
-        if (state.delivery?.deliveryId === entry.deliveryId) {
-          delete state.delivery;
-          this.store.writeState(state);
-        }
-        if (parsed.kind === 'delivery') {
-          this.recordDelivery(parsed);
-          this.reconcileAfterCheck(parsed.delivery.id, entry.opId);
-        } else if (parsed.kind === 'none') {
-          this.reconcileAfterCheck(null, entry.opId);
-        }
-        // A malformed new batch in the same receipt: nothing is recorded;
-        // native replay will surface it on the next check.
-        return;
-      }
     }
   }
 
@@ -970,11 +951,15 @@ export class OrcaMailbox {
     }
   }
 
+
   /**
-   * Faithful whole-batch validation. EVERY message must be representable,
-   * count (when natively reported) must equal the batch length, and a
-   * non-empty batch must carry a usable deliveryId — otherwise the batch is
-   * malformed: nothing is filtered, recorded, or acknowledged.
+   * Faithful whole-batch validation. An absent `messages` field is never a
+   * proof of emptiness: only an actual array counts, `count` (when natively
+   * reported) must equal the batch length, every message must be
+   * representable, and an observed-empty batch must carry the explicit
+   * `deliveryId: null` identity — `deliveryId` must otherwise be a usable
+   * non-empty string. Anything else is malformed: nothing is filtered,
+   * recorded, or acknowledged.
    */
   private parseDelivery(r: Record<string, unknown>): ParsedBatch {
     const messagesRaw = r.messages;
@@ -982,16 +967,15 @@ export class OrcaMailbox {
     if (count !== undefined && (typeof count !== 'number' || !Number.isInteger(count) || count < 0)) {
       return { kind: 'malformed' };
     }
-    if (messagesRaw !== undefined && !Array.isArray(messagesRaw)) {
+    if (!Array.isArray(messagesRaw)) {
       return { kind: 'malformed' };
     }
-    const list = Array.isArray(messagesRaw) ? messagesRaw : [];
-    if (count !== undefined && count !== list.length) {
+    if (count !== undefined && count !== messagesRaw.length) {
       return { kind: 'malformed' };
     }
     const messages: MailMessage[] = [];
     const pointers: DeliveryMessagePointer[] = [];
-    for (const raw of list) {
+    for (const raw of messagesRaw) {
       if (!isRecord(raw)) return { kind: 'malformed' };
       const message = toMailMessage(raw);
       if (message === null) return { kind: 'malformed' };
@@ -1004,7 +988,9 @@ export class OrcaMailbox {
       });
     }
     if (messages.length === 0) {
-      return { kind: 'none' };
+      // The native empty-batch shape is `deliveryId: null`; an empty batch
+      // claiming a non-empty delivery identity is not a faithful view.
+      return r.deliveryId === null ? { kind: 'none' } : { kind: 'malformed' };
     }
     const deliveryId = r.deliveryId;
     if (typeof deliveryId !== 'string' || deliveryId.length === 0) {
@@ -1107,9 +1093,15 @@ export class OrcaMailbox {
         const parsed = this.parseDelivery(r);
         if (parsed.kind === 'malformed') {
           // Fail closed: the batch is never filtered into a partial view and
-          // never acknowledged. The op resolves (the command ran) but nothing
-          // is recorded; the next check gets the untouched native replay.
-          this.store.updateJournal(entry.opId, { state: 'resolved', outcome: 'unknown' });
+          // never acknowledged. A plain check resolves — the command ran and
+          // the untouched native replay remains the safe reconciliation path.
+          // An ack receipt that cannot prove consumption leaves the intent
+          // UNRESOLVED (not resolved-unknown): resolving it would admit a
+          // blind ack retry that could consume whatever batch sits at the
+          // head by then. Only recover()'s fresh-check proof closes it.
+          if (kind === 'check') {
+            this.store.updateJournal(entry.opId, { state: 'resolved', outcome: 'unknown' });
+          }
           return {
             status: 'unknown',
             error: err('malformed_batch', 'check receipt could not be represented faithfully; nothing recorded or acknowledged'),
@@ -1121,6 +1113,21 @@ export class OrcaMailbox {
         if (parsed.kind === 'delivery') this.recordDelivery(parsed);
         if (!timedOut) this.reconcileAfterCheck(observed, entry.opId);
         if (kind === 'ack') {
+          // Consumption is proven only by an exact acknowledged ID, a
+          // faithful different batch, or a non-timeout explicit-empty
+          // receipt; a positive acknowledged field stays valid even when
+          // the receipt also reports timedOut. Same-batch replay or a
+          // timeout without independent consumption proof stays unresolved.
+          const acknowledged = strField(r, 'acknowledged');
+          const consumed = ackedId !== undefined && observed !== ackedId
+            && (acknowledged === ackedId || parsed.kind === 'delivery' || !timedOut);
+          if (!consumed) {
+            return {
+              status: 'unknown',
+              error: err('ack_unproven', 'ack receipt did not prove consumption of the attempted delivery; the intent stays unresolved'),
+              receipt: this.pointerReceipt(verdict),
+            };
+          }
           const state = this.store.readState();
           if (ackedId !== undefined && state.delivery?.deliveryId === ackedId) {
             delete state.delivery;

@@ -137,6 +137,10 @@ function errorResult(code: string, message: string): { status: 'unknown'; error:
   return { status: 'unknown', error: { code, message } };
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /**
  * Read + parse + validate a binding JSON file. Errors are reported with the
  * caller's file noun so codes/messages stay stable per command.
@@ -146,18 +150,18 @@ function loadBindingFile(file: string, noun: string): Binding | { code: string; 
   try {
     raw = fs.readFileSync(file, 'utf8');
   } catch (err) {
-    return { code: `${noun}-unreadable`, message: `${file}: ${(err as Error).message}` };
+    return { code: `${noun}-unreadable`, message: `${file}: ${errorMessage(err)}` };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch (err) {
-    return { code: `${noun}-invalid`, message: `${file} is not JSON: ${(err as Error).message}` };
+  } catch {
+    return { code: `${noun}-invalid`, message: `${file} is not JSON` };
   }
   try {
     return validateBinding(parsed);
   } catch (err) {
-    return { code: 'binding-invalid', message: (err as Error).message };
+    return { code: 'binding-invalid', message: errorMessage(err) };
   }
 }
 
@@ -189,7 +193,7 @@ async function cmdBind(flags: { [k: string]: string | true }, context: string | 
     fs.renameSync(tmp, contextPath);
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch { /* best effort */ }
-    return { output: { status: 'unknown', command: 'bind', error: { code: 'context-write-failed', message: `${contextPath}: ${(err as Error).message}` } }, code: 2 };
+    return { output: { status: 'unknown', command: 'bind', error: { code: 'context-write-failed', message: `${contextPath}: ${errorMessage(err)}` } }, code: 2 };
   }
   return {
     output: {
@@ -210,7 +214,7 @@ export async function main(argv: string[], io?: CliIo): Promise<number> {
   try {
     parsed = parseArgv(argv);
   } catch (err) {
-    emit.out(JSON.stringify(errorResult('usage', (err as Error).message)));
+    emit.out(JSON.stringify(errorResult('usage', errorMessage(err))));
     return 2;
   }
   const { command, positional, flags } = parsed;
@@ -317,7 +321,7 @@ export async function main(argv: string[], io?: CliIo): Promise<number> {
       emit.err(`orca-mailbox: ${err.message}`);
       return 2;
     }
-    emit.out(JSON.stringify(errorResult('internal', (err as Error).message ?? String(err))));
+    emit.out(JSON.stringify(errorResult('internal', errorMessage(err))));
     return 2;
   }
 }

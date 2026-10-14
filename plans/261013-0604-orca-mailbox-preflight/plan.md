@@ -1,7 +1,7 @@
 ---
 title: "orca-mailbox-preflight"
 description: "Independent Orca mailbox/recovery/preflight package with CLI and Pi/OMP adapters."
-status: in-progress
+status: completed
 priority: P1
 effort: ""
 tags: []
@@ -29,21 +29,21 @@ and sourced dependency checks. CLI and Pi/OMP tools use the same core.
 
 | # | Phase | Status |
 |---|-------|--------|
-| 1 | [Native protocol and recovery](./phase-01-protocol.md) | Pending |
-| 2 | [Dependency preflight and CLI](./phase-02-preflight-cli.md) | Pending |
-| 3 | [Pi and OMP adapters](./phase-03-adapters.md) | Pending |
-| 4 | [Build, installation and cutover](./phase-04-integration.md) | Pending |
-| 5 | [Verification and review](./phase-05-verification.md) | Pending |
+| 1 | [Native protocol and recovery](./phase-01-protocol.md) | Done |
+| 2 | [Dependency preflight and CLI](./phase-02-preflight-cli.md) | Done |
+| 3 | [Pi and OMP adapters](./phase-03-adapters.md) | Done |
+| 4 | [Build, installation and cutover](./phase-04-integration.md) | Done |
+| 5 | [Verification and review](./phase-05-verification.md) | Done |
 
 ## Success Criteria
 
-- [ ] Native IDs survive timeout/restart; unknown mutations never blind retry.
-- [ ] Full FIFO Delivery cannot be acknowledged with unprocessed messages.
-- [ ] Required dependency missing/unknown blocks; unrelated runtime does not.
-- [ ] Core/CLI run without harness SDKs.
-- [ ] Actual Pi and OMP mailbox/recovery smoke has evidence.
-- [ ] Installed CLI/adapters run without a source-checkout dependency.
-- [ ] Skill/callers use the new package; obsolete manual protocol is removed.
+- [x] Native IDs survive timeout/restart; unknown mutations never blind retry.
+- [x] Full FIFO Delivery cannot be acknowledged with unprocessed messages.
+- [x] Required dependency missing/unknown blocks; unrelated runtime does not.
+- [x] Core/CLI run without harness SDKs.
+- [x] Actual Pi and OMP mailbox/recovery smoke has evidence.
+- [x] Installed CLI/adapters run without a source-checkout dependency.
+- [x] Skill/callers use the new package; obsolete manual protocol is removed.
 
 ## Constraints and non-goals
 
@@ -60,5 +60,11 @@ integration. Exercise CLI preflight gates and native mailbox scenarios with
 isolated artifacts, then launch actual Pi/OMP adapters and prove same-ID
 recovery. Record any unreachable runtime/auth prerequisites precisely; do
 not mark a phase complete without its required evidence.
+
+Observed commands, same-ID receipts, review fixes and cleanup accounting are in
+[phase-05-verification.md](./phase-05-verification.md#evidence).
+Implementation acceptance is complete; the separate native verification Run
+remains preserved and completion-ineligible because two Pi terminals are
+user-owned without retention authorization. They were not forced closed.
 
 <!-- slug: orca-mailbox-preflight -->

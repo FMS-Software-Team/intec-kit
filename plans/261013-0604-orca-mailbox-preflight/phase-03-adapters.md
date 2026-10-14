@@ -11,11 +11,11 @@ status: todo
 
 ## Requirements
 
-- [ ] Valid tool schemas for actual Pi and OMP SDKs.
-- [ ] One shared core for protocol, preflight and recovery.
-- [ ] Explicit verified binding and durable session-local pointer.
-- [ ] Automatic reconciliation and pending reminder across session/compaction.
-- [ ] Missing or stale binding refuses mutation; no native integration override.
+- [x] Valid tool schemas for actual Pi and OMP SDKs.
+- [x] One shared core for protocol, preflight and recovery.
+- [x] Explicit verified binding and durable session-local pointer.
+- [x] Automatic reconciliation and pending reminder across session/compaction.
+- [x] Missing or stale binding refuses mutation; no native integration override.
 
 ## Implementation
 
