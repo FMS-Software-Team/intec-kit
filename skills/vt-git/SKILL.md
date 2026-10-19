@@ -1,16 +1,17 @@
 ---
 name: vt-git
-description: "Git commit / push / PR workflow cho mọi repo — tự detect GitHub (gh) hay GitLab (glab) từ remote. Ba flag: --br (tạo branch mới từ change), --cm (luôn commit trực tiếp tại branch hiện tại), --pr <branch> (commit tại branch hiện tại + push + tạo PR/MR vào đúng <branch> đích — BẮT BUỘC truyền branch, KHÔNG hỏi lại user, KHÔNG tự suy đoán default). Tuân thủ Conventional Commits, commits nguyên tử, không lẫn file 'linh tinh'. Đặc thù repo vif (GitLab git.vietinfo.tech:8443) → references/vif.md. Triggers on: git commit, cm, cp, pr, push, merge request, pull request, glab, gh, tạo PR, commit và push, --br, --cm, --pr."
+description: "Git commit / pull / push / PR workflow cho mọi repo — tự detect GitHub (gh) hay GitLab (glab) từ remote. Bốn flag: --br (tạo branch mới từ change), --cm (luôn commit trực tiếp tại branch hiện tại), --pull <branch> (fetch + merge <branch> vào branch đang checkout để lấy code mới nhất; tự resolve conflict nếu chắc chắn, không thì hỏi user), --pr <branch> (commit tại branch hiện tại + push + tạo PR/MR vào đúng <branch> đích — BẮT BUỘC truyền branch, KHÔNG hỏi lại user, KHÔNG tự suy đoán default). Tuân thủ Conventional Commits, commits nguyên tử, không lẫn file 'linh tinh'. Đặc thù repo vif (GitLab git.vietinfo.tech:8443) → references/vif.md. Triggers on: git commit, cm, cp, pr, pull, push, merge request, pull request, glab, gh, tạo PR, commit và push, cập nhật code mới nhất, resolve conflict, --br, --cm, --pull, --pr."
 ---
 
-# Git Workflow — --br / --cm / --pr <branch>
+# Git Workflow — --br / --cm / --pull <branch> / --pr <branch>
 
-Workflow git có hệ thống cho mọi repo (GitHub `gh` hoặc GitLab `glab`, detect từ remote). Ba flag (`--pr` bắt buộc kèm branch đích):
+Workflow git có hệ thống cho mọi repo (GitHub `gh` hoặc GitLab `glab`, detect từ remote). Bốn flag (`--pull` và `--pr` bắt buộc kèm branch đích):
 
 | Flag | Ý nghĩa | Kết quả |
 |------|---------|---------|
 | `--br` | **Branch** — tạo branch mới từ change, đặt tên theo change | branch mới, KHÔNG commit |
 | `--cm` | **Commit** — commit trực tiếp tại branch hiện tại | 1 commit nguyên tử trên branch |
+| `--pull <branch>` | **Pull** — fetch + merge **`<branch>`** vào branch đang checkout | branch hiện tại chứa code mới nhất của `<branch>` |
 | `--pr <branch>` | **Pull Request** — commit + push + tạo PR/MR vào **`<branch>` do user chỉ định** | commit + push + PR/MR URL |
 
 ## Khám phá repo (chạy đầu tiên)
@@ -136,6 +137,55 @@ Sau mỗi lệnh, tóm tắt ngắn:
 
 ---
 
+## Lệnh `--pull <branch>` — Lấy code mới nhất của `<branch>` về branch đang checkout
+
+Mục đích: đồng bộ branch hiện tại với latest code của `<branch>` (thường là `dev`) trước khi làm tiếp / trước khi tạo MR. Merge (KHÔNG rebase) để giữ nguyên history branch đã push — repo vif dùng merge-commit.
+
+### Bước
+1. **Bắt buộc có `<branch>`** — `--pull` thiếu branch đích là lỗi tham số: dừng, yêu cầu user gọi lại (vd `--pull dev`). KHÔNG tự đoán `dev`/`master`/`main`, KHÔNG suy từ flow 2 tầng.
+   - `<branch>` không tồn tại trên remote → dừng, báo user (gợi ý `git remote show origin`).
+2. **Quan sát trạng thái**
+   ```bash
+   git status --short
+   git branch --show-current
+   ```
+   - Working tree **dirty** → dừng, báo user commit trước (`--cm`) hoặc stash tay. KHÔNG tự stash/commit hộ.
+   - Đang ở branch chính (`dev`/`master`/`main`) và `<branch>` khác → vẫn cho phép, nhưng báo rõ đang merge vào branch chính.
+3. **Fetch + merge**
+   ```bash
+   git fetch origin <branch>
+   git merge origin/<branch> --no-edit
+   ```
+   - `Already up to date.` → báo "đã là mới nhất", xong.
+   - Merge sạch (không conflict) → sang bước 5.
+4. **Xử lý conflict** — chỉ khi `git merge` để lại conflict. Liệt kê file conflict:
+   ```bash
+   git status --short        # UU / AA / DU / UD / AU / UA
+   ```
+   Phân loại và xử lý theo thứ tự:
+   | Loại file conflict | Cách xử lý |
+   |--------------------|-----------|
+   | Lockfile (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `go.sum`, `composer.lock`, `Cargo.lock`, `poetry.lock`, `uv.lock`) | KHÔNG sửa marker tay: lấy phía ours rồi regenerate (`npm install` / `pnpm install` / `go mod tidy` / ...). Không regenerate được → hỏi user |
+   | Generated/build artifact (`dist/`, `build/`, `*.min.*`, `*.snap` generated) | Lấy theirs (`git checkout --theirs <path>`) rồi regenerate nếu repo có lệnh build. Không chắc → hỏi user |
+   | Conflict chỉ do format/whitespace | Resolve bằng cách chạy formatter/lint của repo trên file đó |
+   | Conflict logic rõ ràng (một phía chỉ thêm dòng, hai phía sửa disjoint, diff đọc hiểu được ngay) | Resolve, giữ cả hai thay đổi đúng nghĩa |
+   | Hai phía sửa cùng một logic/biểu thức mà không suy ra được ý định | **KHÔNG đoán** → giữ nguyên trạng thái merge, hỏi user |
+   - Sau mỗi file resolve: `git add <path>` (tường minh, không `git add -A`).
+   - Xong hết → hoàn tất merge:
+     ```bash
+     git commit --no-edit      # merge commit, giữ subject mặc định "Merge ..."
+     ```
+   - Nếu có file không tự resolve được → **giữ nguyên merge đang dở** (KHÔNG `git merge --abort` trừ khi user yêu cầu), báo user: danh sách file conflict + đoạn conflict + 2 lựa chọn của từng file, chờ user quyết.
+5. **Verify sau merge** — nếu merge chạm code cần build (`.cs`, `.ts`, `.go`, `.py`...) → chạy build/lint của repo, phải xanh. Đỏ do conflict resolve sai → báo user, không tự commit tiếp.
+6. **Báo cáo**: branch hiện tại, `<branch>` đã merge, số file thay đổi + `+/-` (`git diff HEAD@{1} --stat` sau merge), danh sách conflict đã resolve (nếu có), kết quả build. Lưu ý: `git show --stat HEAD` trên merge commit KHÔNG in `--stat` (chỉ header) — luôn dùng `git diff HEAD@{1} --stat`.
+
+### Lưu ý
+- KHÔNG push sau khi pull (không nằm trong phạm vi `--pull`). Muốn push/MR → `--pr <branch>`.
+- KHÔNG dùng `git pull` trần (không truyền branch, dễ pull nhầm target) và KHÔNG `--rebase` mặc định trên branch đã push.
+- Conflict kiểu "modify/delete" (`DU`/`UD`): giữ bản modify nếu file vẫn còn được dùng, xoá nếu upstream đã remove có chủ đích — không chắc thì hỏi user.
+
+---
+
 ## Lệnh `--pr <branch>` — Commit + Push + PR (GitHub) / MR (GitLab)
 
 ### Bước
@@ -216,7 +266,12 @@ Sau mỗi lệnh, tóm tắt ngắn:
 |-------------|-------------|-------|
 | pre-commit hook sửa file rồi commit vẫn OK | hook format + re-stage | bình thường, không cần can thiệp |
 | `git commit` báo "nothing to commit" | working tree clean | báo user, bỏ qua |
-| push reject / non-fast-forward | remote ahead | `git pull --rebase origin <branch>` → push lại |
+| push reject / non-fast-forward | remote ahead | `--pull <branch>` (merge) → push lại; branch cá nhân chưa share có thể `git pull --rebase origin <branch>` |
+| `git merge` báo "Already up to date" | branch đã có latest | bình thường, báo user, không phải lỗi |
+| `--pull` working tree dirty | có change chưa commit | dừng, user commit (`--cm`) hoặc stash trước rồi gọi lại |
+| conflict chỉ ở lockfile / file generated | merge marker trong file sinh tự động | lấy ours rồi regenerate, KHÔNG sửa marker tay |
+| conflict hai phía sửa cùng logic | không suy ra được ý định | KHÔNG đoán — giữ merge state, hỏi user |
+| `--pull` không kèm branch | thiếu input bắt buộc | dừng, báo lỗi tham số, chờ user gọi lại `--pull <branch>` |
 | `glab mr create` 401 / invalid_token | token expired hoặc config sai key | xem `references/vif.md` (debug glab); test token bằng `curl` trước khi quy kết expired |
 | `glab mr create` "already exists" | MR cho branch đã có | `glab mr list --source-branch <branch>` lấy URL, không tạo mới |
 | `glab mr create` "none of the git remotes correspond to GITLAB_HOST" | default `host:` trong config không khớp remote (mismatch port) | xem `references/vif.md` — host có port |
@@ -234,6 +289,10 @@ Sau mỗi lệnh, tóm tắt ngắn:
 - ❌ Gộp "linh tinh" (format, file tạm) vào commit feature.
 - ❌ `--force` push lên branch share / branch chính.
 - ❌ Tự merge PR/MR thay user.
+- ❌ Đoán branch cho `--pull` / `--pr` khi user không truyền — thiếu branch là lỗi tham số, hỏi lại chỉ để lấy branch.
+- ❌ `--pull` khi working tree dirty (tự ý stash/commit hộ user).
+- ❌ Resolve conflict bằng cách chọn bừa một phía hoặc sửa marker tay ở lockfile/file generated.
+- ❌ `git merge --abort` khi conflict chưa tự resolve — giữ nguyên state và hỏi user.
 - ❌ Sửa commit đã push lên branch share (cần rebase cẩn thận, báo user trước).
 - ❌ Chạy `--pr` không kèm branch, hoặc hỏi lại user "merge vào branch nào" — thiếu branch là lỗi tham số, báo lỗi và chờ user gọi lại.
 
