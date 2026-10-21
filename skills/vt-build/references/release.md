@@ -1,6 +1,6 @@
-# `--release` — Tag + GitLab Release note + verify CI
+# `--release` — Tag + GitLab Release note
 
-Core (C1–C6) đã chạy xong, và bước tạo/push tag như `references/bump.md` bước 1–4. Reference này lo phần **sau** khi tag đã lên remote: viết release note, đăng nó, verify CI đã build.
+Core (C1–C6) đã chạy xong, và bước tạo/push tag như `references/bump.md` bước 1–4. Reference này lo phần **sau** khi tag đã lên remote: viết release note, đăng nó, báo cáo.
 
 Thứ tự bắt buộc: **push tag trước** rồi mới tạo release — GitLab Release trỏ vào tag phải tồn tại sẵn.
 
@@ -88,18 +88,13 @@ glab api projects/<url-encoded-path>/releases/v<new> | jq '{tag_name, name, crea
 glab api projects/<url-encoded-path>/releases/v<new> | jq -r '.description' | grep -n '<chuỗi vừa sửa>'
 ```
 
-## 4. Verify CI đã build — bắt buộc, đừng đoán
+## 4. CI — KHÔNG đợi pipeline
 
-Push tag xong **không** có nghĩa image đã có. Kiểm tra pipeline:
+Skill **dừng sau khi push tag + đăng release note** — không poll `glab ci list`, không chờ job `success`. CI đọc tag và tự build image `<registry>/<project>:v<new>` (và `:latest`) theo `.gitlab-ci.yml`.
 
-```bash
-glab ci list -R <group/repo> | head -8                       # dòng Ref = v<new>, State = (success)
-glab api "projects/<url-encoded-path>/pipelines/<iid>/jobs" | jq -r '.[] | "\(.name) \(.status) \(.stage)"'
-```
-
-- Pipeline có `Ref: v<new>` nghĩa là CI đã bắt tag. Job `validate`/`build` phải `success`.
-- Không thấy pipeline nào cho ref tag → repo **chưa đấu dây CI** (hoặc runner chưa gắn) → **nói rõ với user: tag đã tạo nhưng chưa build ra image nào**; không tự chạy build thay CI.
-- Pipeline `failed` → đọc log (`glab ci trace <job-id>`), báo user; sửa pipeline là việc riêng, ngoài phạm vi skill.
+- Repo có CI đọc tag (mục 5) → báo user "CI sẽ tự build từ tag `v<new>`" rồi kết thúc.
+- `grep -n 'CI_COMMIT_TAG' .gitlab-ci.yml` rỗng → repo **chưa đấu dây CI** → **nói rõ với user: tag đã tạo nhưng chưa build ra image nào**; không tự chạy build thay CI.
+- Chỉ kiểm tra pipeline khi user yêu cầu → `glab ci list -R <group/repo> | head -8` (Ref = `v<new>`); pipeline `failed` → `glab ci trace <job-id>`, báo user — sửa pipeline ngoài phạm vi skill.
 
 ## 5. Định dạng tag CI chấp nhận
 
@@ -111,12 +106,12 @@ grep -n 'CI_COMMIT_TAG' .gitlab-ci.yml
 
 Ví dụ iam-service: release `^v?[0-9]+\.[0-9]+\.[0-9]+$` → `:<tag>` + `:latest`; RC `^v?[0-9]+\.[0-9]+\.[0-9]+-rc\.?[0-9]+$` → `:<tag>` + `:rc-latest` (không `:latest`).
 
-- Có CI đọc tag → skill **dừng ở push tag + verify**, CI tự build image. KHÔNG chạy `make build`/`make release` (làm lại việc CI đã làm, dễ đẩy image sai tag).
+- Có CI đọc tag → skill **dừng ở push tag + release note**, CI tự build image (không đợi pipeline). KHÔNG chạy `make build`/`make release` (làm lại việc CI đã làm, dễ đẩy image sai tag).
 - Repo đang chuyển đổi sang tag-based nhưng `Makefile` vẫn đọc file version đã xóa (iam-service: `head -n 1 version.txt` → `VERSION=dev`) → `make release` push `:dev` và `:latest` **sai**, không bao giờ mang tag. Báo user dùng tag qua CI; **KHÔNG tự sửa Makefile/pipeline** (ngoài phạm vi skill).
 
 ## 6. Báo cáo
 
 - Version cũ → mới + lý do SemVer; bảng phân loại change.
 - URL release note đã đăng.
-- **Trạng thái CI kèm bằng chứng** (pipeline ref + jobs status) — hoặc nói rõ tag chưa được build nếu repo chưa đấu dây CI.
+- Nêu rõ CI sẽ tự build từ tag (skill không đợi pipeline) — hoặc nói rõ tag chưa được build nếu repo chưa đấu dây CI.
 - Cảnh báo nâng cấp đáng chú ý từ note.

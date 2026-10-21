@@ -30,7 +30,7 @@ Tiếng Việt, ngắn:
 - Bảng phân loại ngắn: change → type → ảnh hưởng.
 - Summary changelog đã đính kèm tag.
 - Đã tạo **annotated tag `v<new>` + push lên remote** (kèm output xác nhận).
-- **Nếu CI không trigger theo tag** (repo chưa đấu dây CI) → nói rõ tag vừa tạo **chưa được image/build nào sử dụng**; nếu CI có trigger theo tag → nói rõ CI sẽ tự build, skill dừng ở push tag.
+- **Nếu CI không trigger theo tag** (repo chưa đấu dây CI) → nói rõ tag vừa tạo **chưa được image/build nào sử dụng**; nếu CI có trigger theo tag → nói rõ CI sẽ tự build, skill dừng ở push tag (**không đợi pipeline**).
 
 ## Dừng ở đâu
 

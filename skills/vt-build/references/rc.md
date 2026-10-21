@@ -46,7 +46,7 @@ git tag -l 'v0.9.0-rc*' | sort -V | tail -1     # → v0.9.0-rc2 ⇒ RC kế ti�
    git tag -a v<base>-rc<N> -F <file-summary>
    git push origin v<base>-rc<N>
    ```
-5. **Verify CI**: pipeline ref `v<base>-rc<N>` → jobs `success`; image push `:<tag>` + `:rc-latest`, **không** `:latest` (kiểm tra log Kaniko có `--destination ...:rc-latest` và không có `:latest`).
+5. **KHÔNG đợi CI**: báo cáo xong là dừng — CI tự build image `:<tag>` + `:rc-latest` (không `:latest`). Chỉ kiểm tra pipeline khi user yêu cầu (vd log Kaniko có `--destination ...:rc-latest` và không có `:latest`).
 6. **(tuỳ chọn) release note cho RC**: nếu user muốn → `references/release.md`, ghi rõ trong note đây là **bản thử nghiệm**, không dùng production.
 
 ## Lưu ý

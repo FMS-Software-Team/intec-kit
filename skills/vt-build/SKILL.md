@@ -1,6 +1,6 @@
 ---
 name: vt-build
-description: "Version & release cho mọi repo vif theo SemVer. Flag-driven: --bump (annotated tag + push), --release (tag + GitLab Release note + verify CI), --note (chỉ release note cho tag có sẵn), --rc (release candidate), --check (dry-run), --rollback (xóa tag/release). Chi tiết từng flag nằm trong references/ (--release → references/release.md). Flow tag-based (vd iam-service): load tag gần nhất → check changelog sau tag → phân loại feat/fix/breaking → tạo annotated tag kèm summary changelog → push. Repo chưa có tag → fallback version file (version.txt/package.json/pyproject.toml). Quy ước 0.x pre-1.0, KHÔNG bump máy móc +1. Triggers on: bump version, bumb ver, tăng version, update version, version cho release, tạo release note, release note, SemVer, đẩy version lên, lên version mới, set version, release bằng tag, --release, --bump, --rc, --rollback."
+description: "Version & release cho mọi repo vif theo SemVer. Flag-driven: --bump (annotated tag + push), --release (tag + GitLab Release note), --note (chỉ release note cho tag có sẵn), --rc (release candidate), --check (dry-run), --rollback (xóa tag/release). Không đợi CI pipeline — dừng sau khi push tag + summary. Chi tiết từng flag nằm trong references/ (--release → references/release.md). Flow tag-based (vd iam-service): load tag gần nhất → check changelog sau tag → phân loại feat/fix/breaking → tạo annotated tag kèm summary changelog → push. Repo chưa có tag → fallback version file (version.txt/package.json/pyproject.toml). Quy ước 0.x pre-1.0, KHÔNG bump máy móc +1. Triggers on: bump version, bumb ver, tăng version, update version, version cho release, tạo release note, release note, SemVer, đẩy version lên, lên version mới, set version, release bằng tag, --release, --bump, --rc, --rollback."
 ---
 
 # Version & Release — vif (tag-based, SemVer)
@@ -12,7 +12,7 @@ description: "Version & release cho mọi repo vif theo SemVer. Flag-driven: --b
 | Flag | Ý nghĩa | Reference |
 |---|---|---|
 | *(không flag)* / `--bump` | Bump version: annotated tag + push | `references/bump.md` |
-| `--release` | Bump + tạo **GitLab Release (release note)** + verify CI pipeline | `references/release.md` |
+| `--release` | Bump + tạo **GitLab Release (release note)** | `references/release.md` |
 | `--note` | Chỉ tạo/cập nhật release note cho tag **đã có** (không bump) | `references/note.md` |
 | `--rc` | Tag release candidate `vX.Y.Z-rcN` (không ghi đè `:latest`) | `references/rc.md` |
 | `--check` | Dry-run: phân tích + in version đề xuất, **không tạo gì** | `references/check.md` |
@@ -146,4 +146,5 @@ Chore:
 - Nếu user nói "bump theo tôi / làm như cũ" nhưng trái SemVer → vẫn theo chuẩn, nêu rõ lý do; chỉ lệch khi user xác nhận rõ ràng.
 - Không thêm prerelease vào version khi user chưa yêu cầu (trừ `--rc`) — chỉ tăng số có sẵn.
 - Không đụng version của dependency (chỉ version của chính dự án) và không sửa code build pipeline khi user chưa yêu cầu.
-- **Kiểm tra build pipeline có đọc tag không** trước khi kết luận release xong — xem `references/release.md` (verify CI) và `references/rc.md`.
+- **KHÔNG đợi CI pipeline** — skill dừng sau khi push tag (+ release note nếu `--release`/`--note`) + báo cáo summary. CI đọc tag tự build; chỉ kiểm tra pipeline khi user yêu cầu.
+- Vẫn **đọc `.gitlab-ci.yml` trước khi tag** để đảm bảo format tag CI chấp nhận — xem `references/release.md` mục 5 và `references/rc.md`.
