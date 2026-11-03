@@ -1,6 +1,6 @@
 ---
 name: vt-git
-description: "Git commit / pull / push / PR workflow cho mọi repo — tự detect GitHub (gh) hay GitLab (glab) từ remote. Bốn flag: --br (tạo branch mới từ change), --cm (luôn commit trực tiếp tại branch hiện tại), --pull <branch> (fetch + merge <branch> vào branch đang checkout để lấy code mới nhất; tự resolve conflict nếu chắc chắn, không thì hỏi user), --pr <branch> (commit tại branch hiện tại + push + tạo PR/MR vào đúng <branch> đích — BẮT BUỘC truyền branch, KHÔNG hỏi lại user, KHÔNG tự suy đoán default). Tuân thủ Conventional Commits, commits nguyên tử, không lẫn file 'linh tinh'. Đặc thù repo vif (GitLab git.vietinfo.tech:8443) → references/vif.md. Triggers on: git commit, cm, cp, pr, pull, push, merge request, pull request, glab, gh, tạo PR, commit và push, cập nhật code mới nhất, resolve conflict, --br, --cm, --pull, --pr."
+description: "Git commit / pull / push / PR workflow cho mọi repo — tự detect GitHub (gh) hay GitLab (glab) từ remote. Bốn flag: --br (tạo branch mới từ change), --cm (luôn commit trực tiếp tại branch hiện tại), --pull <branch> (fetch + merge <branch> vào branch đang checkout để lấy code mới nhất; tự resolve conflict nếu chắc chắn, không thì hỏi user), --pr <branch> (commit tại branch hiện tại + push + tạo PR/MR vào đúng <branch> đích — BẮT BUỘC truyền branch, KHÔNG hỏi lại user, KHÔNG tự suy đoán default). Tuân thủ Conventional Commits, commits nguyên tử, không lẫn file 'linh tinh' hay plan report/tài liệu rác do session tự sinh (trừ khi user yêu cầu). Đặc thù repo vif (GitLab git.vietinfo.tech:8443) → references/vif.md. Triggers on: git commit, cm, cp, pr, pull, push, merge request, pull request, glab, gh, tạo PR, commit và push, cập nhật code mới nhất, resolve conflict, --br, --cm, --pull, --pr."
 ---
 
 # Git Workflow — --br / --cm / --pull <branch> / --pr <branch>
@@ -40,6 +40,7 @@ git remote show origin           # default branch (HEAD) + remote branches
 - **Tách** các thay đổi không liên quan thành commit riêng. Ví dụ: đang làm `feat: X` mà format lại config → thành 2 commit (`feat:` + `style:`), không gộp.
 - Chỉ stage **chính xác** file thuộc về commit đó — dùng `git add <path>` tường minh, **không** `git add .` / `git add -A` mù quáng.
 - Loại trừ cruft: file build artifact (`bin/`, `obj/`, `node_modules/`, `dist/`, `build/`), file tạm (`*.swp`, `*.orig`), log, `.DS_Store`. Chúng phải ở `.gitignore`; nếu lọt vào staged → unstage ngay.
+- **KHÔNG commit "tài liệu rác"** — artefact do chính session sinh ra, không phải deliverable: plan artefact (`plans/<date>-<slug>/`, `plans/reports/**`, `plans/journals/**`), file note/handoff/summary/progress tạm mà user không yêu cầu. Mặc định KHÔNG stage — để untracked và liệt kê trong báo cáo. Chỉ commit khi user nói rõ ("commit cả plan/report"), hoặc file là deliverable/tài liệu repo có chủ đích (task "viết plan/docs", README, docs/ thật, CHANGELOG, ADR → type `docs:`). File `.md` mới mà không rõ là rác hay tài liệu → bỏ qua, hỏi user.
 
 ### 3. Conventional Commits
 Format: `<type>: <description>`
@@ -121,6 +122,7 @@ Sau mỗi lệnh, tóm tắt ngắn:
    - Nếu có nhóm file "linh tinh" (format, chore kèm feature) → tách: commit feature trước, chore/style sau.
 5. **Stage chính xác** — `git add <path1> <path2> ...`, KHÔNG `git add -A`.
    - Loại cruft: kiểm tra `git status --short` không có `bin/` `obj/` `node_modules/` `*.orig` v.v. trong staged. Nếu có → `git restore --staged <path>`.
+   - Loại artefact session (plan/report/note tạm do session sinh — mục 2): KHÔNG stage, để untracked; liệt kê vào báo cáo ở bước 8.
 6. **Soạn commit message** — theo Conventional Commits (mục 3). Nếu repo có quy ước feature (vd FR) → theo repo.
 7. **Commit**
    ```bash
@@ -129,7 +131,7 @@ Sau mỗi lệnh, tóm tắt ngắn:
    git commit -m "<type>: <subject>" -m "<body chi tiết (tuỳ chọn)>"
    ```
    Pre-commit hook (nếu có) tự format + re-stage. Nếu hook báo có thay đổi sau re-stage → commit vẫn thành công; diffextra là do format.
-8. **Báo cáo**: in ra `git show --stat HEAD` (hash, subject, file list + +/-) + branch hiện tại.
+8. **Báo cáo**: in ra `git show --stat HEAD` (hash, subject, file list + +/-) + branch hiện tại + artefact session đã bỏ qua (nếu có).
 
 ### Lưu ý
 - Nếu working tree clean → báo "Không có gì để commit", KHÔNG tạo empty commit.
@@ -278,6 +280,7 @@ Mục đích: đồng bộ branch hiện tại với latest code của `<branch>
 | `glab auth status` 401 dù vừa cấp token mới | config có duplicate host entry, token mới nằm dưới key sai | `glab auth login --hostname <host> --token <token>` ghi đè lên key đúng |
 | `gh pr create` báo đã có PR cho branch | PR tồn tại | `gh pr list --head <branch>` lấy URL, không tạo mới |
 | staged có `bin/` `obj/` `node_modules/` | thiếu .gitignore / cruft | `git restore --staged <path>`, thêm vào `.gitignore` |
+| staged có `plans/` artefact, report/summary/note `.md` do session sinh | tài liệu rác, không phải deliverable | `git restore --staged <path>`, để untracked; chỉ commit khi user yêu cầu |
 | commit chứa cả feature + format lẫn lộn | vi phạm nguyên tử | `git reset HEAD~1` (soft) → tách stage lại thành 2 commit |
 | `--pr` không kèm branch / agent định hỏi lại target | thiếu input bắt buộc | dừng, báo lỗi tham số, chờ user gọi lại `--pr <branch>` |
 
@@ -287,6 +290,7 @@ Mục đích: đồng bộ branch hiện tại với latest code của `<branch>
 - ❌ `git add .` / `git add -A` mù quáng — luôn stage tường minh.
 - ❌ Commit code không build được.
 - ❌ Gộp "linh tinh" (format, file tạm) vào commit feature.
+- ❌ Commit plan/report/journal/handoff/summary do session tự sinh khi user không yêu cầu — để untracked, liệt kê trong báo cáo; chỉ commit deliverable `docs:` user đã chốt.
 - ❌ `--force` push lên branch share / branch chính.
 - ❌ Tự merge PR/MR thay user.
 - ❌ Đoán branch cho `--pull` / `--pr` khi user không truyền — thiếu branch là lỗi tham số, hỏi lại chỉ để lấy branch.
