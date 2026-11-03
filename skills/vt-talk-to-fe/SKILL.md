@@ -23,7 +23,7 @@ Use this skill khi user yêu cầu:
 Trước khi viết, xác định từ code/user cho từng endpoint — chỉ lấy tối thiểu:
 - **Method + path** (VD: `GET /api/orders/:id`)
 - **Auth**: cần token/bearer? permission/scope gì?
-- **curl mẫu**: nếu project có curl/swagger (VD: `swagger/api.swagger.json`, `*.pb.gw.go`), trích curl thực tế; nếu không có, viết curl chuẩn từ method + path + body
+- **curl mẫu**: nếu project có curl/swagger (VD: `swagger/api.swagger.json`, `*.pb.gw.go`), trích curl thực tế; nếu không có, viết curl chuẩn từ method + path + body. Base URL luôn là `http://localhost:<port>` (điền port thật của service) — không ghi host nội bộ/staging trong curl.
 - **Input**: field truyền vào (path/query/body), field nào bắt buộc
 - **Output**: field trả về, nghĩa ngắn gọn của từng field
 - Nếu không có đủ thông tin, nêu rõ phần còn thiếu thay vì bịa.
@@ -32,14 +32,14 @@ Trước khi viết, xác định từ code/user cho từng endpoint — chỉ l
 
 Dùng `references/jira-comment-template.md` làm khung. Bố cục:
 
-1. **Tiêu đề feature** — ngắn gọn, đúng feature.
-2. **Danh sách API** — mỗi endpoint một khối: `METHOD path` + mô tả 1 dòng, curl mẫu, bảng input, bảng output.
-3. **Xử lý lỗi** — liệt kê ngắn các case lỗi chính (status/error code + nguyên nhân), chỉ thêm bảng khi có case đặc biệt.
-4. **Note thêm** — chỉ khi cần (base URL, cơ chế bất đồng bộ, breaking change...).
+1. **Tiêu đề** — `[TICKET-KEY] [Tên feature] — API đã sẵn sàng cho FE`, kèm mention người FE bằng `[~accountid:<accountId>]` (tìm account qua `jira_search_assignable_users` khi có Jira MCP).
+2. **Quy ước chung** — bảng `Field / Giá trị → Quy ước` cho các behavior đặc biệt áp dụng cho mọi API: field filter có thể `null`, giá trị đặc biệt như `"unassigned"`, default phân trang, đơn vị tiền/số lượng.
+3. **Danh sách API** — mỗi endpoint một khối: `METHOD path` + mô tả 1 dòng, curl mẫu, bảng input, bảng output. Response giống API trước chỉ khác input thì ghi "Output giống API X" thay vì lặp bảng.
+4. **Xử lý lỗi** — bảng status + nguyên nhân; message lỗi dùng đúng wording BE trả về (check biến `Err*` trong usecase).
 
 ### Bước 3: Kiểm tra & bàn giao
 
-- Đảm bảo curl, tên field/JSON trong request/response khớp chính xác với code BE.
+- Chạy checklist cuối template: method/path/field khớp code BE, field optional/bucket đặc biệt đã ghi rõ, message lỗi đúng wording BE, tag đúng người FE, không lộ secret/host nội bộ.
 - Trình bày kết quả dạng markdown, user copy-paste lên Jira.
 
 ## Quy tắc viết
