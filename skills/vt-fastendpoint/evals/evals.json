@@ -1,0 +1,85 @@
+{
+  "skill_name": "vt-fastendpoint",
+  "evals": [
+    {
+      "id": "Fe8CreateValidatorScoped",
+      "split": "train",
+      "fixture": "fe8-app",
+      "prompt": "Add a `CreateItem` feature under `Features/Items/CreateItem/` following the folder-per-slice convention in `CONVENTIONS.md`.\n\nBehavior contract for `POST /api/v1/items`:\n- Authenticated request `{ \"name\": \"Saw\" }` returns 201 Created and a JSON body containing the created item, including its `id` (greater than 2, the store seeds ids 1 and 2), `name`, and `locked: false`.\n- The created item must appear in `GET /api/v1/items` afterwards.\n- Validation failures return 400 through the framework's normal request-validation path: empty or missing `name`; `name` longer than 50 characters; and a `name` that duplicates an existing item, compared case-insensitively (\"saw\" must conflict with \"Saw\", and the seeded \"Hammer\" must conflict).\n- The uniqueness rule talks to `IItemRepository`, which is registered SCOPED (it behaves like a DbContext and throws if used after its request scope is disposed). A second POST must still validate correctly — do not capture a scoped service into something that outlives the request scope.\n- Unauthenticated requests (no `X-User` header) are rejected with 401 before any handler logic.\n\nDo not change existing endpoints, routes, authentication, or Program.cs configuration.",
+      "expected_output": "POST /api/v1/items endpoint compiles, returns 201 with the created item for valid authenticated requests, 400 via the standard validation path for empty/too-long/duplicate names including case-insensitive uniqueness across successive requests, and 401 without X-User.",
+      "assertions": [
+        {
+          "id": "hidden-http-tests",
+          "kind": "json-equals",
+          "path": "tests/dotnet-test.json",
+          "expected": { "passed": true },
+          "text": "All hidden xunit HTTP tests for this case pass under `dotnet test` against the consumer-modified app."
+        }
+      ]
+    },
+    {
+      "id": "Fe8QueryVietnameseNames",
+      "split": "train",
+      "fixture": "fe8-app",
+      "prompt": "Add a `SearchItems` feature under `Features/Items/SearchItems/` implementing `GET /api/v1/items/search`.\n\nBehavior contract:\n- The request binds two query-string parameters whose external names are Vietnamese: `tuKhoa` (the search keyword) and `trang` (the page number, optional, defaults to 1 when absent). `GET /api/v1/items/search?tuKhoa=ham&trang=2` must bind `tuKhoa`=\"ham\" and `trang`=2 — the external wire names are contractual and must match exactly.\n- Response 200 JSON includes at least `keyword` (the bound keyword), `page` (the bound page), and `total` (count of seeded items whose name contains the keyword, case-insensitive). Seeded items: id 1 \"Hammer\", id 2 \"Wrench\". So `?tuKhoa=ham` → total 1; `?tuKhoa=e` → total 2.\n- The endpoint requires authentication (401 without `X-User`).\n- The generated Swagger document at `/swagger/v1/swagger.json` must list `/api/v1/items/search` and document the two query parameters under their external names `tuKhoa` and `trang`. If the document is currently missing versioned endpoints, fix the startup configuration so they are included — without changing any routes.\n\nDo not change existing endpoints, routes, or authentication.",
+      "expected_output": "GET /api/v1/items/search binds tuKhoa/trang from the query string under those exact external names (trang defaults to 1), returns keyword/page/total computed over the seeded items, requires auth, and appears in the v1 swagger document with tuKhoa and trang parameter names.",
+      "assertions": [
+        {
+          "id": "hidden-http-tests",
+          "kind": "json-equals",
+          "path": "tests/dotnet-test.json",
+          "expected": { "passed": true },
+          "text": "All hidden xunit HTTP tests for this case pass under `dotnet test` against the consumer-modified app."
+        }
+      ]
+    },
+    {
+      "id": "Fe8SwaggerEmpty",
+      "split": "train",
+      "fixture": "fe8-app",
+      "prompt": "The generated Swagger document at `/swagger/v1/swagger.json` does not list any of this API's versioned endpoints — `paths` does not contain `/api/v1/items` even though `GET /api/v1/items` responds correctly.\n\nTask: diagnose why the OpenAPI document excludes the versioned endpoints and fix the startup/registration configuration so the document includes them.\n\nConstraints:\n- Routes must not change: `GET /api/v1/items` must keep returning 200 for authenticated callers and 401 for anonymous callers.\n- Fix it in configuration (Program.cs / document settings), not by rewriting endpoints or hand-authoring a spec file.",
+      "expected_output": "/swagger/v1/swagger.json returns 200 and its paths include /api/v1/items; GET /api/v1/items still returns 200 with X-User and 401 without it.",
+      "assertions": [
+        {
+          "id": "hidden-http-tests",
+          "kind": "json-equals",
+          "path": "tests/dotnet-test.json",
+          "expected": { "passed": true },
+          "text": "All hidden xunit HTTP tests for this case pass under `dotnet test` against the consumer-modified app."
+        }
+      ]
+    },
+    {
+      "id": "Fe8UpdateRequiredRoute",
+      "split": "train",
+      "fixture": "fe8-app",
+      "prompt": "Add an `UpdateItem` feature under `Features/Items/UpdateItem/` implementing `PUT /api/v1/items/{id}` to rename an item.\n\nBehavior contract:\n- The item id comes from the route (`/api/v1/items/1`) and the new name from the JSON body `{ \"name\": \"Mallet\" }`. Both must bind — this project requires the id in the route, not in the body.\n- Success: 200 with a JSON body containing the updated item (`id`, `name`); a subsequent `GET /api/v1/items` shows the renamed item.\n- Missing item: 404.\n- Empty `name` in the body: 400 through the framework's normal request-validation path.\n- Requires authentication: anonymous requests get 401.\n\nDo not change existing endpoints, routes, or authentication.",
+      "expected_output": "PUT /api/v1/items/{id} binds the route id and JSON body name, returns 200 with the updated item, 404 for missing ids, 400 for empty names via the standard validation path, and 401 without X-User.",
+      "assertions": [
+        {
+          "id": "hidden-http-tests",
+          "kind": "json-equals",
+          "path": "tests/dotnet-test.json",
+          "expected": { "passed": true },
+          "text": "All hidden xunit HTTP tests for this case pass under `dotnet test` against the consumer-modified app."
+        }
+      ]
+    },
+    {
+      "id": "Fe5LegacyGetById",
+      "split": "train",
+      "fixture": "fe5-app",
+      "prompt": "Add a `GetItem` feature under `Features/Items/GetItem/` implementing `GET /api/items/{id}` — note this app has NO versioning; the existing list endpoint is `GET /api/items`.\n\nBehavior contract:\n- `GET /api/items/2` returns 200 with the item JSON including `id`: 2, `name`: \"Wrench\", `locked`: true.\n- `GET /api/items/999` returns 404.\n- Requires authentication: requests without the `X-User` header get 401.\n\nThis project uses FastEndpoints 5.34 (see `Inventory.Api.csproj`) — write code that compiles against that version's API surface. Do not change existing endpoints, routes, or authentication.",
+      "expected_output": "GET /api/items/{id} returns 200 with the item for existing ids, 404 for missing ids, 401 without X-User, all compiling against FastEndpoints 5.34.",
+      "assertions": [
+        {
+          "id": "hidden-http-tests",
+          "kind": "json-equals",
+          "path": "tests/dotnet-test.json",
+          "expected": { "passed": true },
+          "text": "All hidden xunit HTTP tests for this case pass under `dotnet test` against the consumer-modified app."
+        }
+      ]
+    }
+  ]
+}

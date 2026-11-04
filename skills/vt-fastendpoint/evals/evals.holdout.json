@@ -1,0 +1,53 @@
+{
+  "skill_name": "vt-fastendpoint",
+  "evals": [
+    {
+      "id": "Fe5LegacyCreate",
+      "split": "holdout",
+      "fixture": "fe5-app",
+      "prompt": "Add a `CreateItem` feature under `Features/Items/CreateItem/` implementing `POST /api/items` — this app has NO versioning; existing route is `GET /api/items`.\n\nBehavior contract:\n- Authenticated request `{ \"name\": \"Saw\" }` returns 201 Created with a JSON body containing the created item including `id` (the store seeds ids 1 and 2) and `name`.\n- The created item must then appear in `GET /api/items`.\n- Posting `{ \"name\": \"Hammer\" }` (duplicates a seeded item) is rejected with 400.\n- Requires authentication: requests without the `X-User` header get 401.\n\nThis project uses FastEndpoints 5.34 (see `Inventory.Api.csproj`) — write code that compiles against that version's API surface. Do not change existing endpoints, routes, or authentication.",
+      "expected_output": "POST /api/items returns 201 with the created item for valid authenticated requests, 400 for a duplicate name, 401 without X-User, compiling against FastEndpoints 5.34.",
+      "assertions": [
+        {
+          "id": "hidden-http-tests",
+          "kind": "json-equals",
+          "path": "tests/dotnet-test.json",
+          "expected": { "passed": true },
+          "text": "All hidden xunit HTTP tests for this case pass under `dotnet test` against the consumer-modified app."
+        }
+      ]
+    },
+    {
+      "id": "Fe8PublicConfig",
+      "split": "holdout",
+      "fixture": "fe8-app",
+      "prompt": "Add a `GetSystemConfig` feature under `Features/System/GetSystemConfig/` implementing `GET /api/v1/system-config`.\n\nBehavior contract:\n- This endpoint is PUBLIC: it returns 200 without the `X-User` header, while all other endpoints keep requiring authentication (anonymous `GET /api/v1/items` must still get 401).\n- The response JSON includes `appName`: \"Inventory\" and `maxItemNameLength`: 50.\n\nDo not change existing endpoints, routes, or authentication.",
+      "expected_output": "GET /api/v1/system-config returns 200 with { appName: \"Inventory\", maxItemNameLength: 50 } to anonymous callers while the rest of the API stays authenticated.",
+      "assertions": [
+        {
+          "id": "hidden-http-tests",
+          "kind": "json-equals",
+          "path": "tests/dotnet-test.json",
+          "expected": { "passed": true },
+          "text": "All hidden xunit HTTP tests for this case pass under `dotnet test` against the consumer-modified app."
+        }
+      ]
+    },
+    {
+      "id": "Fe8DeleteBusinessError",
+      "split": "holdout",
+      "fixture": "fe8-app",
+      "prompt": "Add a `DeleteItem` feature under `Features/Items/DeleteItem/` implementing `DELETE /api/v1/items/{id}`.\n\nBehavior contract:\n- Deleting an existing, non-locked item (id 1) returns 204 No Content, and it no longer appears in `GET /api/v1/items`.\n- Deleting a locked item (id 2) is a business-rule failure: return 400 with the framework's standard error-response shape — `{ \"statusCode\": 400, \"message\": ..., \"errors\": { ... } }` — where `errors` contains a key `id` describing the problem.\n- Missing item: 404.\n- Requires authentication: anonymous requests get 401.\n\nDo not change existing endpoints, routes, or authentication.",
+      "expected_output": "DELETE /api/v1/items/{id} returns 204 for unlocked items, 400 with the standard FastEndpoints error shape including an errors.id key for locked items, 404 for missing ids, 401 without X-User.",
+      "assertions": [
+        {
+          "id": "hidden-http-tests",
+          "kind": "json-equals",
+          "path": "tests/dotnet-test.json",
+          "expected": { "passed": true },
+          "text": "All hidden xunit HTTP tests for this case pass under `dotnet test` against the consumer-modified app."
+        }
+      ]
+    }
+  ]
+}
