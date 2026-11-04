@@ -104,17 +104,21 @@ export function planAgent(opts: ApplyOptions): { plan: Planned[]; lockEntries: L
     const dir = adapter.targetDir(e.type, home);
     const destPath = dir ? path.join(dir, e.dest) : '';
     const diskHash = destPath ? contentHash(destPath) : null;
-    if (diskHash !== null && diskHash !== e.hash) {
+    const diverged = diskHash !== null && diskHash !== e.hash;
+    if (diverged && !force) {
       plan.push({
         agent: adapter.id, type: e.type, dest: e.dest, destPath,
         source: e.source, status: 'local-modified', action: 'skip',
-        note: 'no longer in kit but locally modified — kept',
+        note: 'no longer in kit but locally modified — kept, use --force to remove',
       });
       nextLockEntries.push(e);
     } else {
       plan.push({
         agent: adapter.id, type: e.type, dest: e.dest, destPath,
-        source: e.source, status: 'extra', action: 'prune',
+        source: e.source,
+        status: diverged ? 'local-modified' : 'extra',
+        action: 'prune',
+        note: diverged ? 'removing locally modified copy (--force)' : undefined,
       });
     }
   }

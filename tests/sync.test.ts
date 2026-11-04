@@ -117,6 +117,28 @@ describe('planAgent + applyPlan', () => {
     expect(readLock(path.join(home, '.pi/agent')).entries).toHaveLength(0);
   });
 
+  it('keeps a locally modified copy whose resource left the manifest', () => {
+    const o = opts();
+    applyPlan(o, ...Object.values(planAgent(o)) as [never, never]);
+    fs.writeFileSync(path.join(dest('foo'), 'SKILL.md'), 'local hack');
+    const o2 = opts({ manifest: manifest([]) });
+    const { plan } = planAgent(o2);
+    expect(plan[0].status).toBe('local-modified');
+    expect(plan[0].action).toBe('skip');
+  });
+
+  it('--force prunes a locally modified copy whose resource left the manifest', () => {
+    const o = opts();
+    applyPlan(o, ...Object.values(planAgent(o)) as [never, never]);
+    fs.writeFileSync(path.join(dest('foo'), 'SKILL.md'), 'local hack');
+    const o2 = opts({ manifest: manifest([]), force: true });
+    const { plan, lockEntries } = planAgent(o2);
+    expect(plan[0].action).toBe('prune');
+    applyPlan(o2, plan, lockEntries);
+    expect(fs.existsSync(dest('foo'))).toBe(false);
+    expect(readLock(path.join(home, '.pi/agent')).entries).toHaveLength(0);
+  });
+
   it('respects targets — resource not targeting agent is skipped', () => {
     const o = opts({
       manifest: manifest([{ type: 'skill', path: 'skills/foo', targets: ['omp'] }]),

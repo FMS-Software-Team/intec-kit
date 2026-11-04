@@ -58,7 +58,7 @@ Harness không có trên máy → skip êm, không lỗi.
 - `targets` vắng = mọi agent. `installAs` đổi tên thư mục đích.
 - Resource có trong manifest nhưng không target agent đó → không cài.
 - Entry trong lockfile nhưng không còn trong manifest → **prune** ở lần apply kế
-  (trừ khi local-modified → giữ + warn).
+  (trừ khi local-modified → giữ + warn; thêm `--force` để prune luôn).
 
 ## Quy tắc an toàn (đừng vi phạm)
 
@@ -67,7 +67,10 @@ Harness không có trên máy → skip êm, không lỗi.
 - **`update` cần repo sạch** (đã commit/stash) vì nó `git pull --ff-only`; đang
   dev dở → dùng `--no-pull` hoặc `install` trực tiếp.
 - `remove` không xoá file user đã sửa (hash ≠ lockfile) — báo `local-modified`,
-  giữ nguyên.
+  giữ nguyên. Gỡ luôn: `remove <name> --force` (hoặc `install --force` sau đó —
+  entry vẫn còn trong lockfile nên prune được).
+- `remove` từ chối `--agent` (sửa manifest global) nhưng nhận `--home <dir>`;
+  khi thử nghiệm phải truyền `--home` để không prune nhầm harness thật.
 - Sau khi `remove`, nếu muốn xoá luôn `skills/<name>/` trong repo thì chạy lại
   với `--delete-source` (lần đầu chỉ gỡ manifest + agent copies).
 - CLI **không** đụng `~/.agents/skills` — không dùng nó làm trung gian.
