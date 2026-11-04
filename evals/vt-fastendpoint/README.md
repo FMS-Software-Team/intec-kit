@@ -4,8 +4,13 @@ Executable evaluation for the `vt-fastendpoint` skill. Each run launches a
 fresh `pi` consumer session against a fixture FastEndpoints app, then grades
 the result with real `dotnet test` HTTP tests the consumer never sees.
 
+The harness lives outside the skill package: `skills/vt-fastendpoint` is what
+`intec install` copies to harnesses, so fixtures, prompts and hidden tests stay
+in this repo directory only.
+
 ## Layout
 
+- `baselines/original-skill` — committed snapshot of the pre-rewrite skill (`--arm original`)
 - `fixtures/fe8-app` — ASP.NET Core net10.0 + FastEndpoints 8.3.0 (versioned, `api/v1` prefix)
 - `fixtures/fe5-app` — ASP.NET Core net8.0 + FastEndpoints 5.34.0 (legacy, unversioned `api` prefix)
 - `hidden-tests/cases/<CaseId>.cs` — xunit `WebApplicationFactory` tests, one file per case
@@ -25,16 +30,16 @@ holdout = `Fe5LegacyCreate`, `Fe8PublicConfig`, `Fe8DeleteBusinessError`.
 Run one (case, arm):
 
 ```bash
-python3 skills/vt-fastendpoint/evals/run_eval.py run \
-  --case Fe8SwaggerEmpty --arm original \
-  --skill plans/261104-0957-vt-fastendpoint-optimize/original-skill
+python3 evals/vt-fastendpoint/run_eval.py run \
+  --case Fe8SwaggerEmpty --arm original
 # or:
-skills/vt-fastendpoint/evals/run_case.sh Fe5LegacyGetById without_skill
-skills/vt-fastendpoint/evals/run_case.sh Fe8CreateValidatorScoped candidate   # defaults to live skills/vt-fastendpoint
+evals/vt-fastendpoint/run_case.sh Fe5LegacyGetById without_skill
+evals/vt-fastendpoint/run_case.sh Fe8CreateValidatorScoped candidate   # defaults to live skills/vt-fastendpoint
 ```
 
-Arms: `without_skill` (no skill in prompt), `original` (plan snapshot),
-`candidate` (live `skills/vt-fastendpoint` or `--skill <dir>`).
+Arms: `without_skill` (no skill in prompt), `original` (committed
+`baselines/original-skill` snapshot), `candidate` (live `skills/vt-fastendpoint`
+or `--skill <dir>`).
 
 Other subcommands:
 

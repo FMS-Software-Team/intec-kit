@@ -24,10 +24,9 @@ unconfined, so run arms on a dedicated checkout and treat the holdout split
 as compromised if any consumer inspected eval sources.
 
 Usage:
-  run_eval.py run --case Fe8SwaggerEmpty --arm original \
-      --skill plans/261104-0957-vt-fastendpoint-optimize/original-skill
+  run_eval.py run --case Fe8SwaggerEmpty --arm original
   run_eval.py run --case Fe5LegacyGetById --arm without_skill
-  run_eval.py summarize --output-dir skills/vt-fastendpoint/evals/outputs
+  run_eval.py summarize --output-dir evals/vt-fastendpoint/outputs
   run_eval.py validate
 """
 
@@ -47,15 +46,15 @@ import tempfile
 from pathlib import Path
 
 EVALS_DIR = Path(__file__).resolve().parent
-SKILL_DIR = EVALS_DIR.parent
-# Skill root is skills/<name>; the repository root is one level higher.
-REPO_ROOT = SKILL_DIR.parent.parent
+# Harness lives at evals/<skill>; the skill package it evaluates stays at skills/<skill>.
+REPO_ROOT = EVALS_DIR.parents[1]
+SKILL_DIR = REPO_ROOT / "skills" / "vt-fastendpoint"
 
 DEFAULT_CASE_FILES = [EVALS_DIR / "evals.json", EVALS_DIR / "evals.holdout.json"]
 HIDDEN_CASES_DIR = EVALS_DIR / "hidden-tests" / "cases"
 HIDDEN_PROJECT_DIR = EVALS_DIR / "hidden-tests" / "project"
 DEFAULT_OUTPUT_DIR = EVALS_DIR / "outputs"
-ORIGINAL_SNAPSHOT = REPO_ROOT / "plans" / "261104-0957-vt-fastendpoint-optimize" / "original-skill"
+ORIGINAL_SNAPSHOT = EVALS_DIR / "baselines" / "original-skill"
 EVAL_SKILL = Path.home() / ".omp" / "agent" / "skills" / "ak-skill-creator" / "scripts" / "eval_skill.py"
 
 DEFAULT_PI = os.environ.get("PI_BIN", "pi")
@@ -123,17 +122,18 @@ def copy_tree(src: Path, dst: Path, exclude_dirs=COPY_EXCLUDE_DIRS):
 
 def guard_skill_source(src: Path):
     """Refuse skill sources that would leak eval-side material into the consumer workspace."""
-    if not (src / "SKILL.md").is_file():
-        raise SystemExit(f"--skill must point at a directory containing SKILL.md: {src}")
     if src.is_file():
         raise SystemExit("--skill must be a directory, not a file (evals.json is not a skill)")
-    evals_src = EVALS_DIR.resolve()
-    if src == evals_src or evals_src in src.parents:
-        raise SystemExit("--skill must not point inside evals/ (would leak hidden tests/prompts)")
+    if not (src / "SKILL.md").is_file():
+        raise SystemExit(f"--skill must point at a directory containing SKILL.md: {src}")
     src_res = src.resolve()
-    live_evals_inside_src = src_res / "evals" / "hidden-tests"
-    if live_evals_inside_src.is_dir() and src_res != SKILL_DIR:
-        # A stray copy of evals inside a non-canonical skill dir would be copied verbatim.
+    evals_src = EVALS_DIR.resolve()
+    baseline = ORIGINAL_SNAPSHOT.resolve()
+    if src_res != baseline and (src_res == evals_src or evals_src in src_res.parents):
+        raise SystemExit(
+            "--skill must not point inside evals/ (would leak hidden tests/prompts); "
+            f"the committed baseline {baseline} is the only allowed exception")
+    if (src_res / "evals" / "hidden-tests").is_dir():
         raise SystemExit(f"--skill directory contains evals/hidden-tests: {src_res}")
 
 

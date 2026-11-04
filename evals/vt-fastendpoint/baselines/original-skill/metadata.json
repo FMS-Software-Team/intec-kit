@@ -1,0 +1,318 @@
+{
+  "name": "vt-fastendpoint",
+  "displayName": "VT FastEndpoints",
+  "version": "0.1.0-preview.1",
+  "publisher": {
+    "name": "MartiXDev",
+    "repository": "MartiXDev/ai-marketplace",
+    "distributionModel": "standalone skill with direct Copilot marketplace registration"
+  },
+  "summary": "Standalone-first MartiX skill package for FastEndpoints architecture, request-pipeline guidance, transport patterns, and delivery quality.",
+  "abstract": "This package is the canonical source for the VT FastEndpoints skill. It ships the authored entrypoints, first-pass rule library, reference maps, support templates, and machine-readable taxonomy that both standalone installs and direct marketplace registration consume.",
+  "compatibility": {
+    "primaryTarget": "GitHub Copilot CLI",
+    "secondaryTargets": [
+      "Agent Skills-compatible tools"
+    ],
+    "languageBaselines": [
+      ".NET 10+",
+      "C# 14+",
+      "ASP.NET Core",
+      "FastEndpoints"
+    ]
+  },
+  "status": {
+    "maturity": "preview",
+    "canonicalSkillRoot": "src/skills/vt-fastendpoint",
+    "marketplaceSourceRoot": "src/skills/vt-fastendpoint"
+  },
+  "layers": {
+    "skillEntry": "SKILL.md",
+    "maintainerGuide": "README.md",
+    "companionGuide": "AGENTS.md",
+    "metadata": "metadata.json",
+    "rules": "rules/*.md",
+    "references": "references/*.md",
+    "rulesSupport": [
+      "rules/_sections.md",
+      "rules/_template.md"
+    ],
+    "templates": "templates/*.md",
+    "assets": "assets/*.json"
+  },
+  "taxonomy": {
+    "mode": "standalone-first",
+    "prefixCount": 10,
+    "domainCount": 6,
+    "tags": [
+      "FastEndpoints",
+      "ASP.NET Core",
+      ".NET 10",
+      "C# 14",
+      "request pipeline",
+      "OpenAPI",
+      "Native AOT",
+      "SSE",
+      "RPC",
+      "validators",
+      "security",
+      "versioning",
+      "testing"
+    ],
+    "rulePrefixes": {
+      "foundation": "Application bootstrap, registration, scaffolding, configuration, and AOT setup",
+      "architecture": "Mapping, dependency boundaries, job queues, and command or event bus usage",
+      "contracts": "Request and response models, binding, and validation-failure boundaries",
+      "pipeline": "Endpoint conveniences, preprocessors, postprocessors, and execution flow",
+      "transport": "Files, streaming, SSE, RPC, and HTTP boundary selection",
+      "docs": "Swagger, OpenAPI metadata, and client-generation guidance",
+      "runtime": "Caching, rate limiting, idempotency, and exception behavior",
+      "security": "Authentication and authorization policies for endpoints",
+      "testing": "Unit and integration verification for endpoints and side effects",
+      "versioning": "Release groups, API versioning, and deprecation guidance"
+    },
+    "domains": [
+      {
+        "id": "foundation",
+        "displayName": "Foundation and hosting",
+        "ruleCount": 4,
+        "rules": [
+          "rules/foundation-startup-registration.md",
+          "rules/foundation-configuration-options.md",
+          "rules/foundation-source-generation-aot.md",
+          "rules/foundation-scaffolding.md"
+        ]
+      },
+      {
+        "id": "architecture",
+        "displayName": "Architecture and messaging",
+        "ruleCount": 4,
+        "rules": [
+          "rules/architecture-mapping.md",
+          "rules/architecture-di-service-resolution.md",
+          "rules/architecture-job-queues.md",
+          "rules/architecture-command-event-bus.md"
+        ]
+      },
+      {
+        "id": "request-pipeline",
+        "displayName": "Validation and execution pipeline",
+        "ruleCount": 4,
+        "rules": [
+          "rules/contracts-request-dtos-binding.md",
+          "rules/contracts-validation-errors.md",
+          "rules/pipeline-endpoint-conveniences.md",
+          "rules/pipeline-pre-post-processors.md"
+        ]
+      },
+      {
+        "id": "transport-docs",
+        "displayName": "Transport and documentation",
+        "ruleCount": 3,
+        "rules": [
+          "rules/docs-swagger-openapi.md",
+          "rules/transport-files-streaming-sse.md",
+          "rules/transport-rpc-http-patterns.md"
+        ]
+      },
+      {
+        "id": "runtime-security",
+        "displayName": "Runtime and security",
+        "ruleCount": 3,
+        "rules": [
+          "rules/runtime-caching-rate-limits.md",
+          "rules/runtime-idempotency-exceptions.md",
+          "rules/security-authn-authz.md"
+        ]
+      },
+      {
+        "id": "testing-versioning",
+        "displayName": "Testing and versioning",
+        "ruleCount": 2,
+        "rules": [
+          "rules/testing-fastendpoints.md",
+          "rules/versioning-release-groups.md"
+        ]
+      }
+    ]
+  },
+  "artifacts": {
+    "ruleCount": 20,
+    "ruleSupportFiles": [
+      "rules/_sections.md",
+      "rules/_template.md"
+    ],
+    "rules": [
+      "rules/foundation-startup-registration.md",
+      "rules/foundation-configuration-options.md",
+      "rules/foundation-source-generation-aot.md",
+      "rules/foundation-scaffolding.md",
+      "rules/architecture-mapping.md",
+      "rules/architecture-di-service-resolution.md",
+      "rules/architecture-job-queues.md",
+      "rules/architecture-command-event-bus.md",
+      "rules/contracts-request-dtos-binding.md",
+      "rules/contracts-validation-errors.md",
+      "rules/pipeline-endpoint-conveniences.md",
+      "rules/pipeline-pre-post-processors.md",
+      "rules/docs-swagger-openapi.md",
+      "rules/transport-files-streaming-sse.md",
+      "rules/transport-rpc-http-patterns.md",
+      "rules/runtime-caching-rate-limits.md",
+      "rules/runtime-idempotency-exceptions.md",
+      "rules/security-authn-authz.md",
+      "rules/testing-fastendpoints.md",
+      "rules/versioning-release-groups.md"
+    ],
+    "referenceCount": 7,
+    "references": [
+      "references/foundation-map.md",
+      "references/architecture-map.md",
+      "references/request-pipeline-map.md",
+      "references/transport-docs-map.md",
+      "references/security-runtime-map.md",
+      "references/testing-versioning-map.md",
+      "references/cookbook-index.md"
+    ],
+    "templateCount": 3,
+    "templates": [
+      "templates/rule-template.md",
+      "templates/research-pack-template.md",
+      "templates/comparison-matrix-template.md"
+    ],
+    "assetCount": 2,
+    "assets": [
+      "assets/taxonomy.json",
+      "assets/section-order.json"
+    ]
+  },
+  "ordering": {
+    "ruleSectionOrder": [
+      "Purpose",
+      "Default guidance",
+      "Avoid",
+      "Review checklist",
+      "Related files",
+      "Source anchors"
+    ],
+    "recommendedRuleOrder": [
+      "rules/foundation-startup-registration.md",
+      "rules/foundation-configuration-options.md",
+      "rules/foundation-source-generation-aot.md",
+      "rules/foundation-scaffolding.md",
+      "rules/architecture-mapping.md",
+      "rules/architecture-di-service-resolution.md",
+      "rules/architecture-job-queues.md",
+      "rules/architecture-command-event-bus.md",
+      "rules/contracts-request-dtos-binding.md",
+      "rules/contracts-validation-errors.md",
+      "rules/pipeline-endpoint-conveniences.md",
+      "rules/pipeline-pre-post-processors.md",
+      "rules/docs-swagger-openapi.md",
+      "rules/transport-files-streaming-sse.md",
+      "rules/transport-rpc-http-patterns.md",
+      "rules/runtime-caching-rate-limits.md",
+      "rules/runtime-idempotency-exceptions.md",
+      "rules/security-authn-authz.md",
+      "rules/testing-fastendpoints.md",
+      "rules/versioning-release-groups.md"
+    ],
+    "referenceOrder": [
+      "references/foundation-map.md",
+      "references/architecture-map.md",
+      "references/request-pipeline-map.md",
+      "references/transport-docs-map.md",
+      "references/security-runtime-map.md",
+      "references/testing-versioning-map.md",
+      "references/cookbook-index.md"
+    ],
+    "templateOrder": [
+      "templates/rule-template.md",
+      "templates/research-pack-template.md",
+      "templates/comparison-matrix-template.md"
+    ]
+  },
+  "distribution": {
+    "primarySurface": {
+      "id": "standalone-skills-cli",
+      "status": "canonical",
+      "officialInstallCommand": "npx skills add <source>",
+      "preferredSources": [
+        ".\\src\\skills\\vt-fastendpoint",
+        "https://github.com/MartiXDev/ai-marketplace/tree/main/src/skills/vt-fastendpoint"
+      ],
+      "notes": [
+        "Use the standalone package as the source of truth for local installs and direct folder-based validation.",
+        "Prefer a direct folder path or direct GitHub tree URL because src/skills is not a documented repo-root discovery location."
+      ]
+    },
+    "secondarySurface": {
+      "id": "copilot-cli-plugin-marketplace",
+      "status": "direct-registration",
+      "marketplaceRepository": "MartiXDev/ai-marketplace",
+      "marketplaceName": "martix-ai-marketplace",
+      "pluginName": "vt-fastendpoint",
+      "strategy": "register the canonical standalone package directly from src/skills"
+    }
+  },
+  "discovery": {
+    "dedupeKey": "vt-fastendpoint",
+    "precedence": "first-found-wins",
+    "sameNameConflictRisk": "A standalone project or personal install can shadow a future plugin-delivered copy with the same skill name.",
+    "recommendedValidationApproach": "Use a clean environment or remove the standalone install before validating any future marketplace wrapper."
+  },
+  "references": {
+    "local": [
+      {
+        "path": "rules/_sections.md",
+        "role": "stable section contract for future FastEndpoints rule files"
+      },
+      {
+        "path": "rules/_template.md",
+        "role": "starter scaffold for future rule authoring"
+      },
+      {
+        "path": "references/foundation-map.md",
+        "role": "entry map for startup, configuration, scaffolding, and AOT guidance"
+      },
+      {
+        "path": "references/request-pipeline-map.md",
+        "role": "entry map for DTO binding, validation, endpoint conveniences, and processors"
+      },
+      {
+        "path": "references/cookbook-index.md",
+        "role": "secondary recipe index for testing and versioning scenarios"
+      },
+      {
+        "path": "templates/research-pack-template.md",
+        "role": "research memo scaffold for expanding FastEndpoints workstreams"
+      },
+      {
+        "path": "assets/taxonomy.json",
+        "role": "machine-readable taxonomy, domains, and planned workstream grouping"
+      },
+      {
+        "path": "assets/section-order.json",
+        "role": "stable section and future workstream ordering"
+      }
+    ],
+    "external": [
+      {
+        "title": "FastEndpoints documentation",
+        "url": "https://fast-endpoints.com/docs"
+      },
+      {
+        "title": "FastEndpoints cookbook",
+        "url": "https://fast-endpoints.com/docs/the-cookbook"
+      },
+      {
+        "title": "GitHub Copilot CLI create skills documentation",
+        "url": "https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/create-skills"
+      },
+      {
+        "title": "Skills CLI documentation",
+        "url": "https://skills.sh/docs"
+      }
+    ]
+  }
+}

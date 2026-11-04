@@ -51,8 +51,9 @@ Rationale for the rewrite, so reviewers can spot-check:
 ## Validation
 
 - Consumer instructions are prose; maintainer evaluation scripts live under
-  `skills/vt-fastendpoint/evals/` in the source repository and are excluded
-  from staged instruction packages.
+  `evals/vt-fastendpoint/` at the repository root — outside the installed
+  skill package — with the pre-rewrite baseline committed at
+  `evals/vt-fastendpoint/baselines/original-skill`.
 - Behavioral evaluation uses FastEndpoints 8.3/net10 and 5.34/net8 fixtures
   plus hidden HTTP tests, comparing original, candidate, and no-skill
   sessions. Evaluation records distinguish tested behavior from unverified
