@@ -1,6 +1,6 @@
 {
   "name": "intec-kit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "resources": [
     {
       "type": "skill",
@@ -97,6 +97,16 @@
     {
       "type": "skill",
       "path": "skills/vt-context-improver",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/vt-fastendpoint",
       "targets": [
         "pi",
         "omp",
