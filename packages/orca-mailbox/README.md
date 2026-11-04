@@ -332,16 +332,15 @@ An ordinary unbound session is dormant: mailbox tools refuse with a
 `orca_plan_preflight` inside the bound session to verify the adapter's tools
 against the runtime's observed registry.
 
-## Headless use without the source checkout (Codex/Claude/any shell)
+## Headless use (any shell)
 
-The `orca-plan-coordinator` skill ships the compiled CLI under its installed
-skill directory (`<skill>/runtime/dist/cli.js`) — e.g.
-`~/.codex/skills/orca-plan-coordinator/runtime/dist/cli.js`. Running it
-requires only Node >= 20: no `npm install`, no SDK, no source checkout.
+`npm run build` compiles the CLI to `packages/orca-mailbox/dist/cli.js`. Running
+it requires only Node >= 20: no SDK and no installed harness skill.
 
 ```bash
-node ~/.codex/skills/orca-plan-coordinator/runtime/dist/cli.js \
-  preflight --plan /abs/plan.md --runtime codex
-node ~/.agents/skills/orca-plan-coordinator/runtime/dist/cli.js \
-  status --context /abs/binding.json
+node packages/orca-mailbox/dist/cli.js preflight --plan /abs/plan.md --runtime codex
+node packages/orca-mailbox/dist/cli.js status --context /abs/binding.json
 ```
+
+The kit installs no copy of this CLI: mailbox delivery on Pi/OMP is the
+`intec-orca-mailbox` extension, and other harnesses run the CLI from a checkout.

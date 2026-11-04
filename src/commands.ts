@@ -107,7 +107,7 @@ export function install(ctx: Ctx, flags: Record<string, string | boolean>): void
   const manifest = opts.manifest;
   const active = selectedAdapters(ctx, csvFlag(flags.agent));
   const mailboxResource = (resource: ManifestResource): boolean =>
-    (resource.path.startsWith('build/orca-mailbox/') || resource.path === 'skills/orca-plan-coordinator')
+    resource.path.startsWith('build/orca-mailbox/')
     && (!opts.only || opts.only.has(destName(resource)))
     && active.some((agent) => !resource.targets || resource.targets.includes(agent.id));
   if (manifest.resources.some(mailboxResource)) {
@@ -115,7 +115,7 @@ export function install(ctx: Ctx, flags: Record<string, string | boolean>): void
     if (opts.dryRun) console.log('DRY RUN: would build mailbox assets; preview uses current assets and does not prove readiness');
     for (const resource of manifest.resources) {
       if (!mailboxResource(resource)) continue;
-      const entry = resource.type === 'extension' ? 'index.js' : 'runtime/dist/cli.js';
+      const entry = 'index.js';
       if (!fs.statSync(path.join(ctx.kitRoot, resource.path, entry), { throwIfNoEntry: false })?.isFile()) {
         if (!opts.dryRun) throw new Error(`mailbox assets missing for ${resource.path}; run npm run build:mailbox before installation`);
         console.log(`DRY RUN: unbuilt mailbox asset ${resource.path}/${entry}`);

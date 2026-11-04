@@ -74,9 +74,7 @@ preflight và recovery: [packages/orca-mailbox/README.md](packages/orca-mailbox/
 Setup:
 
 - `npm run build:mailbox` build `packages/orca-mailbox` rồi stage payload vào
-  `build/orca-mailbox/{pi,omp}` (extension `intec-orca-mailbox`) và
-  `skills/orca-plan-coordinator/runtime` (CLI compiled, cho codex/claude/chạy
-  headless không cần source checkout).
+  `build/orca-mailbox/{pi,omp}` (extension `intec-orca-mailbox`).
 - `intec install`/`update` **luôn rebuild** mailbox assets trước khi copy khi
   manifest có resource mailbox phù hợp filter; asset chưa build → fail sớm.
   `--dry-run` chỉ preview: không build, không pull, và warn rằng preview
