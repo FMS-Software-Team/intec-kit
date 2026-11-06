@@ -4,6 +4,16 @@
   "resources": [
     {
       "type": "skill",
+      "path": "skills/senior-project-discovery",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
       "path": "skills/herdr",
       "targets": [
         "pi",
