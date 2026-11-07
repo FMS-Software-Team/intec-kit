@@ -5,7 +5,7 @@ Lưu tại `plans/tasks/<ticket>-<slug>.md`. Điền từ nguồn đã đọc, k
 # Phân tích task <TICKET-KEY> — <Tiêu đề tiếng Việt ngắn>
 
 > Generated: <YYYY-MM-DD> | Input: <link/issue key Jira> | Trạng thái ticket: <To Do / In Progress / Done / ...>
-> Nguồn: <chỉ Jira MCP, comments, repo/docs thật sự đã đọc; nêu giới hạn/trang bị cắt nếu có>
+> Nguồn: <chỉ Jira MCP, comments, repo/docs thật sự đã đọc — nêu skill đã dùng (ak-scout, ak-gkg, ...) và file/symbol đã đối chiếu; ghi giới hạn/trang bị cắt nếu có>
 
 ## 1. Tóm tắt
 
@@ -43,7 +43,8 @@ Lưu tại `plans/tasks/<ticket>-<slug>.md`. Điền từ nguồn đã đọc, k
 - <điều 2>
 
 ### 4.3 Phạm vi ảnh hưởng (nếu liên quan code)
-- <Service / API / database / file hoặc flow đã xác minh bằng code intelligence>
+- <Service / API / database / file hoặc flow đã xác minh — nêu skill nguồn và đường dẫn đã đọc>
+- <Business rule hiện tại rút ra từ code/docs đã đọc — chỉ ghi khi truy về được nguồn, kèm đường dẫn>
 - Chỉ nêu tenant, soft-delete, transaction/migration khi liên quan từ nguồn đã đọc; ghi rõ phần chưa kiểm tra thay vì bịa danh sách file.
 
 ### 4.4 Rủi ro / cạm bẫy

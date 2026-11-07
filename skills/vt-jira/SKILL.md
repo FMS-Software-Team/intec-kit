@@ -4,7 +4,7 @@ description: "Đọc và phân tích ticket Jira, tạo issue có template Story
 user-invocable: true
 argument-hint: "[--analysis <key|url> | --add issue <yêu cầu> | --add comment <key|url> <nội dung>]"
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
 ---
 
 # VT Jira
@@ -15,10 +15,10 @@ Phân tích yêu cầu Jira thành report tiếng Việt hoặc tạo issue/comm
 
 | Đầu vào | Chức năng | Reference cần đọc |
 |---|---|---|
-| `--analysis <key hoặc URL>` | Đọc + phân tích + lưu report, không ghi Jira | `references/analysis.md` |
+| `--analysis <key hoặc URL>` | Đọc + phân tích + lưu report, không ghi Jira | `references/analysis.md` (+ `references/codebase-analysis.md` khi ticket cần chứng cứ code/business rule) |
 | `--add issue <yêu cầu>` | Tạo một issue mới theo project/type đã xác định | `references/add-issue.md` |
 | `--add comment <key hoặc URL> <nội dung>` | Thêm một comment vào ticket có sẵn | `references/add-comment.md` |
-| Key/URL hoặc yêu cầu đọc/phân tích Jira không có flag | Giữ hành vi phân tích mặc định | `references/analysis.md` |
+| Key/URL hoặc yêu cầu đọc/phân tích Jira không có flag | Giữ hành vi phân tích mặc định | `references/analysis.md` (+ `references/codebase-analysis.md` khi ticket cần chứng cứ code/business rule) |
 | Yêu cầu tự nhiên chỉ rõ tạo issue hoặc thêm comment Jira | Chọn nhánh ghi tương ứng; không bắt người dùng gõ lại flag | Reference nhánh ghi tương ứng |
 
 - Đọc `references/jira-mcp-map.md` cho quy tắc dùng MCP và xử lý lỗi. Đọc schema tool thực tế trước lần gọi đầu tiên; không suy đoán tham số hoặc hardcode field ID.
@@ -64,6 +64,7 @@ Các ví dụ không tự cấp quyền thao tác Jira. Dùng yêu cầu hiện 
 ## Tài nguyên theo nhánh
 
 - `references/analysis.md` — đọc Jira, đối chiếu repo và lưu phân tích.
+- `references/codebase-analysis.md` — phân tích: bảng chọn `ak-*`/skill chủ convention để đọc codebase và business rule hiện tại, chỉ dùng phần đọc.
 - `references/report-template.md` — report phân tích; không dùng làm description khi tạo issue.
 - `references/add-issue.md` — metadata, quyền tạo, payload và xác minh.
 - `references/issue-templates.md` — khung chung cùng phần Story/Task/Bug, nạp khi tạo issue.
