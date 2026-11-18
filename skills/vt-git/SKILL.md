@@ -1,16 +1,17 @@
 ---
 name: vt-git
-description: "Git commit / pull / push / PR workflow cho mọi repo — tự detect GitHub (gh) hay GitLab (glab) từ remote. Bốn flag: --br (tạo branch mới từ change), --cm (luôn commit trực tiếp tại branch hiện tại), --pull <branch> (fetch + merge <branch> vào branch đang checkout để lấy code mới nhất; tự resolve conflict nếu chắc chắn, không thì hỏi user), --pr <branch> (commit tại branch hiện tại + push + tạo PR/MR vào đúng <branch> đích — BẮT BUỘC truyền branch, KHÔNG hỏi lại user, KHÔNG tự suy đoán default). Tuân thủ Conventional Commits, commits nguyên tử, không lẫn file 'linh tinh' hay plan report/tài liệu rác do session tự sinh (trừ khi user yêu cầu). Đặc thù repo vif (GitLab git.vietinfo.tech:8443) → references/vif.md. Triggers on: git commit, cm, cp, pr, pull, push, merge request, pull request, glab, gh, tạo PR, commit và push, cập nhật code mới nhất, resolve conflict, --br, --cm, --pull, --pr."
+description: "Git commit / pull / push / PR workflow cho mọi repo — tự detect GitHub (gh) hay GitLab (glab) từ remote. Năm flag: --br (tạo branch mới từ change), --cm (luôn commit trực tiếp tại branch hiện tại), --cp (commit + push tại branch hiện tại, không tạo PR/MR), --pull <branch> (fetch + merge <branch> vào branch đang checkout để lấy code mới nhất; tự resolve conflict nếu chắc chắn, không thì hỏi user), --pr <branch> (commit tại branch hiện tại + push + tạo PR/MR vào đúng <branch> đích — BẮT BUỘC truyền branch, KHÔNG hỏi lại user, KHÔNG tự suy đoán default). Tuân thủ Conventional Commits, commits nguyên tử, không lẫn file 'linh tinh' hay plan report/tài liệu rác do session tự sinh (trừ khi user yêu cầu). Đặc thù repo vif (GitLab git.vietinfo.tech:8443) → references/vif.md. Triggers on: git commit, cm, cp, pr, pull, push, merge request, pull request, glab, gh, tạo PR, commit và push, cập nhật code mới nhất, resolve conflict, --br, --cm, --pull, --pr."
 ---
 
-# Git Workflow — --br / --cm / --pull <branch> / --pr <branch>
+# Git Workflow — --br / --cm / --cp / --pull <branch> / --pr <branch>
 
-Workflow git có hệ thống cho mọi repo (GitHub `gh` hoặc GitLab `glab`, detect từ remote). Bốn flag (`--pull` và `--pr` bắt buộc kèm branch đích):
+Workflow git có hệ thống cho mọi repo (GitHub `gh` hoặc GitLab `glab`, detect từ remote). Năm flag (`--pull` và `--pr` bắt buộc kèm branch đích):
 
 | Flag | Ý nghĩa | Kết quả |
 |------|---------|---------|
 | `--br` | **Branch** — tạo branch mới từ change, đặt tên theo change | branch mới, KHÔNG commit |
 | `--cm` | **Commit** — commit trực tiếp tại branch hiện tại | 1 commit nguyên tử trên branch |
+| `--cp` | **Commit + Push** — commit (như `--cm`) rồi push lên remote tại **branch hiện tại**, KHÔNG tạo PR/MR | commit + branch hiện tại đã push |
 | `--pull <branch>` | **Pull** — fetch + merge **`<branch>`** vào branch đang checkout | branch hiện tại chứa code mới nhất của `<branch>` |
 | `--pr <branch>` | **Pull Request** — commit + push + tạo PR/MR vào **`<branch>` do user chỉ định** | commit + push + PR/MR URL |
 
@@ -34,6 +35,7 @@ git remote show origin           # default branch (HEAD) + remote branches
 ### 1. Nguyên tắc branch & commit
 - Khi muốn tạo branch mới từ thay đổi: dùng `--br`.
 - Khi dùng `--cm`: **luôn commit trực tiếp tại branch hiện tại** mà không cần hỏi lại hay tự động chuyển/tạo branch mới.
+- Khi dùng `--cp`: commit y hệt `--cm` rồi **push branch hiện tại** lên remote. Không tạo PR/MR, không cần branch đích.
 
 ### 2. Commit nguyên tử — KHÔNG lẫn "linh tinh"
 - Một commit = một mục đích logic (một feature slice, một fix, một chore).
@@ -61,20 +63,21 @@ Description: viết thường sau dấu `:`, imperative mood (tiếng Anh) hoặ
 
 ### 4. Branch & PR
 - Branch feature: `feat/<slug>`, `fix/<slug>`, `chore/<slug>` (kebab-case, mô tả ngắn gọn change).
-- **KHÔNG commit thẳng lên branch chính** khi làm feature — tạo branch trước (xem `--br`/`--cm`/`--pr <branch>`).
+- **KHÔNG commit thẳng lên branch chính** khi làm feature — tạo branch trước (xem `--br`/`--cm`/`--cp`/`--pr <branch>`).
 - **Thứ tự ưu tiên base branch khi tạo branch mới: `dev` > `master` > `main`.** Nếu đang ở branch feature → base từ đó; nếu không → base từ `dev`; chỉ base từ `master`/`main` khi không có `dev`.
 - Repo vif dùng **flow merge 2 tầng `br → dev → master`** — chi tiết `references/vif.md`. **`--pr <branch>` dùng ĐÚNG `<branch>` đó làm target, không áp flow mặc định, KHÔNG suy đoán.**
 - Theo merge style của repo (squash hay merge-commit) — kiểm tra `git log`. Repo vif: merge-commit (xem `references/vif.md`).
 
 ### 5. Tiền điều kiện / trạng thái cần check trước
 - **Build check**: nếu commit chạm code cần build (`.cs`, `.ts`, `.go`, `.py`...) → chạy build/lint của repo đó, phải xanh trước khi commit. Nếu repo có pre-commit hook (`.githooks/pre-commit`, `core.hooksPath`) → đảm bảo đã set.
-- **Auth CLI** (chỉ khi `--pr`): `gh auth status` (GitHub) hoặc `glab auth status` (GitLab) phải `✓` cho host của remote. Nếu token expired → báo user chạy `! gh auth login` / `! glab auth login` (interactive, user tự nhập). Repo vif: xem `references/vif.md`.
+- **Auth CLI** (chỉ khi `--pr`; `--cp` chỉ cần git credential cho push, không cần token `gh`/`glab`): `gh auth status` (GitHub) hoặc `glab auth status` (GitLab) phải `✓` cho host của remote. Nếu token expired → báo user chạy `! gh auth login` / `! glab auth login` (interactive, user tự nhập). Repo vif: xem `references/vif.md`.
 
 ### 6. Minh bạch — cho user thấy cái gì thay đổi
 Sau mỗi lệnh, tóm tắt ngắn:
 - Files đã stage/commit (path + dòng +/-).
 - Commit hash + subject.
 - (--cm) branch hiện tại.
+- (--cp) branch hiện tại + kết quả push (upstream/`Everything up-to-date`).
 - (--pr `<branch>`) PR/MR URL + source → target branch + title.
 
 
@@ -135,7 +138,28 @@ Sau mỗi lệnh, tóm tắt ngắn:
 
 ### Lưu ý
 - Nếu working tree clean → báo "Không có gì để commit", KHÔNG tạo empty commit.
-- `--cm` KHÔNG push. Muốn push → dùng `--pr <branch>` hoặc push tay.
+- `--cm` KHÔNG push. Muốn commit + push → dùng `--cp`; muốn push + PR/MR → `--pr <branch>`.
+
+---
+
+## Lệnh `--cp` — Commit + Push tại branch hiện tại
+
+Commit y hệt `--cm`, sau đó push branch hiện tại lên remote. Không tạo PR/MR, không cần branch đích, không hỏi lại.
+
+### Bước
+1. **Commit tại branch hiện tại** — chạy đủ các bước của `--cm`: `git status --short` → build/lint pre-flight → phân nhóm thay đổi → stage tường minh → commit Conventional Commits. Working tree sạch, không có gì để commit → bỏ qua bước commit, vẫn sang bước 2.
+2. **Push**
+   ```bash
+   git push -u origin HEAD
+   ```
+   `HEAD` để đẩy đúng tên branch hiện tại, `-u` set upstream lần đầu. `Everything up-to-date` → báo "remote đã là mới nhất".
+3. **Báo cáo**: commit hash + subject, `git show --stat HEAD`, branch hiện tại, kết quả push (upstream mới tạo / số commit đã đẩy / `Everything up-to-date`), artefact session đã bỏ qua (nếu có).
+
+### Lưu ý
+- KHÔNG tạo PR/MR, KHÔNG hỏi branch đích — đó là phạm vi `--pr <branch>`.
+- Đang ở branch chính (`dev`/`master`/`main`) → báo rõ "push thẳng lên branch chính" rồi vẫn thực hiện; KHÔNG tự tạo branch mới.
+- Push bị reject (remote ahead) → KHÔNG `--force`; báo user chạy `--pull <branch>` rồi gọi lại `--cp`.
+- KHÔNG cần `gh`/`glab` auth cho `--cp` — push dùng git credential (SSH key/credential helper). Token CLI chỉ cần cho `--pr`.
 
 ---
 
@@ -182,7 +206,7 @@ Mục đích: đồng bộ branch hiện tại với latest code của `<branch>
 6. **Báo cáo**: branch hiện tại, `<branch>` đã merge, số file thay đổi + `+/-` (`git diff HEAD@{1} --stat` sau merge), danh sách conflict đã resolve (nếu có), kết quả build. Lưu ý: `git show --stat HEAD` trên merge commit KHÔNG in `--stat` (chỉ header) — luôn dùng `git diff HEAD@{1} --stat`.
 
 ### Lưu ý
-- KHÔNG push sau khi pull (không nằm trong phạm vi `--pull`). Muốn push/MR → `--pr <branch>`.
+- KHÔNG push sau khi pull (không nằm trong phạm vi `--pull`). Muốn push → `--cp`; muốn push + MR → `--pr <branch>`.
 - KHÔNG dùng `git pull` trần (không truyền branch, dễ pull nhầm target) và KHÔNG `--rebase` mặc định trên branch đã push.
 - Conflict kiểu "modify/delete" (`DU`/`UD`): giữ bản modify nếu file vẫn còn được dùng, xoá nếu upstream đã remove có chủ đích — không chắc thì hỏi user.
 
@@ -299,6 +323,7 @@ Mục đích: đồng bộ branch hiện tại với latest code của `<branch>
 - ❌ `git merge --abort` khi conflict chưa tự resolve — giữ nguyên state và hỏi user.
 - ❌ Sửa commit đã push lên branch share (cần rebase cẩn thận, báo user trước).
 - ❌ Chạy `--pr` không kèm branch, hoặc hỏi lại user "merge vào branch nào" — thiếu branch là lỗi tham số, báo lỗi và chờ user gọi lại.
+- ❌ `--cp` lại tạo PR/MR hoặc hỏi branch đích — `--cp` chỉ commit + push branch hiện tại.
 
 ## Skill liên quan
 
