@@ -157,6 +157,16 @@
         "codex",
         "claude"
       ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/mausbot-orca",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
     }
   ]
 }

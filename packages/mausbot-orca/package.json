@@ -1,0 +1,14 @@
+{
+  "name": "mausbot-orca",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Watcher-first bridge from mausbot chat to Orca orchestration",
+  "type": "module",
+  "bin": {
+    "mausbot-orca": "dist/cli.js"
+  },
+  "main": "dist/index.js",
+  "engines": {
+    "node": ">=20"
+  }
+}

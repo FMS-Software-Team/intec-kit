@@ -12,11 +12,12 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && npm run build:mailbox",
+    "build": "tsc -p tsconfig.json && npm run build:bridge",
     "test": "vitest run",
-    "build:mailbox": "tsc -p packages/orca-mailbox/tsconfig.json && node packages/orca-mailbox/scripts/stage.mjs",
-    "mailbox": "node packages/orca-mailbox/dist/cli.js",
-    "intec": "node dist/cli.js"
+    "intec": "node dist/cli.js",
+    "build:bridge": "tsc -p packages/mausbot-orca/tsconfig.json",
+    "setup:bridge": "bash scripts/install-mausbot-orca.sh",
+    "bridge": "node packages/mausbot-orca/dist/cli.js"
   },
   "engines": {
     "node": ">=20"
