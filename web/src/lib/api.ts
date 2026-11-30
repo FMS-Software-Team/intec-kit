@@ -22,9 +22,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+async function requestText(path: string): Promise<string> {
+  const url = new URL(path, window.location.origin);
+  url.searchParams.set('token', token);
+  const response = await fetch(url);
+  const text = await response.text();
+  if (!response.ok) throw new ApiError(text || `HTTP ${response.status}`, response.status);
+  return text;
+}
+
 export const api = {
   hasToken: token !== '',
   state: () => request<Snapshot>('/api/state'),
+  stateMarkdown: () => requestText('/api/state.md'),
   models: (refresh = false) => request<ModelCache>(`/api/models${refresh ? '?refresh=1' : ''}`),
   approve: (id: number) => request<{ ok: true; item: unknown; unlocked: { id: number; name: string }[] }>(`/api/todos/${id}/approve`, { method: 'POST', body: '{}' }),
   cancel: (id: number) => request<{ ok: true; item: unknown }>(`/api/todos/${id}/cancel`, { method: 'POST', body: '{}' }),

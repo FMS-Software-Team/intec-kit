@@ -39,6 +39,8 @@ export interface RunState {
   phase: RunPhase;
   model: string | null;
   effort: string | null;
+  configuredModel?: string | null;
+  configuredEffort?: string | null;
   sessionId: string | null;
   workspace: { worktreePath: string | null; worktrees: string[] };
   startedAt: string;

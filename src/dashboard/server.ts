@@ -4,8 +4,8 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
-  ALLOWED_RUNNERS, approveTodo, cancelTodo, findAgent, listAgents, loadTodos, retryTodo,
-  updateQueueSettings, type AgentRow, type TodoItem, type TodoQueue,
+  ALLOWED_RUNNERS, approveTodo, cancelTodo, findAgent, listAgents, loadTodos, normalizeOptional,
+  retryTodo, updateQueueSettings, type AgentRow, type TodoItem, type TodoQueue,
 } from '../todos.js';
 import {
   listOrcaRepos, loadRegistry, orcaCommand, type OrcaRepo, type OrcaRun,
@@ -96,10 +96,71 @@ export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?
   const defaults = raw as Record<string, unknown>;
   const next: Partial<{ agent: string; model: string | null; effort: string | null }> = {};
   if (typeof defaults.agent === 'string') next.agent = defaults.agent;
-  if (defaults.model === null || typeof defaults.model === 'string') next.model = defaults.model;
-  if (defaults.effort === null || typeof defaults.effort === 'string') next.effort = defaults.effort;
+  if (defaults.model === null || typeof defaults.model === 'string') {
+    next.model = normalizeOptional(defaults.model);
+  }
+  if (defaults.effort === null || typeof defaults.effort === 'string') {
+    next.effort = normalizeOptional(defaults.effort);
+  }
   patch.defaults = next;
   return patch;
+}
+
+export function renderStateMarkdown(snap: Snapshot): string {
+  const defaultModel = snap.settings.defaults.model ?? 'CHƯA CẤU HÌNH (chặn chạy agent)';
+  const defaultEffort = snap.settings.defaults.effort ?? 'mặc định';
+  const lines = [
+    '# intec web snapshot',
+    '',
+    `- Generated: ${snap.generatedAt}`,
+    `- Runner: ${snap.settings.runner}`,
+    `- Default model: ${defaultModel}`,
+    `- Default effort: ${defaultEffort}`,
+    `- Max parallel: ${snap.settings.maxParallel}`,
+    `- Projects: ${snap.projects.length}`,
+    `- Todos: ${snap.todos.length}`,
+    '',
+    '## Todos',
+    '',
+  ];
+  if (snap.todos.length === 0) {
+    lines.push('No todos in queue.');
+  } else {
+    for (const todo of snap.todos) {
+      const model = todo.run?.model ?? todo.model ?? 'unconfigured';
+      const phase = todo.run?.phase ? ` (${todo.run.phase})` : '';
+      lines.push(`- #${todo.id} [${todo.state}${phase}] ${todo.name} | projects: ${todo.projects.join(', ')} | model: ${model}`);
+      if (todo.error) lines.push(`  - error: ${todo.error}`);
+    }
+  }
+  lines.push('', '## Projects', '');
+  if (snap.projects.length === 0) {
+    lines.push('No registered projects.');
+  } else {
+    for (const project of snap.projects) {
+      lines.push(`- ${project.name} (${project.role}): ${project.cwd} [cwd=${project.exists ? 'ok' : 'missing'}, orca=${project.inOrca ? 'ok' : 'missing'}]`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function renderLlmsTxt(snap: Snapshot): string {
+  return [
+    '# intec web',
+    '',
+    '> Loopback control dashboard for intec-kit per-machine projects, todo queue, and strict pi model enforcement.',
+    '',
+    `- Active default model: ${snap.settings.defaults.model ?? 'unconfigured (agent spawn blocked)'}`,
+    `- Runner: ${snap.settings.runner} (maxParallel=${snap.settings.maxParallel})`,
+    '',
+    '## Endpoints',
+    '',
+    '- [State JSON](/api/state): Current projects, todos, live runs, and settings snapshot.',
+    '- [State Markdown](/api/state.md): Machine-readable Markdown snapshot of queue and settings.',
+    '- [Dashboard Index Markdown](/index.md): Markdown summary of the dashboard.',
+    '- [Model Catalogue](/api/models): Cached list of available pi models from `pi --list-models`.',
+    '',
+  ].join('\n');
 }
 
 export interface SettingsSnapshot {
@@ -306,6 +367,15 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     pollTimer = null;
   }
 
+  function sendText(res: http.ServerResponse, status: number, body: string, contentType: string): void {
+    res.writeHead(status, {
+      'content-type': contentType,
+      'cache-control': 'no-store',
+      'x-robots-tag': 'noindex',
+    });
+    res.end(body);
+  }
+
   function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
     const text = JSON.stringify(body);
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
@@ -463,7 +533,8 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     });
     if (!auth.ok) {
       // Static assets carry no token; they are public code, and data always goes through the API.
-      const isAsset = (req.method ?? 'GET') === 'GET' && (url.pathname.startsWith('/assets/') || url.pathname === '/favicon.ico');
+      const isAsset = (req.method ?? 'GET') === 'GET'
+        && (url.pathname.startsWith('/assets/') || url.pathname === '/favicon.ico' || url.pathname === '/favicon.svg');
       if (!isAsset || !hostAllowed(req.headers.host, port)) {
         if (url.pathname.startsWith('/api/')) sendJson(res, auth.status, { ok: false, error: auth.reason });
         else res.writeHead(auth.status, { 'content-type': 'text/plain; charset=utf-8' }).end(auth.reason);
@@ -495,6 +566,24 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     if ((req.method ?? 'GET') === 'GET' && url.pathname === '/api/state') {
       try {
         sendJson(res, 200, snapshot());
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if ((req.method ?? 'GET') === 'GET' && (url.pathname === '/api/state.md' || url.pathname === '/index.md')) {
+      try {
+        sendText(res, 200, renderStateMarkdown(snapshot()), 'text/markdown; charset=utf-8');
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if ((req.method ?? 'GET') === 'GET' && url.pathname === '/llms.txt') {
+      try {
+        sendText(res, 200, renderLlmsTxt(snapshot()), 'text/plain; charset=utf-8');
       } catch (e) {
         sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
       }

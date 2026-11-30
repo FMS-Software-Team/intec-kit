@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Check, CheckCircle2, CircleDashed, Loader2, ShieldAlert, X } from 'lucide-react';
+import {
+  AlertTriangle, Check, CheckCircle2, CircleDashed, Copy, Loader2, ShieldAlert, X,
+} from 'lucide-react';
 import { api, ApiError } from '../lib/api';
-import { contextLabel, relative } from '../lib/format';
+import { contextLabel, copyText, relative } from '../lib/format';
 import { TONE_BG, TONE_CLASS, statusOf } from '../lib/status';
 import type { RunState, TodoView } from '../lib/types';
 import { cn } from '../lib/cn';
@@ -9,6 +11,7 @@ import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Dialog } from './ui/dialog';
 import { MarkdownView } from './ui/markdown';
+import { useToast } from './ui/toast';
 
 interface DrawerProps {
   todo: TodoView | null;
@@ -25,6 +28,7 @@ const CHECK_ICON = {
 } as const;
 
 export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
+  const toast = useToast();
   const [confirmApprove, setConfirmApprove] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -44,7 +48,23 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
   const status = statusOf(todo);
   const run = todo.run;
   const tokens = contextLabel(run?.tokens ?? null);
+  const tokenPercent =
+    run?.tokens && run.tokens.contextWindow > 0
+      ? Math.min(100, Math.round((run.tokens.used / run.tokens.contextWindow) * 100))
+      : null;
   const dependents = todos.filter((item) => item.after.includes(todo.id));
+  const configuredModel = run?.configuredModel ?? todo.model;
+  const actualModel = run?.model ?? null;
+  const modelDrift = Boolean(configuredModel && actualModel && configuredModel !== actualModel);
+
+  async function copy(label: string, value: string): Promise<void> {
+    try {
+      await copyText(value);
+      toast.push(`Đã chép ${label}`, 'info');
+    } catch (e) {
+      toast.push(e instanceof Error ? e.message : 'Không chép được', 'error');
+    }
+  }
 
   async function act(action: 'approve' | 'cancel' | 'retry'): Promise<void> {
     if (!todo) return;
@@ -55,19 +75,57 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
         const result = await api.approve(todo.id);
         setUnlocked(result.unlocked);
         setConfirmApprove(false);
+        toast.push(
+          result.unlocked.length > 0
+            ? `Đã duyệt #${todo.id} và mở khoá ${result.unlocked.length} todo`
+            : `Đã duyệt #${todo.id}`,
+          'success',
+        );
       } else if (action === 'cancel') {
         await api.cancel(todo.id);
         setConfirmCancel(false);
+        toast.push(`Đã huỷ #${todo.id}`, 'info');
       } else {
         await api.retry(todo.id);
+        toast.push(`Đã đưa #${todo.id} về hàng đợi chạy lại`, 'success');
       }
       onRefresh();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : String(e));
+      const msg = e instanceof ApiError ? e.message : String(e);
+      setError(msg);
+      toast.push(msg, 'error');
     } finally {
       setBusy(false);
     }
   }
+
+  function copySummaryMarkdown(): void {
+    if (!todo) return;
+    const lines = [
+      `# Todo #${todo.id}: ${todo.name}`,
+      `- State: ${todo.state} (${status.label})`,
+      `- Projects: ${todo.projects.join(', ')}`,
+      `- Configured model: ${configuredModel ?? 'unconfigured'}`,
+      `- Actual model: ${actualModel ?? 'n/a'}`,
+      ...(todo.branch ? [`- Branch: ${todo.branch}`] : []),
+      ...(todo.worktreePath ? [`- Worktree: ${todo.worktreePath}`] : []),
+      ...(todo.error ? [`- Error: ${todo.error}`] : []),
+      '',
+      '## Brief',
+      todo.brief,
+      ...(run?.report
+        ? [
+            '',
+            `## Report (${run.report.status})`,
+            run.report.summary,
+            ...run.report.doneMeans.map((d) => `- [${d.ok ? 'x' : ' '}] ${d.item}`),
+          ]
+        : []),
+    ];
+    void copy('tóm tắt Markdown', lines.join('\n'));
+  }
+
+  const completedChecks = run ? run.checklist.filter((item) => item.status === 'completed').length : 0;
 
   return (
     <>
@@ -78,16 +136,16 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
         title={`#${todo.id} · ${todo.name}`}
         description={`${todo.projects.join(', ')}${todo.branch ? ` · ${todo.branch}` : ''}`}
         footer={
-          <div className="flex w-full items-center justify-between gap-2">
-            <div className="flex gap-2">
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-2">
               {todo.state === 'done' ? (
                 <Button variant="primary" size="sm" disabled={busy} onClick={() => setConfirmApprove(true)}>
                   <Check size={13} /> Duyệt
                 </Button>
               ) : null}
               {todo.state === 'failed' ? (
-                <Button variant="default" size="sm" disabled={busy} onClick={() => void act('retry')}>
-                  Retry
+                <Button variant="primary" size="sm" disabled={busy} onClick={() => void act('retry')}>
+                  Thử lại
                 </Button>
               ) : null}
               {['ready', 'failed', 'blocked', 'done'].includes(todo.state) ? (
@@ -95,72 +153,152 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
                   <X size={13} /> Huỷ
                 </Button>
               ) : null}
+              <Button variant="ghost" size="sm" onClick={copySummaryMarkdown}>
+                <Copy size={12} /> Chép tóm tắt
+              </Button>
             </div>
-            <span className="text-[11px] text-ink-faint">Cập nhật {relative(run?.updatedAt ?? todo.createdAt)}</span>
+            <span className="text-[11px] text-ink-faint num">
+              Cập nhật {relative(run?.updatedAt ?? todo.createdAt)}
+            </span>
           </div>
         }
       >
-        <div className="space-y-4">
-          <section className={cn('flex items-start gap-2 rounded-md border px-2.5 py-2', TONE_BG[status.tone])}>
-            <status.Icon size={14} className={cn('mt-0.5', TONE_CLASS[status.tone])} />
-            <div>
-              <div className={cn('text-xs font-medium', TONE_CLASS[status.tone])}>{status.label}</div>
-              {status.hint ? <div className="text-[11px] text-ink-faint">{status.hint}</div> : null}
-              {todo.error ? <div className="mt-0.5 text-[11px] text-danger">{todo.error}</div> : null}
+        <div className="space-y-5">
+          <section className={cn('flex items-start gap-2.5 rounded-lg border px-3 py-2.5', TONE_BG[status.tone])}>
+            <status.Icon size={15} className={cn('mt-0.5 shrink-0', TONE_CLASS[status.tone])} />
+            <div className="min-w-0">
+              <div className={cn('text-xs font-semibold', TONE_CLASS[status.tone])}>{status.label}</div>
+              {status.hint ? <div className="mt-0.5 text-[11px] text-ink-dim">{status.hint}</div> : null}
+              {todo.error ? <div className="mt-1 text-xs text-danger">{todo.error}</div> : null}
             </div>
           </section>
 
-          {error ? <p className="rounded border border-danger/40 bg-danger/10 px-2 py-1.5 text-xs text-danger">{error}</p> : null}
+          {error ? (
+            <p className="rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">{error}</p>
+          ) : null}
           {unlocked && unlocked.length > 0 ? (
-            <p className="rounded border border-accent/40 bg-accent/10 px-2 py-1.5 text-xs text-accent">
+            <p className="rounded-md border border-accent/40 bg-accent/10 px-3 py-2 text-xs text-accent">
               Đã mở khoá: {unlocked.map((item) => `#${item.id} ${item.name}`).join(' · ')}
             </p>
           ) : null}
 
-          <section className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
-            <Field label="Model">
-              {run?.model ?? todo.model ?? 'mặc định'}
-              {todo.model && run?.model && todo.model !== run.model ? (
-                <span className="ml-1 text-attention" title="pi có thể đổi sang model mặc định của nó khi khởi động">
-                  (đặt {todo.model})
-                </span>
-              ) : null}
-            </Field>
+          <section className="rounded-lg border border-line bg-sunken p-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-ink-faint">
+                Chính sách Model
+              </span>
+              {!configuredModel ? (
+                <Badge tone="danger">Chưa cấu hình</Badge>
+              ) : modelDrift ? (
+                <Badge tone="attention">Lệch model</Badge>
+              ) : actualModel ? (
+                <Badge tone="accent">Khớp cấu hình</Badge>
+              ) : (
+                <Badge tone="neutral">Đã gán</Badge>
+              )}
+            </div>
+            <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+              <div>
+                <div className="text-[11px] text-ink-faint">Model cấu hình</div>
+                <div className="truncate font-mono text-ink" title={configuredModel ?? undefined}>
+                  {configuredModel ?? 'Chưa cấu hình (sẽ bị chặn)'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-ink-faint">Model thực tế</div>
+                <div
+                  className={cn('truncate font-mono', modelDrift ? 'text-attention' : 'text-ink-dim')}
+                  title={actualModel ?? undefined}
+                >
+                  {actualModel ?? 'Chưa ghi nhận'}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="grid grid-cols-2 gap-x-4 gap-y-3 text-xs">
             <Field label="Effort">{todo.effort ?? run?.effort ?? 'mặc định'}</Field>
             <Field label="Runner">
-              <Badge>{run?.runner ?? todo.agent}</Badge>
+              <Badge tone="accent">{run?.runner ?? todo.agent}</Badge>
             </Field>
-            <Field label="Orca session">{todo.orcaSessionId ?? '—'}</Field>
-            <Field label="Token / context">{tokens ?? '—'}</Field>
-            <Field label="Bắt đầu">{relative(run?.startedAt ?? todo.createdAt)}</Field>
-            <Field label="Worktree">
-              <span className="break-all font-mono text-[11px]">{todo.worktreePath ?? '—'}</span>
+            <Field label="Orca session">
+              <span className="font-mono text-[11px]">{todo.orcaSessionId ?? 'Chưa có'}</span>
             </Field>
-            <Field label="Worktree phụ">
-              <span className="break-all font-mono text-[11px]">
-                {todo.worktrees?.length ? todo.worktrees.join(', ') : '—'}
-              </span>
+            <Field label="Bắt đầu">
+              <span className="num">{relative(run?.startedAt ?? todo.createdAt)}</span>
             </Field>
+            <div className="col-span-2">
+              <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-ink-faint">
+                <span>Token / context</span>
+                <span className="font-mono text-ink-dim num">{tokens ?? 'Chưa có'}</span>
+              </div>
+              {tokenPercent !== null ? (
+                <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-sunken">
+                  <div
+                    className={cn(
+                      'h-full rounded-full transition-[width] duration-200',
+                      tokenPercent > 85 ? 'bg-attention' : 'bg-accent',
+                    )}
+                    style={{ width: `${tokenPercent}%` }}
+                  />
+                </div>
+              ) : null}
+            </div>
+            <div className="col-span-2">
+              <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-ink-faint">
+                <span>Worktree chính</span>
+                {todo.worktreePath ? (
+                  <button
+                    type="button"
+                    onClick={() => void copy('đường dẫn worktree', todo.worktreePath!)}
+                    className="inline-flex cursor-pointer items-center gap-1 text-[11px] normal-case text-ink-dim hover:text-accent"
+                  >
+                    <Copy size={11} /> Chép
+                  </button>
+                ) : null}
+              </div>
+              <div className="mt-0.5 break-all font-mono text-[11px] text-ink-dim">
+                {todo.worktreePath ?? 'Chưa tạo'}
+              </div>
+            </div>
+            {todo.worktrees?.length ? (
+              <div className="col-span-2">
+                <div className="text-[11px] uppercase tracking-wider text-ink-faint">Worktree phụ</div>
+                <div className="mt-0.5 break-all font-mono text-[11px] text-ink-dim">
+                  {todo.worktrees.join(', ')}
+                </div>
+              </div>
+            ) : null}
           </section>
 
           {run?.lastActivity ? (
             <section>
               <SectionTitle>Hoạt động cuối</SectionTitle>
-              <p className="text-xs text-ink-dim">
-                <span className="font-mono text-[11px] text-ink-faint">{run.lastActivity.type}</span> · {run.lastActivity.label} ·{' '}
-                {relative(run.lastActivity.at)}
+              <p className="rounded-md border border-line bg-sunken px-3 py-2 text-xs text-ink-dim">
+                <span className="font-mono text-[11px] text-accent">{run.lastActivity.type}</span> · {run.lastActivity.label} ·{' '}
+                <span className="num text-ink-faint">{relative(run.lastActivity.at)}</span>
               </p>
             </section>
           ) : null}
 
           {run && run.checklist.length > 0 ? (
             <section>
-              <SectionTitle>Checklist của agent ({run.checklist.filter((item) => item.status === 'completed').length}/{run.checklist.length})</SectionTitle>
-              <ul className="space-y-1">
+              <SectionTitle>
+                Checklist của agent ({completedChecks}/{run.checklist.length})
+              </SectionTitle>
+              <div className="mb-2 h-1.5 overflow-hidden rounded-full bg-sunken">
+                <div
+                  className="h-full rounded-full bg-accent transition-[width] duration-200"
+                  style={{ width: `${Math.round((completedChecks / run.checklist.length) * 100)}%` }}
+                />
+              </div>
+              <ul className="space-y-1.5">
                 {run.checklist.map((item) => (
                   <li key={item.key} className="flex items-start gap-2 text-xs">
-                    <span className="mt-0.5">{CHECK_ICON[item.status] ?? CHECK_ICON.pending}</span>
-                    <span className={item.status === 'completed' ? 'text-ink-faint line-through' : 'text-ink-dim'}>{item.subject}</span>
+                    <span className="mt-0.5 shrink-0">{CHECK_ICON[item.status] ?? CHECK_ICON.pending}</span>
+                    <span className={item.status === 'completed' ? 'text-ink-faint line-through' : 'text-ink-dim'}>
+                      {item.subject}
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -175,11 +313,14 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
           {run && run.violations.length > 0 ? (
             <section>
               <SectionTitle>Guard đã chặn ({run.violations.length})</SectionTitle>
-              <ul className="space-y-1">
+              <ul className="space-y-1.5">
                 {run.violations.map((violation, index) => (
-                  <li key={`${violation.at}-${index}`} className="rounded border border-danger/30 bg-danger/5 px-2 py-1 text-[11px]">
-                    <span className="font-mono text-danger">{violation.tool}</span> · {violation.reason}
-                    <div className="break-all font-mono text-ink-faint">{violation.path}</div>
+                  <li
+                    key={`${violation.at}-${index}`}
+                    className="rounded-md border border-danger/35 bg-danger/8 px-3 py-2 text-[11px]"
+                  >
+                    <span className="font-mono font-semibold text-danger">{violation.tool}</span> · {violation.reason}
+                    <div className="mt-0.5 break-all font-mono text-ink-faint">{violation.path}</div>
                   </li>
                 ))}
               </ul>
@@ -188,7 +329,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
 
           <section>
             <SectionTitle>Brief</SectionTitle>
-            <div className="rounded border border-line bg-canvas px-2.5 py-2">
+            <div className="rounded-lg border border-line bg-sunken px-3 py-2.5">
               <MarkdownView text={todo.brief} />
             </div>
           </section>
@@ -198,8 +339,8 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
       <Dialog
         open={confirmApprove}
         onClose={() => setConfirmApprove(false)}
-        title="Đã review và merge vào base?"
-        description="Duyệt chỉ đánh dấu todo đã merge; worktree vẫn phải xoá bằng Orca."
+        title={`Duyệt todo #${todo.id}?`}
+        description="Duyệt chỉ đánh dấu todo đã review và merge; worktree vẫn được xoá bằng Orca."
         footer={
           <>
             <Button variant="ghost" size="sm" onClick={() => setConfirmApprove(false)}>
@@ -214,13 +355,13 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
         <p className="text-xs text-ink-dim">
           Duyệt #{todo.id} sẽ mở khoá các todo đang chờ nó:
         </p>
-        <ul className="mt-2 space-y-1 text-xs">
+        <ul className="mt-2 space-y-1.5 text-xs">
           {dependents.length === 0 ? (
             <li className="text-ink-faint">Không có todo nào đang chờ #{todo.id}.</li>
           ) : (
             dependents.map((item) => (
               <li key={item.id} className="flex items-center gap-2">
-                <Badge>#{item.id}</Badge>
+                <Badge tone="neutral">#{item.id}</Badge>
                 <span className="text-ink-dim">{item.name}</span>
               </li>
             ))
@@ -263,24 +404,28 @@ function ReportBlock({ run }: { run: RunState | null }) {
   }
   const { report } = run;
   return (
-    <div className="space-y-2 rounded border border-line bg-canvas px-2.5 py-2">
+    <div className="space-y-2 rounded-lg border border-line bg-sunken px-3 py-2.5">
       <div className="flex items-center gap-2 text-xs">
         {report.status === 'done' ? (
-          <CheckCircle2 size={13} className="text-accent" />
+          <CheckCircle2 size={14} className="text-accent" />
         ) : (
-          <AlertTriangle size={13} className="text-danger" />
+          <AlertTriangle size={14} className="text-danger" />
         )}
-        <span className={report.status === 'done' ? 'text-accent' : 'text-danger'}>
+        <span className={report.status === 'done' ? 'font-medium text-accent' : 'font-medium text-danger'}>
           {report.status === 'done' ? 'Hoàn thành' : 'Thất bại'}
         </span>
-        <span className="text-ink-faint">· {relative(report.reportedAt)}</span>
+        <span className="text-ink-faint num">· {relative(report.reportedAt)}</span>
       </div>
       {report.summary ? <MarkdownView text={report.summary} /> : null}
       {report.doneMeans.length > 0 ? (
-        <ul className="space-y-0.5">
+        <ul className="space-y-1 pt-1">
           {report.doneMeans.map((entry, index) => (
             <li key={`${entry.item}-${index}`} className="flex items-start gap-2 text-xs">
-              {entry.ok ? <Check size={13} className="mt-0.5 text-accent" /> : <X size={13} className="mt-0.5 text-danger" />}
+              {entry.ok ? (
+                <Check size={13} className="mt-0.5 shrink-0 text-accent" />
+              ) : (
+                <X size={13} className="mt-0.5 shrink-0 text-danger" />
+              )}
               <span className={entry.ok ? 'text-ink-dim' : 'text-danger'}>{entry.item}</span>
             </li>
           ))}
@@ -291,14 +436,14 @@ function ReportBlock({ run }: { run: RunState | null }) {
 }
 
 function SectionTitle({ children }: { children: React.ReactNode }) {
-  return <h3 className="mb-1.5 text-[11px] uppercase tracking-wide text-ink-faint">{children}</h3>;
+  return <h3 className="mb-1.5 text-[11px] font-medium uppercase tracking-wider text-ink-faint">{children}</h3>;
 }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="min-w-0">
-      <div className="text-[11px] uppercase tracking-wide text-ink-faint">{label}</div>
-      <div className="truncate text-xs text-ink-dim">{children}</div>
+      <div className="text-[11px] uppercase tracking-wider text-ink-faint">{label}</div>
+      <div className="mt-0.5 truncate text-xs text-ink-dim">{children}</div>
     </div>
   );
 }

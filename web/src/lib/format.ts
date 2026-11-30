@@ -21,7 +21,7 @@ export function relative(iso: string | null | undefined, now = Date.now()): stri
 }
 
 export function compactTokens(value: number | null | undefined): string {
-  if (value === null || value === undefined) return '—';
+  if (value === null || value === undefined) return '-';
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
   if (value >= 1000) return `${(value / 1000).toFixed(1).replace(/\.0$/, '')}K`;
   return String(value);

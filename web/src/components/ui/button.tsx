@@ -3,19 +3,19 @@ import type { ButtonHTMLAttributes } from 'react';
 import { cn } from '../../lib/cn';
 
 const button = cva(
-  'inline-flex items-center justify-center gap-1.5 rounded-md border font-medium transition-colors disabled:pointer-events-none disabled:opacity-45',
+  'inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-md border font-medium whitespace-nowrap transition-[color,background-color,border-color,transform] duration-150 active:scale-[0.98] disabled:pointer-events-none disabled:opacity-45',
   {
     variants: {
       variant: {
-        default: 'border-line-strong bg-panel-2 text-ink hover:border-accent/60 hover:text-accent',
-        primary: 'border-accent/40 bg-accent/15 text-accent hover:bg-accent/25',
-        danger: 'border-danger/40 bg-danger/10 text-danger hover:bg-danger/20',
+        default: 'border-line-strong bg-panel-2 text-ink hover:border-ink-faint hover:bg-panel-2/85',
+        primary: 'border-transparent bg-accent font-semibold text-on-accent hover:bg-accent/90',
+        danger: 'border-danger/45 bg-danger/12 text-danger hover:bg-danger/22',
         ghost: 'border-transparent bg-transparent text-ink-dim hover:bg-panel-2 hover:text-ink',
       },
       size: {
-        sm: 'h-7 px-2.5 text-xs',
-        md: 'h-8 px-3 text-[13px]',
-        icon: 'size-7',
+        sm: 'h-[var(--control-h-sm)] px-3 text-xs',
+        md: 'h-[var(--control-h)] px-3.5 text-[13px]',
+        icon: 'size-[var(--control-h-sm)] p-0',
       },
     },
     defaultVariants: { variant: 'default', size: 'md' },

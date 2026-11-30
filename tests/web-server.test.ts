@@ -336,18 +336,56 @@ describe('http surface', () => {
     const res = await get(handle, '/api/settings', {
       method: 'POST',
       headers: { origin, 'content-type': 'application/json' },
-      body: JSON.stringify({ maxParallel: 5, defaults: { model: 'litellm/other' } }),
+      body: JSON.stringify({ maxParallel: 5, defaults: { model: '  litellm/other  ' } }),
     });
     expect(res.status).toBe(200);
     const queue = loadTodos(home);
     expect(queue.maxParallel).toBe(5);
     expect(queue.defaults).toMatchObject({ agent: 'pi', model: 'litellm/other', effort: 'high' });
+
+    const cleared = await get(handle, '/api/settings', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ defaults: { model: '   ', effort: '' } }),
+    });
+    expect(cleared.status).toBe(200);
+    expect(loadTodos(home).defaults).toMatchObject({ agent: 'pi', model: null, effort: null });
+
     const badRunner = await get(handle, '/api/settings', {
       method: 'POST',
       headers: { origin, 'content-type': 'application/json' },
       body: JSON.stringify({ defaults: { agent: 'codex' } }),
     });
     expect(badRunner.status).toBe(400);
+  });
+
+  it('serves /api/state.md, /index.md and /llms.txt with token and noindex', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start();
+    const denied = await fetch(`http://127.0.0.1:${handle.port}/api/state.md`);
+    expect(denied.status).toBe(401);
+
+    const md = await get(handle, '/api/state.md');
+    expect(md.status).toBe(200);
+    expect(md.headers.get('content-type')).toContain('text/markdown');
+    expect(md.headers.get('x-robots-tag')).toBe('noindex');
+    const body = await md.text();
+    expect(body).toContain('Default model: litellm/m');
+    expect(body).toContain('#1 [done] job-one');
+
+    const llms = await get(handle, '/llms.txt');
+    expect(llms.status).toBe(200);
+    expect(await llms.text()).toContain('# intec web');
+  });
+
+  it('serves favicon.svg without token on loopback host only', async () => {
+    fs.writeFileSync(path.join(webRoot, 'favicon.svg'), '<svg/>');
+    const handle = await start();
+    const ok = await fetch(`http://127.0.0.1:${handle.port}/favicon.svg`);
+    expect(ok.status).toBe(200);
+    const foreign = await raw(handle, { pathname: '/favicon.svg', host: 'evil.example:4317' });
+    expect(foreign.status).toBe(403);
   });
 
   it('streams an SSE snapshot and stops polling when the client leaves', async () => {
