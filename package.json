@@ -21,14 +21,16 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && tsc -p tsconfig.extensions.json && npm run build:bridge",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.extensions.json && npm run build:bridge && npm run build:web && npm run build:verify",
     "test": "vitest run",
     "intec": "node dist/cli.js",
     "build:bridge": "tsc -p packages/mausbot-orca/tsconfig.json",
     "setup:bridge": "bash scripts/install-mausbot-orca.sh",
     "bridge": "node packages/mausbot-orca/dist/cli.js",
     "version": "node scripts/kit-version.mjs sync && git add kit.manifest.json",
-    "version:check": "node scripts/kit-version.mjs check"
+    "version:check": "node scripts/kit-version.mjs check",
+    "build:web": "npm --prefix web run build",
+    "build:verify": "node -e \"const fs=require('node:fs');const miss=['dist/cli.js','dist/dashboard/server.js','dist/web/index.html'].filter((p)=>!fs.existsSync(p));if(miss.length){console.error('missing build output: '+miss.join(', '));process.exit(1)}console.log('build output complete')\""
   },
   "engines": {
     "node": ">=20"
