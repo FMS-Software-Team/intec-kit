@@ -32,9 +32,13 @@ cài global.
 | `intec update` | `git pull --ff-only` rồi install | **Fail nếu repo dirty**; `--no-pull` bỏ pull |
 | `intec remove <name>` | Gỡ khỏi manifest + xoá bản cài trên agent | Chỉ xoá khi hash khớp lockfile; `--delete-source` xoá cả source |
 | `intec new <name>` | Scaffold `skills/<name>/SKILL.md` + đăng ký manifest | `--type skill|agent|rule` |
+| `intec project list` | Liệt kê registry dự án `~/.config/intec/projects.yaml` | Chạy được từ mọi thư mục; `--json` |
+| `intec project add <name> --cwd <path>` | Thêm dự án (`--role`, mặc định `dev`) | Từ chối `cwd` không tồn tại trừ khi `--force` |
+| `intec project remove <name>` | Gỡ dự án khỏi registry | |
+| `intec project resolve <a,b>` | Map alias → `cwd` tuyệt đối + Orca repo id + base | Exit 1 nếu alias lạ, `cwd` thiếu, repo chưa vào Orca; `--json` |
 
 Flags: `--agent pi,omp,codex,claude` · `--skill a,b` · `--dry-run` · `--force` ·
-`--no-pull` · `--home <dir>` (test với HOME giả).
+`--no-pull` · `--home <dir>` (test với HOME giả) · `--cwd`/`--role`/`--json` (project).
 
 ## Layout đích (mặc định)
 

@@ -1,0 +1,132 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import YAML from 'yaml';
+import { expandHome } from './paths.js';
+
+export interface ProjectEntry {
+  name: string;
+  cwd: string;
+  role: string;
+}
+
+export interface ProjectRegistry {
+  version: 1;
+  sessions: ProjectEntry[];
+}
+
+export interface OrcaRepo {
+  id: string;
+  path: string;
+  worktreeBaseRef?: string;
+}
+
+export interface ResolvedProject {
+  name: string;
+  cwd: string;
+  role: string;
+  repoId: string;
+  baseRef: string | null;
+}
+
+const NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
+
+/** Per-machine registry; it holds personal paths, so it never lives in the kit repo. */
+export function registryPath(home: string): string {
+  return path.join(home, '.config', 'intec', 'projects.yaml');
+}
+
+/** Absent file = null, so callers can fall back to the current repo. */
+export function loadRegistry(home: string): ProjectRegistry | null {
+  const file = registryPath(home);
+  if (!fs.existsSync(file)) return null;
+  const raw: unknown = YAML.parse(fs.readFileSync(file, 'utf-8'));
+  if (!raw || typeof raw !== 'object') throw new Error(`${file}: must be a mapping`);
+  const o = raw as Record<string, unknown>;
+  if (o.version !== 1) throw new Error(`${file}: unsupported version ${String(o.version)} (expected 1)`);
+  const list = o.sessions ?? [];
+  if (!Array.isArray(list)) throw new Error(`${file}: sessions must be a list`);
+  const seen = new Set<string>();
+  const sessions = list.map((item, i): ProjectEntry => {
+    const e = (item ?? {}) as Record<string, unknown>;
+    const where = `${file}: sessions[${i}]`;
+    if (typeof e.name !== 'string' || !NAME_RE.test(e.name)) throw new Error(`${where}.name must be lowercase-kebab`);
+    if (typeof e.cwd !== 'string' || !e.cwd) throw new Error(`${where}.cwd is required`);
+    if (seen.has(e.name)) throw new Error(`${where}: duplicate name "${e.name}"`);
+    seen.add(e.name);
+    return { name: e.name, cwd: e.cwd, role: typeof e.role === 'string' && e.role ? e.role : 'dev' };
+  });
+  return { version: 1, sessions };
+}
+
+/** Writes one flow mapping per entry, matching the hand-written style. */
+export function saveRegistry(home: string, reg: ProjectRegistry): string {
+  const file = registryPath(home);
+  const doc = new YAML.Document({ version: reg.version, sessions: [] as unknown[] });
+  const seq = doc.get('sessions') as YAML.YAMLSeq;
+  for (const e of reg.sessions) seq.add(doc.createNode({ name: e.name, cwd: e.cwd, role: e.role }, { flow: true }));
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, doc.toString());
+  return file;
+}
+
+export function validateName(name: string | undefined): string {
+  if (!name || !NAME_RE.test(name)) throw new Error('project name must be lowercase-kebab');
+  return name;
+}
+
+function realOrResolved(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/** Orca outside its own terminal is `orca-ide`; bare `orca` is the GNOME screen reader. */
+export function orcaCommand(): string {
+  return process.env.ORCA_CLI_COMMAND || 'orca-ide';
+}
+
+export function listOrcaRepos(cmd = orcaCommand()): OrcaRepo[] {
+  let out: string;
+  try {
+    out = execFileSync(cmd, ['repo', 'list', '--json'], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    throw new Error(`cannot list Orca repos with "${cmd} repo list --json": ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const parsed = JSON.parse(out) as { result?: { repos?: OrcaRepo[] } };
+  return parsed.result?.repos ?? [];
+}
+
+/** Resolves every name or throws one error listing all problems, so nothing is half-dispatched. */
+export function resolveProjects(
+  reg: ProjectRegistry,
+  names: string[],
+  home: string,
+  repos: OrcaRepo[],
+): ResolvedProject[] {
+  const problems: string[] = [];
+  const resolved: ResolvedProject[] = [];
+  const byPath = new Map(repos.map((r) => [realOrResolved(r.path), r]));
+  for (const name of names) {
+    const entry = reg.sessions.find((e) => e.name === name);
+    if (!entry) {
+      problems.push(`"${name}" is not in the registry (known: ${reg.sessions.map((e) => e.name).join(', ') || 'none'})`);
+      continue;
+    }
+    const cwd = path.resolve(expandHome(entry.cwd, home));
+    if (!fs.existsSync(cwd)) {
+      problems.push(`"${name}": cwd ${cwd} does not exist`);
+      continue;
+    }
+    const repo = byPath.get(realOrResolved(cwd));
+    if (!repo) {
+      problems.push(`"${name}": ${cwd} is not registered in Orca (add it with: ${orcaCommand()} repo add --path ${cwd})`);
+      continue;
+    }
+    resolved.push({ name, cwd, role: entry.role, repoId: repo.id, baseRef: repo.worktreeBaseRef ?? null });
+  }
+  if (problems.length) throw new Error(problems.join('\n'));
+  return resolved;
+}

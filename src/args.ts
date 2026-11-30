@@ -4,7 +4,7 @@ export interface ParsedArgs {
   flags: Record<string, string | boolean>;
 }
 
-const VALUE_FLAGS: Record<string, true> = { agent: true, skill: true, home: true, type: true };
+const VALUE_FLAGS: Record<string, true> = { agent: true, skill: true, home: true, type: true, cwd: true, role: true };
 
 /** Minimal parser: `intec <cmd> [pos] [--flag | --flag=v | --flag v]`. */
 export function parseArgs(argv: string[]): ParsedArgs {

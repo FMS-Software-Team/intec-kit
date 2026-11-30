@@ -16,6 +16,10 @@ commands:
   update                git pull --ff-only the kit repo, then install
   remove <name>         drop a resource from the manifest and from agents
   new <name>            scaffold a new skill and register it in the manifest
+  project list          list projects in ~/.config/intec/projects.yaml (works from any dir)
+  project add <name>    register a project: --cwd <path> [--role dev]
+  project remove <name> drop a project from the registry
+  project resolve <a,b> map projects to absolute cwd + Orca repo id (--json)
 
 options:
   --agent pi,omp,...    limit to these agents
@@ -25,6 +29,7 @@ options:
   --force               overwrite locally-modified destinations
   --no-pull             update: skip git pull
   --home <dir>          use a different home dir (testing)
+  --json                project list/resolve: machine-readable output
 `;
 
 function main(): void {
@@ -36,6 +41,7 @@ function main(): void {
   }
 
   const home = typeof flags.home === 'string' ? flags.home : os.homedir();
+  if (cmd === 'project') return commands.project(home, flags, positional);
   const ctx = { kitRoot: resolveKitRoot(process.cwd()), home };
 
   switch (cmd) {
