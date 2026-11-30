@@ -23,7 +23,7 @@ intec init        # ghi ~/.config/intec/config.json
 intec install     # copy skills vào các harness có trên máy
 ```
 
-Cập nhật: `npm update -g @fms-software-team/intec-kit && intec install`. Ngoài checkout, `intec update`, `new` và `remove` bị từ chối vì chúng sửa kit; config per-máy đọc từ `~/.config/intec/config.json` thay cho `intec.config.json`.
+Cập nhật: `intec update` cài bản `latest` từ GitHub Packages (cùng npm prefix với bản đang chạy) rồi chạy `intec install` bằng code và kit mới; `--dry-run` chỉ in lệnh sẽ chạy. Ngoài checkout, `new` và `remove` bị từ chối vì chúng sửa kit; config per-máy đọc từ `~/.config/intec/config.json` thay cho `intec.config.json`.
 
 CLI tìm kit theo thứ tự: checkout chứa thư mục hiện tại, rồi tới thư mục package của chính CLI. `intec list` in ra đang dùng `checkout` hay `package`.
 
@@ -54,7 +54,7 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 | `intec list` | liệt kê resource trong `kit.manifest.json` |
 | `intec status` | bảng trạng thái per-agent: `applied` / `outdated` / `missing` / `local-modified` / `extra` |
 | `intec install` | copy kit vào từng agent + ghi `.intec-lock.json` vào harness root |
-| `intec update` | `git pull --ff-only` repo kit rồi install (fail sớm nếu repo dirty) |
+| `intec update` | package: cài bản `latest` từ registry rồi install · checkout: `git pull --ff-only` rồi install (fail sớm nếu file đã track có thay đổi chưa commit; file chưa track không chặn) |
 | `intec remove <name>` | gỡ khỏi manifest + xoá bản cài trên **mọi** agent detect được (chỉ khi hash khớp lockfile); match theo `installAs`/basename hoặc `path` — một `installAs` dùng chung nhiều variant (khác `targets`) gỡ hết các entry khớp; `--delete-source` xoá luôn thư mục trong kit |
 | `intec new <name>` | scaffold skill mới (SKILL.md + frontmatter) và đăng ký vào manifest |
 | `intec project list\|add\|remove\|resolve` | quản lý registry dự án per-máy `~/.config/intec/projects.yaml` (chạy được từ mọi thư mục); `resolve <a,b> --json` trả `cwd` tuyệt đối + Orca repo id cho skill `advise-dispatch` |

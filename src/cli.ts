@@ -15,7 +15,8 @@ commands:
   list                  list resources declared in kit.manifest.json
   status                show per-agent install state (applied/outdated/missing/local-modified)
   install               apply the kit into detected agents
-  update                git pull --ff-only the kit repo, then install
+  update                package: npm install the latest release, then install;
+                        checkout: git pull --ff-only, then install
   remove <name>         drop a resource from the manifest and from agents
   new <name>            scaffold a new skill and register it in the manifest
   project list          list projects in ~/.config/intec/projects.yaml (works from any dir)

@@ -39,3 +39,17 @@ export function locateKit(startDir: string, packageRoot: string): KitLocation {
   if (!root) throw new Error('kit.manifest.json not found (run inside the kit repo or reinstall the package)');
   return { root, bundled: !fs.existsSync(path.join(root, '.git')) };
 }
+
+/**
+ * The npm prefix a global install lives under, so a self-update lands in the same place
+ * even when the CLI was installed with --prefix: <prefix>/lib/node_modules/@scope/name on
+ * POSIX, <prefix>/node_modules/@scope/name on Windows.
+ */
+export function globalPrefix(packageRoot: string, platform: NodeJS.Platform = process.platform): string {
+  const nodeModules = path.dirname(path.dirname(packageRoot));
+  if (path.basename(nodeModules) !== 'node_modules') {
+    throw new Error(`cannot derive the npm prefix from ${packageRoot}`);
+  }
+  const parent = path.dirname(nodeModules);
+  return platform !== 'win32' && path.basename(parent) === 'lib' ? path.dirname(parent) : parent;
+}

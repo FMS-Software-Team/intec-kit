@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { locateKit } from '../src/paths.js';
+import { globalPrefix, locateKit } from '../src/paths.js';
 
 let tmp: string;
 
@@ -20,6 +20,21 @@ function kit(dir: string, git = false): string {
   if (git) fs.mkdirSync(path.join(dir, '.git'));
   return dir;
 }
+
+describe('globalPrefix', () => {
+  it('maps a POSIX global install back to its prefix', () => {
+    expect(globalPrefix('/usr/local/lib/node_modules/@fms-software-team/intec-kit', 'linux')).toBe('/usr/local');
+  });
+  it('keeps a custom --prefix install in place', () => {
+    expect(globalPrefix('/tmp/p/lib/node_modules/@fms-software-team/intec-kit', 'linux')).toBe('/tmp/p');
+  });
+  it('maps a Windows global install, which has no lib directory', () => {
+    expect(globalPrefix('/c/npm/node_modules/@fms-software-team/intec-kit', 'win32')).toBe('/c/npm');
+  });
+  it('rejects a path that is not inside node_modules', () => {
+    expect(() => globalPrefix('/home/me/intec-kit', 'linux')).toThrow(/npm prefix/);
+  });
+});
 
 describe('locateKit', () => {
   it('prefers a checkout that contains the working directory', () => {

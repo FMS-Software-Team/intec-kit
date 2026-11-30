@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import type { AgentId } from './types.js';
 import { adapters, ALL_AGENTS, makeAdapter } from './agents.js';
 import { csvFlag } from './args.js';
@@ -13,7 +13,7 @@ import {
   listOrcaRepos, loadRegistry, registryPath, resolveProjects, saveRegistry, validateName,
   type ProjectRegistry,
 } from './projects.js';
-import { expandHome } from './paths.js';
+import { expandHome, globalPrefix } from './paths.js';
 
 export interface Ctx {
   kitRoot: string;
@@ -140,18 +140,48 @@ export function install(ctx: Ctx, flags: Record<string, string | boolean>): void
 }
 
 export function update(ctx: Ctx, flags: Record<string, string | boolean>): void {
-  if (ctx.bundled) {
-    throw new Error(`this kit comes from the installed package; run "npm update -g ${PACKAGE_NAME}" then "intec install"`);
-  }
+  if (ctx.bundled) return updatePackage(ctx, flags);
   if (flags['no-pull'] !== true && flags['dry-run'] !== true) {
-    const dirty = execSync('git status --porcelain', { cwd: ctx.kitRoot, encoding: 'utf-8' }).trim();
+    // Untracked files (e.g. local reports) cannot be lost by a fast-forward; git refuses on a clash itself.
+    const dirty = execSync('git status --porcelain --untracked-files=no', { cwd: ctx.kitRoot, encoding: 'utf-8' }).trim();
     if (dirty) {
-      throw new Error('kit repo is dirty — commit/stash before `intec update` (or use --no-pull)');
+      throw new Error('kit repo has uncommitted changes — commit/stash before `intec update` (or use --no-pull)');
     }
     console.log('git pull --ff-only');
     execSync('git pull --ff-only', { cwd: ctx.kitRoot, stdio: 'inherit' });
   }
   install(ctx, flags);
+}
+
+const packageVersion = (root: string): string =>
+  (JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf-8')) as { version: string }).version;
+
+/** Flags that `install` understands, forwarded to the freshly installed CLI. */
+function installArgs(flags: Record<string, string | boolean>): string[] {
+  const out: string[] = [];
+  for (const key of ['agent', 'skill', 'home']) if (typeof flags[key] === 'string') out.push(`--${key}`, flags[key] as string);
+  if (flags.force === true) out.push('--force');
+  return out;
+}
+
+/**
+ * Installs the latest published package over this one, then runs `install` in a new
+ * process so the new CLI code applies the new kit; this process still holds the old code.
+ */
+function updatePackage(ctx: Ctx, flags: Record<string, string | boolean>): void {
+  const prefix = globalPrefix(ctx.kitRoot);
+  const npmArgs = ['install', '-g', '--prefix', prefix, `${PACKAGE_NAME}@latest`];
+  const before = packageVersion(ctx.kitRoot);
+  if (flags['dry-run'] === true) {
+    console.log(`dry run — would run: npm ${npmArgs.join(' ')}\nthen install the updated kit; preview below uses the current ${before}`);
+    install(ctx, flags);
+    return;
+  }
+  console.log(`npm ${npmArgs.join(' ')}`);
+  execFileSync('npm', npmArgs, { stdio: 'inherit', shell: process.platform === 'win32' });
+  const after = packageVersion(ctx.kitRoot);
+  console.log(before === after ? `${PACKAGE_NAME} already at ${after}` : `${PACKAGE_NAME} ${before} -> ${after}`);
+  execFileSync(process.execPath, [path.join(ctx.kitRoot, 'dist', 'cli.js'), 'install', ...installArgs(flags)], { stdio: 'inherit' });
 }
 
 export function remove(ctx: Ctx, flags: Record<string, string | boolean>, positional: string[]): void {

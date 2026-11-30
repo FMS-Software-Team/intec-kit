@@ -11,8 +11,8 @@ description: "Sử dụng `intec` CLI (repo intec-kit) để đồng bộ skills
 resource vào thư mục của từng harness, kèm `.intec-lock.json` ghi hash. Chạy qua
 `node dist/cli.js <cmd>` trong repo, hoặc `intec <cmd>` nếu đã `npm link` /
 cài global. Kit được tìm theo thứ tự: checkout chứa thư mục hiện tại, rồi kit đi kèm
-package (`intec list` in ra nguồn). Ở chế độ package, `update`/`new`/`remove` bị từ
-chối; cập nhật bằng `npm update -g @fms-software-team/intec-kit && intec install`.
+package (`intec list` in ra nguồn). Ở chế độ package, `new`/`remove` bị từ chối;
+`intec update` tự cài bản mới nhất từ GitHub Packages rồi install.
 
 ## Khi dùng
 
@@ -31,7 +31,7 @@ chối; cập nhật bằng `npm update -g @fms-software-team/intec-kit && intec
 | `intec list` | Liệt kê resource trong manifest | Read-only |
 | `intec status` | Bảng per-agent: `applied`/`outdated`/`missing`/`local-modified`/`extra` | Read-only |
 | `intec install` | Copy kit → agents + ghi lockfile | `--agent`, `--skill`, `--dry-run`, `--force` |
-| `intec update` | `git pull --ff-only` rồi install | **Fail nếu repo dirty**; `--no-pull` bỏ pull |
+| `intec update` | Package: `npm install -g` bản `latest` rồi install bằng CLI mới · Checkout: `git pull --ff-only` rồi install | Checkout fail nếu file đã track chưa commit (file untracked không chặn); `--no-pull` bỏ pull |
 | `intec remove <name>` | Gỡ khỏi manifest + xoá bản cài trên agent | Chỉ xoá khi hash khớp lockfile; `--delete-source` xoá cả source |
 | `intec new <name>` | Scaffold `skills/<name>/SKILL.md` + đăng ký manifest | `--type skill|agent|rule` |
 | `intec project list` | Liệt kê registry dự án `~/.config/intec/projects.yaml` | Chạy được từ mọi thư mục; `--json` |
@@ -70,8 +70,8 @@ Harness không có trên máy → skip êm, không lỗi.
 
 - **Không sửa file đích bằng tay rồi chạy `install`** — `local-modified` sẽ skip;
   phải `--force` để ghi đè, và bảo vệ này bền qua nhiều lần install.
-- **`update` cần repo sạch** (đã commit/stash) vì nó `git pull --ff-only`; đang
-  dev dở → dùng `--no-pull` hoặc `install` trực tiếp.
+- **`update` trong checkout cần file đã track sạch** (đã commit/stash) vì nó
+  `git pull --ff-only`; đang dev dở → dùng `--no-pull` hoặc `install` trực tiếp.
 - `remove` không xoá file user đã sửa (hash ≠ lockfile) — báo `local-modified`,
   giữ nguyên. Gỡ luôn: `remove <name> --force` (hoặc `install --force` sau đó —
   entry vẫn còn trong lockfile nên prune được).
