@@ -58,10 +58,63 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 | `intec remove <name>` | gỡ khỏi manifest + xoá bản cài trên **mọi** agent detect được (chỉ khi hash khớp lockfile); match theo `installAs`/basename hoặc `path` — một `installAs` dùng chung nhiều variant (khác `targets`) gỡ hết các entry khớp; `--delete-source` xoá luôn thư mục trong kit |
 | `intec new <name>` | scaffold skill mới (SKILL.md + frontmatter) và đăng ký vào manifest |
 | `intec project list\|add\|remove\|resolve` | quản lý registry dự án per-máy `~/.config/intec/projects.yaml` (chạy được từ mọi thư mục); `resolve <a,b> --json` trả `cwd` tuyệt đối + Orca repo id cho skill `advise-dispatch` |
+| `intec todo add\|list\|run\|approve\|retry\|cancel\|unblock\|timer` | hàng đợi brief per-máy `~/.config/intec/todos.yaml`: xếp việc, giao qua Orca theo slot, khai báo phụ thuộc, timer systemd tự giao |
 
 ## Flags
 
-`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove) · `--cwd <path>` / `--role <role>` (project add) · `--json` (project list/resolve)
+`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove) · `--cwd <path>` / `--role <role>` (project add) · `--json` (project list/resolve, todo list) · `--brief-file <f>|-` / `--project a,b` / `--model <id>` / `--effort <level>` / `--name <name>` / `--after 1,2` / `--now` (todo add) · `--all` (todo list kèm `approved`/`cancelled`)
+
+## Hàng đợi todo per-máy
+
+`/advise-dispatch` chốt brief xong thì xếp vào queue thay vì tạo worktree ngay. Queue nằm ở `~/.config/intec/todos.yaml` (per-máy, không commit) và giới hạn số agent do queue tạo chạy song song:
+
+```yaml
+version: 1
+maxParallel: 2
+items:
+  - id: 1
+    projects: [fms-be]
+    agent: pi
+    model: litellm/opencode_go/deepseek-v4.1-flash
+    effort: high
+    name: them-hang-doi-todo
+    brief: |
+      /ak-cook
+
+      Objective: ...
+    after: []
+    state: ready
+    createdAt: '2026-11-30T07:30:00.000Z'
+    worktreePath: null
+    orcaSessionId: null
+    operationId: null
+    branch: null
+    error: null
+```
+
+`maxParallel` là N toàn máy, sửa trực tiếp trong file (mặc định 2). Trạng thái: `ready → dispatching → running → done → approved`, cộng `failed`, `blocked`, `cancelled`.
+
+| lệnh | tác dụng |
+|---|---|
+| `intec todo add --brief-file <f>\|- --project a[,b]` | xếp một brief đã chốt; alias đầu là repo chính, các alias sau là repo phụ. Thêm `--agent`, `--model`, `--effort`, `--name`, `--after 1,2`, `--now` |
+| `intec todo list [--json] [--all]` | xem queue; mặc định ẩn `approved`/`cancelled` |
+| `intec todo run` | một lượt rồi thoát: đồng bộ trạng thái từ `orca-ide agent list --json`, trả slot cho agent đã done hoặc biến mất, rồi giao theo thứ tự id tới khi đủ N |
+| `intec todo approve <id>` | đánh dấu đã review + merge (chỉ từ `done`); in các todo vừa được mở khoá |
+| `intec todo retry <id>` / `cancel <id>` / `unblock <id>` | `failed → ready`, `→ cancelled`, `blocked → ready` |
+| `intec todo timer install\|remove` | cài/gỡ systemd user timer chạy `intec todo run` mỗi 90 giây (`--dry-run` chỉ in nội dung unit) |
+
+Cách giao dùng đúng lệnh Orca của skill: `worktree create --repo id:<id> --name <name> --no-parent` cho từng repo phụ (`--setup skip`, không agent), rồi repo chính kèm `--agent/--model/--effort/--prompt "/ak-cook\n\n<brief + worktree repo phụ>"`. Giao xong khi `result.launch.prompt.outcome` là `handed-to-terminal` hoặc `journaled`; mất phản hồi thì replay đúng lệnh cũ với `--retry-launch <operationId>`; lỗi khác thì đánh `failed` kèm nguyên văn lỗi và không tự retry.
+
+Slot chỉ đếm agent trong worktree do queue tạo. Agent đang `blocked`/`waiting` vẫn chiếm slot vì còn chờ người trả lời; mục đang chờ phụ thuộc thì không. Phụ thuộc `failed`/`cancelled` làm mục sau `blocked` cho tới khi `unblock`.
+
+Timer là tuỳ chọn:
+
+```bash
+intec todo timer install   # ~/.config/systemd/user/intec-todo.{service,timer}
+intec todo timer remove
+```
+
+Service ghi kèm `Environment=ORCA_CLI_COMMAND=<đường dẫn tuyệt đối>` vì systemd user session thường không có `~/.local/bin` trong `PATH`; không tìm thấy Orca thì unit bỏ dòng đó và in cảnh báo. `--home <dir>` khác home thật chỉ ghi unit vào home đó và bỏ qua `systemctl`, dùng để thử. Worktree không bị xoá tự động: review, merge, `intec todo approve <id>`, rồi xoá worktree bằng Orca.
 
 ## Manifest
 

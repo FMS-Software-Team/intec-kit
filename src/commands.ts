@@ -14,6 +14,11 @@ import {
   type ProjectRegistry,
 } from './projects.js';
 import { expandHome, globalPrefix } from './paths.js';
+import {
+  addTodo, approveTodo, cancelTodo, dispatchNow, installTimer, loadTodos, readBriefFile, removeTimer,
+  retryTodo, runQueue, todosPath, unblockTodo,
+  type TimerResult, type TodoItem,
+} from './todos.js';
 
 export interface Ctx {
   kitRoot: string;
@@ -340,5 +345,186 @@ export function project(home: string, flags: Record<string, string | boolean>, p
     }
     default:
       throw new Error(PROJECT_USAGE);
+  }
+}
+
+const TODO_USAGE = `usage: intec todo <command>
+
+commands:
+  add                   queue a settled brief: --brief-file <f>|- --project a[,b]
+                        [--agent pi] [--model <id>] [--effort <level>] [--name <name>]
+                        [--after 1,2] [--now]
+  list                  queued work (--json, --all includes approved/cancelled)
+  run                   one pass: reconcile running agents, then dispatch to fill slots
+  retry <id>            requeue a failed todo
+  cancel <id>           cancel a ready/failed/blocked/done todo
+  approve <id>          mark a done todo reviewed+merged, unlocking its dependents
+  unblock <id>          requeue a blocked todo
+  timer install|remove  systemd user timer that runs 'intec todo run' every 90s`;
+
+function optionalFlag(flags: Record<string, string | boolean>, key: string): string | null {
+  const value = flags[key];
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function parseTodoId(value: string | undefined, usage: string): number {
+  if (!value) throw new Error(usage);
+  const id = Number(value);
+  if (!Number.isInteger(id) || id <= 0) throw new Error(`todo id must be a positive integer, got "${value}"`);
+  return id;
+}
+
+function parseAfter(value: string | boolean | undefined): number[] {
+  if (typeof value !== 'string' || !value.trim()) return [];
+  return value.split(',').map((part) => {
+    const id = Number(part.trim());
+    if (!Number.isInteger(id) || id <= 0) throw new Error(`--after expects todo ids, got "${part.trim()}"`);
+    return id;
+  });
+}
+
+function printTimerUnits(units: TimerResult): void {
+  console.log(`# ${units.servicePath}`);
+  console.log(units.service.trimEnd());
+  console.log(`# ${units.timerPath}`);
+  console.log(units.timer.trimEnd());
+}
+
+function todoAdd(home: string, flags: Record<string, string | boolean>): void {
+  const file = optionalFlag(flags, 'brief-file');
+  if (!file) throw new Error(`intec todo add requires --brief-file <f>|-\n\n${TODO_USAGE}`);
+  const item = addTodo(home, {
+    projects: csvFlag(flags.project) ?? [],
+    brief: readBriefFile(home, file),
+    agent: optionalFlag(flags, 'agent') ?? undefined,
+    model: optionalFlag(flags, 'model'),
+    effort: optionalFlag(flags, 'effort'),
+    name: optionalFlag(flags, 'name'),
+    after: parseAfter(flags.after),
+  });
+  console.log(`todo #${item.id} added: ${item.name} [${item.projects.join(',')}] — ${item.state}`);
+  if (flags.now !== true) {
+    console.log('queued; the timer dispatches it when a slot frees (or run: intec todo run)');
+    return;
+  }
+  const sent = dispatchNow(home, item.id, { log: (line) => console.log(line) });
+  console.log(`dispatched #${sent.id} → ${sent.worktreePath ?? '(no path)'} (${sent.agent}${sent.branch ? `, ${sent.branch}` : ''})`);
+}
+
+function todoList(home: string, flags: Record<string, string | boolean>): void {
+  const queue = loadTodos(home);
+  const items = flags.all === true
+    ? queue.items
+    : queue.items.filter((i) => i.state !== 'approved' && i.state !== 'cancelled');
+  if (flags.json === true) {
+    console.log(JSON.stringify({ version: queue.version, maxParallel: queue.maxParallel, items }, null, 2));
+    return;
+  }
+  const active = queue.items.filter((i) => i.state === 'running').length;
+  console.log(`${todosPath(home)} — ${queue.items.length} item(s), slots ${active}/${queue.maxParallel}`);
+  if (items.length === 0) {
+    console.log('  (nothing to show)');
+    return;
+  }
+  console.log(renderTable(
+    ['id', 'state', 'projects', 'name', 'after', 'worktree', 'note'],
+    items.map((i) => [
+      `#${i.id}`,
+      i.state,
+      i.projects.join(','),
+      i.name,
+      i.after.map((n) => `#${n}`).join(' ') || '-',
+      i.worktreePath ?? '-',
+      i.error ?? '',
+    ]),
+  ));
+}
+
+function todoRun(home: string): void {
+  const report = runQueue(home, { log: (line) => console.log(line) });
+  const queue = loadTodos(home);
+  for (const id of report.dispatched) {
+    const item = queue.items.find((i) => i.id === id);
+    if (item) {
+      console.log(`  dispatched #${id} → ${item.worktreePath ?? '(no path)'} (${item.agent}${item.branch ? `, ${item.branch}` : ''})`);
+    }
+  }
+  if (report.completed.length) console.log(`  done: ${report.completed.map((n) => `#${n}`).join(', ')}`);
+  if (report.blocked.length) console.log(`  blocked: ${report.blocked.map((n) => `#${n}`).join(', ')}`);
+  if (report.interrupted.length) {
+    console.log(`  interrupted: ${report.interrupted.map((n) => `#${n}`).join(', ')} — check Orca, then retry`);
+  }
+  console.log(`slots: ${report.active}/${report.maxParallel}`);
+}
+
+function todoStateChange(home: string, sub: string, arg: string | undefined): void {
+  const id = parseTodoId(arg, `usage: intec todo ${sub} <id>`);
+  let item: TodoItem;
+  if (sub === 'retry') item = retryTodo(home, id);
+  else if (sub === 'cancel') item = cancelTodo(home, id);
+  else item = unblockTodo(home, id);
+  console.log(`${sub}: #${item.id} → ${item.state}`);
+  if (sub === 'retry') console.log('  the next run dispatches it when a slot frees');
+}
+
+function todoApprove(home: string, arg: string | undefined): void {
+  const id = parseTodoId(arg, 'usage: intec todo approve <id>');
+  const { item, unlocked } = approveTodo(home, id);
+  console.log(`approved #${item.id} (${item.name}) — reviewed and merged`);
+  for (const next of unlocked) console.log(`  unlocked #${next.id} (${next.name}) — ready to dispatch`);
+}
+
+function todoTimer(home: string, flags: Record<string, string | boolean>, action: string | undefined): void {
+  const dryRun = flags['dry-run'] === true;
+  const log = (line: string) => console.log(line);
+  if (action === 'install') {
+    const units = installTimer({ home, dryRun, log });
+    if (dryRun) {
+      printTimerUnits(units);
+      return;
+    }
+    console.log(`wrote ${units.servicePath}`);
+    console.log(`wrote ${units.timerPath}`);
+    if (units.enabled) console.log('enabled intec-todo.timer');
+    return;
+  }
+  if (action === 'remove') {
+    const units = removeTimer({ home, dryRun, log });
+    if (dryRun) {
+      printTimerUnits(units);
+      return;
+    }
+    console.log(units.removed ? `removed ${units.servicePath} and ${units.timerPath}` : `no units at ${units.timerPath}`);
+    return;
+  }
+  throw new Error(TODO_USAGE);
+}
+
+/** Queue commands are per-machine and work from any directory, like `project`. */
+export function todo(home: string, flags: Record<string, string | boolean>, positional: string[]): void {
+  const [sub, arg] = positional;
+  switch (sub) {
+    case 'add':
+      todoAdd(home, flags);
+      return;
+    case 'list':
+      todoList(home, flags);
+      return;
+    case 'run':
+      todoRun(home);
+      return;
+    case 'retry':
+    case 'cancel':
+    case 'unblock':
+      todoStateChange(home, sub, arg);
+      return;
+    case 'approve':
+      todoApprove(home, arg);
+      return;
+    case 'timer':
+      todoTimer(home, flags, arg);
+      return;
+    default:
+      throw new Error(TODO_USAGE);
   }
 }

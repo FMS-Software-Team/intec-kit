@@ -1,0 +1,647 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import YAML from 'yaml';
+import { registryPath, type OrcaRun } from '../src/projects.js';
+import {
+  acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
+  findAgent, installTimer, isEligible, listAgents, loadTodos, parseWorktreeCreate, removeTimer, renderTimerUnits,
+  retryLaunchId, retryTodo, runQueue, saveTodos, todosPath, unblockTodo,
+  type AgentRow, type TodoItem, type TodoQueue,
+} from '../src/todos.js';
+
+let home: string;
+let repoDir: string;
+let logs: string[];
+
+beforeEach(() => {
+  home = fs.mkdtempSync(path.join(os.tmpdir(), 'intec-todos-'));
+  repoDir = path.join(home, 'work', 'be');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(path.dirname(registryPath(home)), { recursive: true });
+  fs.writeFileSync(
+    registryPath(home),
+    `version: 1\nsessions:\n  - { name: be, cwd: ${JSON.stringify(repoDir)}, role: dev }\n`,
+  );
+  logs = [];
+});
+
+afterEach(() => {
+  fs.rmSync(home, { recursive: true, force: true });
+  delete process.env.ORCA_CLI_COMMAND;
+});
+
+function baseItem(id: number, overrides: Partial<TodoItem> = {}): TodoItem {
+  return {
+    id,
+    projects: ['be'],
+    agent: 'pi',
+    model: null,
+    effort: null,
+    name: `job-${id}`,
+    brief: `Objective: job ${id}`,
+    after: [],
+    state: 'ready',
+    createdAt: '2026-11-30T00:00:00.000Z',
+    worktreePath: null,
+    orcaSessionId: null,
+    operationId: null,
+    branch: null,
+    error: null,
+    ...overrides,
+  };
+}
+
+function seed(items: TodoItem[], maxParallel = 2): void {
+  saveTodos(home, { version: 1, maxParallel, items });
+}
+
+const worktreeFor = (name: string): string => path.join(home, 'wt', name);
+
+function created(args: string[]): string {
+  return args[args.indexOf('--name') + 1];
+}
+
+interface FakeOrca {
+  run: OrcaRun;
+  calls: string[][];
+  creates: () => string[][];
+}
+
+function fakeOrca(options: { agents?: AgentRow[]; failCreate?: (args: string[]) => string | null } = {}): FakeOrca {
+  const calls: string[][] = [];
+  const failCreate = options.failCreate;
+  const run: OrcaRun = (_cmd, args) => {
+    calls.push(args);
+    if (args[0] === 'repo' && args[1] === 'list') {
+      return JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }] } });
+    }
+    if (args[0] === 'agent' && args[1] === 'list') {
+      return JSON.stringify({ ok: true, result: { agents: options.agents ?? [] } });
+    }
+    if (args[0] === 'worktree' && args[1] === 'create') {
+      const failure = failCreate?.(args) ?? null;
+      if (failure) throw new Error(failure);
+      const name = created(args);
+      const worktreePath = worktreeFor(name);
+      return JSON.stringify({
+        id: 'req-1',
+        ok: true,
+        result: {
+          worktree: { id: `repo-be::${worktreePath}`, path: worktreePath, branch: `refs/heads/${name}` },
+          launch: {
+            outcome: { kind: 'terminal', handle: `term-${name}` },
+            worktreeId: `repo-be::${worktreePath}`,
+            prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
+            receipt: { mode: 'terminal', preferred: 'terminal', reason: 'user-setting', detail: 'started in a terminal' },
+            operationId: `op-${name}`,
+          },
+        },
+      });
+    }
+    throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+  };
+  return {
+    run,
+    calls,
+    creates: () => calls.filter((c) => c[0] === 'worktree' && c[1] === 'create'),
+  };
+}
+
+function run(items: TodoItem[] | null, orca: FakeOrca, maxParallel = 2) {
+  if (items) seed(items, maxParallel);
+  return runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+}
+
+const stateOf = (id: number): string => loadTodos(home).items.find((i) => i.id === id)!.state;
+
+describe('queue file', () => {
+  it('starts empty with the default slot count', () => {
+    const queue = loadTodos(home);
+    expect(queue.items).toEqual([]);
+    expect(queue.maxParallel).toBe(2);
+  });
+
+  it('round-trips a multiline brief and keeps items ordered by id', () => {
+    seed([baseItem(2, { brief: 'Objective: second\nline two' }), baseItem(1)]);
+    const text = fs.readFileSync(todosPath(home), 'utf-8');
+    expect(text).toContain('brief: |');
+    const queue = loadTodos(home);
+    expect(queue.items.map((i) => i.id)).toEqual([1, 2]);
+    expect(queue.items[1].brief).toBe('Objective: second\nline two');
+  });
+
+  it('rejects duplicate ids and an unknown state', () => {
+    seed([baseItem(1), baseItem(1)]);
+    expect(() => loadTodos(home)).toThrow(/duplicate todo id/);
+    saveTodos(home, { version: 1, maxParallel: 2, items: [baseItem(1, { state: 'weird' as TodoItem['state'] })] });
+    expect(() => loadTodos(home)).toThrow(/state/);
+  });
+});
+
+describe('dependencies', () => {
+  it('rejects unknown ids, self-dependency and cycles', () => {
+    expect(() => assertDependencies([baseItem(1, { after: [99] })])).toThrow(/unknown todo #99/);
+    expect(() => assertDependencies([baseItem(1, { after: [1] })])).toThrow(/depend on itself/);
+    expect(() => assertDependencies([baseItem(1, { after: [2] }), baseItem(2, { after: [1] })])).toThrow(/cycle/);
+    seed([baseItem(1, { after: [2] }), baseItem(2, { after: [1] })]);
+    expect(() => loadTodos(home)).toThrow(/cycle/);
+  });
+
+  it('add refuses an unknown dependency id and leaves the queue untouched', () => {
+    expect(() => addTodo(home, { projects: ['be'], brief: 'Objective: x', after: [42] })).toThrow(/unknown todo #42/);
+    expect(loadTodos(home).items).toEqual([]);
+  });
+
+  it('is eligible only when every dependency is approved', () => {
+    const items = [baseItem(1, { state: 'done' }), baseItem(2, { after: [1] })];
+    expect(isEligible(items[1], items)).toBe(false);
+    items[0].state = 'approved';
+    expect(isEligible(items[1], items)).toBe(true);
+  });
+});
+
+describe('add', () => {
+  it('derives the worktree name from the objective when --name is absent', () => {
+    const item = addTodo(home, { projects: ['be'], brief: 'Workspace: x\nObjective: Thêm hàng đợi todo per-máy\n' });
+    expect(item.name).toBe('them-hang-doi-todo-per-may');
+    expect(item.state).toBe('ready');
+    expect(item.after).toEqual([]);
+    expect(item.model).toBeNull();
+  });
+
+  it('rejects an unknown project alias', () => {
+    expect(() => addTodo(home, { projects: ['nope'], brief: 'Objective: x' })).toThrow(/unknown project alias/);
+  });
+
+  it('dedupes project aliases and keeps explicit fields', () => {
+    const item = addTodo(home, {
+      projects: ['be', 'be'],
+      brief: 'Objective: x',
+      agent: 'codex',
+      model: 'litellm/x',
+      effort: 'high',
+      name: 'custom',
+      after: [],
+    });
+    expect(item.projects).toEqual(['be']);
+    expect(item.agent).toBe('codex');
+    expect(item.name).toBe('custom');
+    expect(item.model).toBe('litellm/x');
+    expect(item.effort).toBe('high');
+  });
+
+  it('numbers ids monotonically', () => {
+    addTodo(home, { projects: ['be'], brief: 'Objective: one' });
+    const second = addTodo(home, { projects: ['be'], brief: 'Objective: two' });
+    expect(second.id).toBe(2);
+  });
+});
+
+describe('state changes', () => {
+  it('approve refuses a todo that is not done, then unlocks its dependent', () => {
+    seed([baseItem(1), baseItem(2, { after: [1] })]);
+    expect(() => approveTodo(home, 1)).toThrow(/only a done todo/);
+    const queue = loadTodos(home);
+    queue.items[0].state = 'done';
+    saveTodos(home, queue);
+    const result = approveTodo(home, 1);
+    expect(result.item.state).toBe('approved');
+    expect(result.unlocked.map((i) => i.id)).toEqual([2]);
+    expect(stateOf(2)).toBe('ready');
+  });
+
+  it('cancel refuses a running todo and accepts a done one', () => {
+    seed([baseItem(1, { state: 'running', worktreePath: worktreeFor('a') }), baseItem(2, { state: 'done' })]);
+    expect(() => cancelTodo(home, 1)).toThrow(/running/);
+    expect(cancelTodo(home, 2).state).toBe('cancelled');
+  });
+
+  it('retry only accepts failed, clears the old worktree, and unblock only accepts blocked', () => {
+    seed([
+      baseItem(1, { state: 'failed', error: 'boom', worktreePath: '/w/old', branch: 'old', operationId: 'op' }),
+      baseItem(2, { state: 'blocked', error: 'dep' }),
+    ]);
+    const retried = retryTodo(home, 1);
+    expect(retried.state).toBe('ready');
+    expect(retried.worktreePath).toBeNull();
+    expect(retried.branch).toBeNull();
+    expect(retried.operationId).toBeNull();
+    expect(() => retryTodo(home, 2)).toThrow(/only a failed todo/);
+    expect(unblockTodo(home, 2).state).toBe('ready');
+  });
+});
+
+describe('run: slots and FIFO', () => {
+  it('counts a working and a blocked agent as busy and dispatches nothing at the limit', () => {
+    const orca = fakeOrca({
+      agents: [
+        { worktreeId: `repo-be::${worktreeFor('run-1')}`, state: 'working' },
+        { worktreeId: `repo-be::${worktreeFor('run-2')}`, state: 'blocked' },
+      ],
+    });
+    // blocked means a person is needed, so it still holds its slot.
+    const report = run([
+      baseItem(1, { state: 'running', worktreePath: worktreeFor('run-1') }),
+      baseItem(2, { state: 'running', worktreePath: worktreeFor('run-2') }),
+      baseItem(3),
+    ], orca, 2);
+    expect(report.active).toBe(2);
+    expect(report.dispatched).toEqual([]);
+    expect(orca.creates()).toHaveLength(0);
+    expect(stateOf(3)).toBe('ready');
+  });
+
+  it('frees the slot of a done agent and dispatches the next item', () => {
+    const orca = fakeOrca({
+      agents: [
+        { worktreeId: `repo-be::${worktreeFor('run-1')}`, state: 'done' },
+        { worktreeId: `repo-be::${worktreeFor('run-2')}`, state: 'working' },
+      ],
+    });
+    const report = run([
+      baseItem(1, { state: 'running', worktreePath: worktreeFor('run-1') }),
+      baseItem(2, { state: 'running', worktreePath: worktreeFor('run-2') }),
+      baseItem(3),
+    ], orca, 2);
+    expect(report.completed).toEqual([1]);
+    expect(report.dispatched).toEqual([3]);
+    expect(stateOf(1)).toBe('done');
+    expect(stateOf(3)).toBe('running');
+  });
+
+  it('dispatches in id order up to maxParallel', () => {
+    const orca = fakeOrca();
+    const report = run([baseItem(1), baseItem(2), baseItem(3)], orca, 2);
+    expect(report.dispatched).toEqual([1, 2]);
+    expect(orca.creates().map(created)).toEqual(['job-1', 'job-2']);
+    expect(stateOf(3)).toBe('ready');
+  });
+
+  it('dispatches one item when maxParallel is 1', () => {
+    const orca = fakeOrca();
+    const report = run([baseItem(1), baseItem(2)], orca, 1);
+    expect(report.dispatched).toEqual([1]);
+    expect(orca.creates()).toHaveLength(1);
+  });
+
+  it('records the launched worktree, branch, session and operation id', () => {
+    const orca = fakeOrca();
+    run([baseItem(1)], orca, 1);
+    const item = loadTodos(home).items[0];
+    expect(item.state).toBe('running');
+    expect(item.worktreePath).toBe(worktreeFor('job-1'));
+    expect(item.branch).toBe('job-1');
+    expect(item.operationId).toBe('op-job-1');
+  });
+
+  it('marks a running todo done when its agent is gone', () => {
+    const orca = fakeOrca({ agents: [] });
+    const report = run([baseItem(1, { state: 'running', worktreePath: worktreeFor('vanished') })], orca, 2);
+    expect(report.completed).toEqual([1]);
+    expect(stateOf(1)).toBe('done');
+  });
+
+  it('fails an interrupted dispatch that has no worktree and keeps the queue moving', () => {
+    const orca = fakeOrca();
+    const report = run([baseItem(1, { state: 'dispatching' }), baseItem(2)], orca, 2);
+    expect(report.interrupted).toEqual([1]);
+    expect(stateOf(1)).toBe('failed');
+    expect(report.dispatched).toEqual([2]);
+  });
+});
+
+describe('run: dependencies', () => {
+  it('skips a waiting item in the FIFO scan and dispatches the eligible one behind it', () => {
+    const orca = fakeOrca();
+    // #1 waits for #2, which is approved later; #2 itself has no dependency.
+    const report = run([baseItem(1, { after: [2] }), baseItem(2)], orca, 2);
+    expect(report.dispatched).toEqual([2]);
+    expect(stateOf(1)).toBe('ready');
+    expect(orca.creates().map(created)).toEqual(['job-2']);
+  });
+
+  it('blocks dependents of failed and cancelled todos', () => {
+    const orca = fakeOrca();
+    const report = run([
+      baseItem(1, { state: 'failed', error: 'boom' }),
+      baseItem(2, { after: [1] }),
+      baseItem(3, { state: 'cancelled' }),
+      baseItem(4, { after: [3] }),
+    ], orca, 2);
+    expect(report.blocked).toEqual([2, 4]);
+    expect(stateOf(2)).toBe('blocked');
+    expect(loadTodos(home).items[1].error).toContain('#1');
+    expect(stateOf(4)).toBe('blocked');
+    expect(orca.calls.some((c) => c[0] === 'worktree')).toBe(false);
+  });
+
+  it('dispatches a dependent once its todo is approved and unblocked', () => {
+    const orca = fakeOrca();
+    seed([baseItem(1, { state: 'done' }), baseItem(2, { after: [1] })], 2);
+    approveTodo(home, 1);
+    const report = runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(report.dispatched).toEqual([2]);
+  });
+});
+
+describe('run: failures', () => {
+  it('fails one todo with the verbatim error and still dispatches the next one', () => {
+    const orca = fakeOrca({
+      failCreate: (args) => (created(args) === 'job-1' ? 'repo has no default branch' : null),
+    });
+    const report = run([baseItem(1), baseItem(2)], orca, 2);
+    expect(report.dispatched).toEqual([2]);
+    const failed = loadTodos(home).items[0];
+    expect(failed.state).toBe('failed');
+    expect(failed.error).toBe('repo has no default branch');
+    expect(logs.join('\n')).toContain('todo #1: repo has no default branch');
+  });
+
+  it('replays a lost launch reply once with --retry-launch instead of a fresh launch', () => {
+    let attempt = 0;
+    const calls: string[][] = [];
+    const orca: FakeOrca = {
+      calls,
+      creates: () => calls.filter((c) => c[0] === 'worktree' && c[1] === 'create'),
+      run: (_cmd, args) => {
+        calls.push(args);
+        if (args[0] === 'repo') return JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }] } });
+        if (args[0] === 'agent') return JSON.stringify({ ok: true, result: { agents: [] } });
+        attempt++;
+        if (attempt === 1) {
+          throw new Error('Orca could not confirm the launch outcome. Re-issue with --retry-launch 1699999999999-abcdef0123456789abcdef0123456789.');
+        }
+        const worktreePath = worktreeFor('job-1');
+        return JSON.stringify({
+          ok: true,
+          result: {
+            worktree: { id: `repo-be::${worktreePath}`, path: worktreePath },
+            launch: { prompt: { outcome: 'journaled' }, outcome: { kind: 'structured', sessionId: 'sess-1' } },
+          },
+        });
+      },
+    };
+    const report = run([baseItem(1)], orca, 1);
+    expect(report.dispatched).toEqual([1]);
+    expect(orca.creates()[1]).toContain('--retry-launch');
+    expect(orca.creates()[1]).toContain('1699999999999-abcdef0123456789abcdef0123456789');
+    const item = loadTodos(home).items[0];
+    expect(item.state).toBe('running');
+    expect(item.orcaSessionId).toBe('sess-1');
+  });
+
+  it('fails when the worktree exists but the brief was not delivered', () => {
+    const orca: FakeOrca = {
+      calls: [],
+      creates: () => [],
+      run: (_cmd, args) => {
+        if (args[0] === 'repo') return JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }] } });
+        if (args[0] === 'agent') return JSON.stringify({ ok: true, result: { agents: [] } });
+        const worktreePath = worktreeFor('job-1');
+        return JSON.stringify({
+          ok: true,
+          result: {
+            worktree: { id: `repo-be::${worktreePath}`, path: worktreePath },
+            launch: { prompt: { outcome: 'unconfirmed' }, receipt: { detail: 'terminal did not accept input' } },
+          },
+        });
+      },
+    };
+    run([baseItem(1)], orca, 1);
+    const item = loadTodos(home).items[0];
+    expect(item.state).toBe('failed');
+    expect(item.error).toContain('unconfirmed');
+    expect(item.worktreePath).toBe(worktreeFor('job-1'));
+  });
+});
+
+describe('dispatchNow', () => {
+  it('ignores maxParallel', () => {
+    const orca = fakeOrca({
+      agents: [{ worktreeId: `repo-be::${worktreeFor('run-1')}`, state: 'working' }],
+    });
+    seed([baseItem(1, { state: 'running', worktreePath: worktreeFor('run-1') }), baseItem(2)], 1);
+    const item = dispatchNow(home, 2, { run: orca.run, cmd: 'orca-ide' });
+    expect(item.state).toBe('running');
+    expect(orca.creates()).toHaveLength(1);
+  });
+
+  it('refuses to jump an unapproved dependency', () => {
+    const orca = fakeOrca();
+    seed([baseItem(1, { state: 'done' }), baseItem(2, { after: [1] })], 2);
+    expect(() => dispatchNow(home, 2, { run: orca.run, cmd: 'orca-ide' })).toThrow(/waits for #1 to be approved/);
+    expect(orca.creates()).toHaveLength(0);
+    expect(stateOf(2)).toBe('ready');
+  });
+});
+
+describe('lock', () => {
+  it('rejects a second holder and lets runQueue refuse to dispatch twice', () => {
+    seed([baseItem(1)], 1);
+    const release = acquireLock(home);
+    try {
+      expect(() => acquireLock(home)).toThrow(/another intec todo/);
+      const orca = fakeOrca();
+      expect(() => runQueue(home, { run: orca.run, cmd: 'orca-ide' })).toThrow(/another intec todo/);
+      expect(orca.creates()).toHaveLength(0);
+    } finally {
+      release();
+    }
+    expect(fs.existsSync(path.join(home, '.config', 'intec', 'todos.lock'))).toBe(false);
+    expect(acquireLock(home)).toBeTypeOf('function');
+  });
+
+  it('makes an add wait its turn instead of overwriting a concurrent run', () => {
+    seed([baseItem(1)], 1);
+    const release = acquireLock(home);
+    try {
+      expect(() => addTodo(home, { projects: ['be'], brief: 'Objective: late' })).toThrow(/another intec todo/);
+    } finally {
+      release();
+    }
+    expect(loadTodos(home).items.map((i) => i.id)).toEqual([1]);
+    expect(addTodo(home, { projects: ['be'], brief: 'Objective: late' }).id).toBe(2);
+  });
+
+  it('releases the lock when a run throws', () => {
+    seed([baseItem(1)], 1);
+    const orca = fakeOrca();
+    const broken: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'repo') throw new Error('orca is down');
+      return orca.run(cmd, args);
+    };
+    expect(() => runQueue(home, { run: broken, cmd: 'orca-ide' })).toThrow(/orca is down/);
+    expect(fs.existsSync(path.join(home, '.config', 'intec', 'todos.lock'))).toBe(false);
+  });
+});
+
+describe('orca output', () => {
+  it('parses the worktree and launch fields a real create returns', () => {
+    const parsed = parseWorktreeCreate(JSON.stringify({
+      ok: true,
+      result: {
+        worktree: { id: 'repo-1::/w/task', path: '/w/task', branch: 'refs/heads/task' },
+        launch: {
+          outcome: { kind: 'terminal', handle: 'term-1', sessionId: 'sess-1' },
+          prompt: { outcome: 'handed-to-terminal' },
+          receipt: { detail: 'started in a terminal' },
+          operationId: '1699999999999-abcdef',
+        },
+      },
+    }));
+    expect(parsed).toEqual({
+      worktreeId: 'repo-1::/w/task',
+      worktreePath: '/w/task',
+      branch: 'task',
+      orcaSessionId: 'sess-1',
+      operationId: '1699999999999-abcdef',
+      promptOutcome: 'handed-to-terminal',
+      agentKind: 'terminal',
+      agentHandle: 'term-1',
+      receiptDetail: 'started in a terminal',
+    });
+  });
+
+  it('falls back to the launch worktree id when worktree.show failed', () => {
+    const parsed = parseWorktreeCreate(JSON.stringify({
+      ok: true,
+      result: { launch: { worktreeId: 'repo-1::/w/task', prompt: { outcome: 'journaled' } } },
+    }));
+    expect(parsed.worktreePath).toBe('/w/task');
+    expect(parsed.branch).toBeNull();
+  });
+
+  it('throws the Orca error message on ok:false', () => {
+    expect(() => parseWorktreeCreate(JSON.stringify({ ok: false, error: { message: 'repo not found' } })))
+      .toThrow(/repo not found/);
+  });
+
+  it('rejects agent list output whose agents field is not a list', () => {
+    const run: OrcaRun = () => JSON.stringify({ ok: true, result: { agents: { nope: true } } });
+    expect(() => listAgents('orca-ide', run)).toThrow(/result.agents is not a list/);
+  });
+
+  it('finds the retry operation id inside an error and matches agents by path', () => {    expect(retryLaunchId('Re-issue with --retry-launch 1699999999999-abcdef. Keep that ID.'))
+      .toBe('1699999999999-abcdef');
+    expect(retryLaunchId('no hint here')).toBeNull();
+    const agents: AgentRow[] = [{ worktreeId: 'repo-1::/w/task', state: 'working' }];
+    expect(findAgent(agents, '/w/task')?.state).toBe('working');
+    expect(findAgent(agents, '/w/other')).toBeUndefined();
+  });
+});
+
+describe('start prompt', () => {
+  it('puts /ak-cook first and appends extra worktrees', () => {
+    const prompt = buildStartPrompt('Objective: x\n', [{ name: 'web', path: '/w/web' }]);
+    expect(prompt.startsWith('/ak-cook\n\nObjective: x')).toBe(true);
+    expect(prompt).toContain('- web: /w/web');
+  });
+
+  it('keeps the brief alone when there is no extra repo', () => {
+    expect(buildStartPrompt('Objective: x', [])).toBe('/ak-cook\n\nObjective: x');
+  });
+
+  it('creates extra repos without an agent and passes their paths to the main launch', () => {
+    fs.mkdirSync(path.join(home, 'work', 'web'), { recursive: true });
+    fs.writeFileSync(
+      registryPath(home),
+      `version: 1\nsessions:\n  - { name: be, cwd: ${JSON.stringify(repoDir)}, role: dev }\n`
+      + `  - { name: web, cwd: ${JSON.stringify(path.join(home, 'work', 'web'))}, role: dev }\n`,
+    );
+    const calls: string[][] = [];
+    const run: OrcaRun = (_cmd, args) => {
+      calls.push(args);
+      if (args[0] === 'repo') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            repos: [
+              { id: 'repo-be', path: repoDir },
+              { id: 'repo-web', path: path.join(home, 'work', 'web') },
+            ],
+          },
+        });
+      }
+      if (args[0] === 'agent') return JSON.stringify({ ok: true, result: { agents: [] } });
+      const worktreePath = worktreeFor(created(args));
+      return JSON.stringify({
+        ok: true,
+        result: {
+          worktree: { id: `repo-x::${worktreePath}`, path: worktreePath },
+          launch: { prompt: { outcome: 'handed-to-terminal' } },
+        },
+      });
+    };
+    const report = runQueue(home, { run, cmd: 'orca-ide' });
+    seed([baseItem(1, { projects: ['be', 'web'] })], 1);
+    const second = runQueue(home, { run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(report.dispatched).toEqual([]);
+    expect(second.dispatched).toEqual([1]);
+    const creates = calls.filter((c) => c[0] === 'worktree');
+    expect(creates).toHaveLength(2);
+    expect(creates[0]).toContain('--setup');
+    expect(creates[0]).toContain('skip');
+    expect(creates[0]).not.toContain('--agent');
+    expect(creates[1]).toContain('--agent');
+    const prompt = creates[1][creates[1].indexOf('--prompt') + 1];
+    expect(prompt).toContain(`- web: ${worktreeFor('job-1')}`);
+  });
+});
+
+describe('systemd timer', () => {
+  it('renders both units with absolute paths and a 90s interval', () => {
+    const units = renderTimerUnits('/usr/bin/node', '/opt/intec/dist/cli.js');
+    expect(units.service).toContain('ExecStart=/usr/bin/node /opt/intec/dist/cli.js todo run');
+    expect(units.service).toContain('Type=oneshot');
+    expect(units.timer).toContain('OnUnitActiveSec=90s');
+    expect(units.timer).toContain('Unit=intec-todo.service');
+    expect(units.timer).toContain('WantedBy=timers.target');
+  });
+
+  it('quotes paths that contain spaces', () => {
+    const units = renderTimerUnits('/opt/my node/node', '/opt/intec kit/dist/cli.js');
+    expect(units.service).toContain('ExecStart="/opt/my node/node" "/opt/intec kit/dist/cli.js" todo run');
+  });
+
+  it('pins the Orca executable because the systemd user PATH may lack ~/.local/bin', () => {
+    const units = renderTimerUnits('/usr/bin/node', '/opt/intec/dist/cli.js', '/home/me/.local/bin/orca-ide');
+    expect(units.service).toContain('Environment=ORCA_CLI_COMMAND=/home/me/.local/bin/orca-ide');
+    expect(renderTimerUnits('/usr/bin/node', '/opt/intec/dist/cli.js', null).service)
+      .not.toContain('ORCA_CLI_COMMAND');
+  });
+
+  it('writes the units into a custom home without touching systemd', () => {
+    const orca = '/home/me/.local/bin/orca-ide';
+    const result = installTimer({ home, node: '/usr/bin/node', cli: '/opt/intec/dist/cli.js', orca, log: (l) => logs.push(l) });
+    expect(result.wrote).toBe(true);
+    expect(result.enabled).toBe(false);
+    expect(fs.readFileSync(result.servicePath, 'utf-8')).toContain('todo run');
+    expect(fs.readFileSync(result.servicePath, 'utf-8')).toContain(`Environment=ORCA_CLI_COMMAND=${orca}`);
+    expect(fs.readFileSync(result.timerPath, 'utf-8')).toContain('OnUnitActiveSec=90s');
+    expect(logs.join('\n')).toContain('systemctl was skipped');
+    expect(removeTimer({ home, node: '/usr/bin/node', cli: '/opt/intec/dist/cli.js', log: (l) => logs.push(l) }).removed)
+      .toBe(true);
+    expect(fs.existsSync(result.timerPath)).toBe(false);
+  });
+
+  it('writes nothing on --dry-run', () => {
+    const result = installTimer({ home, dryRun: true, node: '/usr/bin/node', cli: '/x/cli.js', orca: '/opt/orca-ide' });
+    expect(result.wrote).toBe(false);
+    expect(fs.existsSync(result.servicePath)).toBe(false);
+    expect(fs.existsSync(result.timerPath)).toBe(false);
+  });
+});
+
+describe('queue document', () => {
+  it('writes maxParallel and keeps it on later saves', () => {
+    const queue: TodoQueue = { version: 1, maxParallel: 3, items: [baseItem(1)] };
+    saveTodos(home, queue);
+    expect(YAML.parse(fs.readFileSync(todosPath(home), 'utf-8')).maxParallel).toBe(3);
+    loadTodos(home).items[0].state = 'done';
+    const after = loadTodos(home);
+    saveTodos(home, after);
+    expect(loadTodos(home).maxParallel).toBe(3);
+  });
+});

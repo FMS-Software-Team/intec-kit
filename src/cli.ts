@@ -23,6 +23,11 @@ commands:
   project add <name>    register a project: --cwd <path> [--role dev]
   project remove <name> drop a project from the registry
   project resolve <a,b> map projects to absolute cwd + Orca repo id (--json)
+  todo add              queue a settled brief (--brief-file <f>|- --project a[,b] [--after 1,2] [--now])
+  todo list             queued work (--json, --all)
+  todo run              one pass: fill free slots by dispatching queued work via Orca
+  todo retry|cancel|approve|unblock <id>   move one todo to another state
+  todo timer install|remove                systemd user timer running 'intec todo run' every 90s
 
 options:
   --agent pi,omp,...    limit to these agents
@@ -32,7 +37,15 @@ options:
   --force               overwrite locally-modified destinations
   --no-pull             update: skip git pull
   --home <dir>          use a different home dir (testing)
-  --json                project list/resolve: machine-readable output
+  --json                project list/resolve, todo list: machine-readable output
+  --brief-file <f>|-    todo add: handoff brief path, or '-' for stdin
+  --project a,b         todo add: project aliases; the first one hosts the agent
+  --model <id>          todo add: agent model id
+  --effort <level>      todo add: agent reasoning effort
+  --name <name>         todo add: worktree name (default: slug from the brief objective)
+  --after 1,2           todo add: wait until these todos are approved
+  --now                 todo add: dispatch immediately, ignoring maxParallel
+  --all                 todo list: include approved and cancelled
 `;
 
 function main(): void {
@@ -44,7 +57,12 @@ function main(): void {
   }
 
   const home = typeof flags.home === 'string' ? flags.home : os.homedir();
+  // Per-machine registries and queues work from any dir, so they never need the kit root.
   if (cmd === 'project') return commands.project(home, flags, positional);
+  if (cmd === 'todo') {
+    commands.todo(home, flags, positional);
+    return;
+  }
   const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const kit = locateKit(process.cwd(), packageRoot);
   const ctx = { kitRoot: kit.root, bundled: kit.bundled, home };
