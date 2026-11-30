@@ -14,6 +14,8 @@ type Handler = (event: any, ctx: any) => unknown;
 interface PiLike {
   on(event: string, handler: Handler): void;
   registerTool(definition: Record<string, unknown>): void;
+  setModel?: (model: unknown) => Promise<boolean>;
+  setThinkingLevel?: (level: string) => void;
 }
 
 export interface WorkspaceRoots {
@@ -25,6 +27,10 @@ export interface GuardRun {
   version?: number;
   todoId: number;
   phase?: string;
+  model?: string | null;
+  effort?: string | null;
+  configuredModel?: string | null;
+  configuredEffort?: string | null;
   workspace?: WorkspaceRoots;
   report?: { status?: string } | null;
   reportMissing?: boolean;
@@ -230,19 +236,103 @@ export function reportSchema(): Record<string, unknown> {
   };
 }
 
+export function activeModelLabel(model: unknown): string | null {
+  if (!model || typeof model !== 'object') return null;
+  const provider = (model as { provider?: unknown }).provider;
+  const id = (model as { id?: unknown }).id;
+  return typeof provider === 'string' && typeof id === 'string' && provider && id ? `${provider}/${id}` : null;
+}
+
+export interface ModelEnforceResult {
+  ok: boolean;
+  actual: string | null;
+  reason?: string;
+}
+
+/**
+ * Ensures the running pi session actually uses the todo's configured model instead of
+ * silently falling back to pi's own defaultModel/defaultThinkingLevel.
+ */
+export async function enforceModel(
+  pi: PiLike,
+  ctx: any,
+  expectedModel: string | null,
+  expectedEffort: string | null,
+): Promise<ModelEnforceResult> {
+  const actual = activeModelLabel(ctx?.model);
+  if (!expectedModel) {
+    return { ok: false, actual, reason: 'no model configured for this todo; refusing to run agent' };
+  }
+  if (actual === expectedModel) {
+    if (expectedEffort && typeof pi.setThinkingLevel === 'function' && ctx?.thinkingLevel !== expectedEffort) {
+      pi.setThinkingLevel(expectedEffort);
+    }
+    return { ok: true, actual };
+  }
+  if (typeof pi.setModel === 'function' && ctx?.modelRegistry) {
+    const findModel = () => {
+      const available = typeof ctx.modelRegistry.getAvailable === 'function' ? ctx.modelRegistry.getAvailable() : [];
+      return Array.isArray(available)
+        ? available.find((c: any) => typeof c?.provider === 'string' && typeof c?.id === 'string' && `${c.provider}/${c.id}` === expectedModel)
+        : undefined;
+    };
+    let candidate = findModel();
+    if (!candidate && typeof ctx.modelRegistry.awaitBackgroundRefresh === 'function') {
+      await ctx.modelRegistry.awaitBackgroundRefresh();
+      candidate = findModel();
+    }
+    if (!candidate) {
+      return {
+        ok: false,
+        actual,
+        reason: `configured model "${expectedModel}" is unavailable in pi (active: "${actual ?? 'unknown'}")`,
+      };
+    }
+    const switched = await pi.setModel(candidate);
+    if (!switched) {
+      return {
+        ok: false,
+        actual,
+        reason: `cannot switch to configured model "${expectedModel}" (active: "${actual ?? 'unknown'}")`,
+      };
+    }
+    if (expectedEffort && typeof pi.setThinkingLevel === 'function') {
+      pi.setThinkingLevel(expectedEffort);
+    }
+    return { ok: true, actual: expectedModel };
+  }
+  if (actual !== null && actual !== expectedModel) {
+    return {
+      ok: false,
+      actual,
+      reason: `active model "${actual}" does not match configured model "${expectedModel}"`,
+    };
+  }
+  if (ctx?.modelRegistry && actual === null) {
+    return {
+      ok: false,
+      actual,
+      reason: `active model is unknown and cannot be verified against "${expectedModel}"`,
+    };
+  }
+  return { ok: true, actual };
+}
+
 export default function intecGuard(pi: PiLike): void {
   let home = stateHome();
   let cached: { file: string; run: GuardRun } | null = null;
   let negativeUntil = 0;
   let reminders = 0;
+  let modelBlockReason: string | null = null;
 
-  function current(cwd: string): { file: string; run: GuardRun } | null {
+  function current(cwd: string, fresh = false): { file: string; run: GuardRun } | null {
     const now = Date.now();
     if (cached && fs.existsSync(cached.file)) {
       cached = { file: cached.file, run: JSON.parse(fs.readFileSync(cached.file, 'utf-8')) as GuardRun };
       return cached;
     }
-    if (now < negativeUntil) return null;
+    if (!fresh && now < negativeUntil) return null;
+    if (fresh) negativeUntil = 0;
     home = stateHome();
     cached = loadRunForCwd(home, cwd);
     if (!cached) negativeUntil = now + NEGATIVE_CACHE_MS;
@@ -254,11 +344,57 @@ export default function intecGuard(pi: PiLike): void {
     return { block: true, reason: `intec-guard: blocking ${tool} — ${reason}` };
   }
 
+  async function verifyModel(ctx: any): Promise<void> {
+    const cwd = String(ctx?.cwd ?? process.cwd());
+    const found = current(cwd, true);
+    if (!found) {
+      modelBlockReason = null;
+      return;
+    }
+    const expectedModel = found.run.configuredModel !== undefined ? found.run.configuredModel : (found.run.model ?? null);
+    const expectedEffort = found.run.configuredEffort !== undefined ? found.run.configuredEffort : (found.run.effort ?? null);
+    const verdict = await enforceModel(pi, ctx, expectedModel, expectedEffort);
+    if (!verdict.ok) {
+      const reason = verdict.reason ?? 'model enforcement failed';
+      modelBlockReason = reason;
+      addViolation(found.file, { tool: 'model-guard', path: cwd, reason });
+      patchRun(found.file, { phase: 'failed' });
+    } else {
+      modelBlockReason = null;
+    }
+  }
+
+  pi.on('session_start', async (_event: any, ctx: any) => {
+    await verifyModel(ctx);
+  });
+
+  pi.on('before_agent_start', async (_event: any, ctx: any) => {
+    await verifyModel(ctx);
+  });
+
   pi.on('tool_call', (event: any, ctx: any) => {
     const cwd = String(ctx?.cwd ?? process.cwd());
     const found = current(cwd);
     if (!found) return;
     const name = String(event?.toolName ?? '');
+    const expectedModel = found.run.configuredModel !== undefined ? found.run.configuredModel : (found.run.model ?? null);
+    const actualModel = activeModelLabel(ctx?.model);
+    if (name !== 'intec_report') {
+      if (!expectedModel) {
+        return block('model-guard', found.file, 'no model configured for this todo; refusing to run agent', cwd);
+      }
+      if (modelBlockReason) {
+        return block('model-guard', found.file, modelBlockReason, cwd);
+      }
+      if (actualModel !== null && actualModel !== expectedModel) {
+        return block(
+          'model-guard',
+          found.file,
+          `active model "${actualModel}" does not match configured model "${expectedModel}"`,
+          cwd,
+        );
+      }
+    }
     const key = PATH_TOOLS[name];
     if (key) {
       const input = event?.input ?? {};

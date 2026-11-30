@@ -409,12 +409,18 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
     brief: readBriefFile(home, file),
     // Absent flags stay undefined so the queue defaults from `intec web` Settings apply.
     agent: optionalFlag(flags, 'agent') ?? undefined,
-    model: optionalFlag(flags, 'model'),
-    effort: optionalFlag(flags, 'effort'),
+    model: optionalFlag(flags, 'model') ?? undefined,
+    effort: optionalFlag(flags, 'effort') ?? undefined,
     name: optionalFlag(flags, 'name'),
     after: parseAfter(flags.after),
   });
-  console.log(`todo #${item.id} added: ${item.name} [${item.projects.join(',')}] — ${item.state}`);
+  const modelNote = item.model
+    ? ` (${item.model}${item.effort ? `, effort ${item.effort}` : ''})`
+    : '';
+  console.log(`todo #${item.id} added: ${item.name} [${item.projects.join(',')}]${modelNote} — ${item.state}`);
+  if (!item.model) {
+    console.log('warning: chưa cấu hình model mặc định; todo sẽ không chạy cho tới khi đặt model ở intec web (Cài đặt) hoặc truyền --model <provider/id>');
+  }
   if (flags.now !== true) {
     console.log('queued; the timer dispatches it when a slot frees (or run: intec todo run)');
     return;

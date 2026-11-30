@@ -67,6 +67,28 @@ export const ALLOWED_RUNNERS: readonly string[] = ['pi'];
 export const DEFAULT_DEFAULTS: TodoDefaults = { agent: DEFAULT_AGENT, model: null, effort: null };
 /** Prompt outcomes that prove the brief reached the agent. */
 export const DELIVERED_OUTCOMES = ['handed-to-terminal', 'journaled'];
+export const MISSING_MODEL_ERROR =
+  'Chưa cấu hình model: hãy đặt model mặc định tại intec web (Cài đặt) hoặc truyền --model <provider/id> trước khi chạy agent';
+
+export function normalizeOptional(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+export function resolveItemModel(
+  item: Pick<TodoItem, 'model'>,
+  queue: Pick<TodoQueue, 'defaults'>,
+): string | null {
+  return normalizeOptional(item.model) ?? normalizeOptional(queue.defaults?.model);
+}
+
+export function resolveItemEffort(
+  item: Pick<TodoItem, 'effort'>,
+  queue: Pick<TodoQueue, 'defaults'>,
+): string | null {
+  return normalizeOptional(item.effort) ?? normalizeOptional(queue.defaults?.effort);
+}
 
 export function todosPath(home: string): string {
   return path.join(home, '.config', 'intec', 'todos.yaml');
@@ -90,7 +112,7 @@ function requiredString(value: unknown, where: string): string {
 }
 
 function optionalString(value: unknown): string | null {
-  return typeof value === 'string' && value ? value : null;
+  return typeof value === 'string' ? normalizeOptional(value) : null;
 }
 
 function idList(value: unknown, where: string): number[] {
@@ -349,7 +371,17 @@ export function updateQueueSettings(home: string, patch: QueueSettings): TodoQue
       queue.maxParallel = patch.maxParallel;
     }
     if (patch.defaults) {
-      const next: TodoDefaults = { ...(queue.defaults ?? DEFAULT_DEFAULTS), ...patch.defaults };
+      const current = queue.defaults ?? DEFAULT_DEFAULTS;
+      const next: TodoDefaults = { ...current };
+      if ('agent' in patch.defaults && patch.defaults.agent !== undefined) {
+        next.agent = patch.defaults.agent;
+      }
+      if ('model' in patch.defaults) {
+        next.model = normalizeOptional(patch.defaults.model);
+      }
+      if ('effort' in patch.defaults) {
+        next.effort = normalizeOptional(patch.defaults.effort);
+      }
       if (!ALLOWED_RUNNERS.includes(next.agent)) {
         throw new Error(`runner "${next.agent}" is not supported (expected: ${ALLOWED_RUNNERS.join(', ')})`);
       }
@@ -382,12 +414,18 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
       throw new Error(`runner "${agent}" is not supported (expected: ${ALLOWED_RUNNERS.join(', ')})`);
     }
     const id = nextId(queue.items);
+    const model = input.model === undefined
+      ? normalizeOptional(defaults.model)
+      : normalizeOptional(input.model);
+    const effort = input.effort === undefined
+      ? normalizeOptional(defaults.effort)
+      : normalizeOptional(input.effort);
     const item: TodoItem = {
       id,
       projects,
       agent,
-      model: input.model === undefined ? defaults.model : input.model,
-      effort: input.effort === undefined ? defaults.effort : input.effort,
+      model,
+      effort,
       name: input.name?.trim() || defaultName(brief, id),
       brief,
       after: input.after ?? [],
@@ -650,6 +688,16 @@ function createWorktree(ctx: DispatchContext, args: string[]): WorktreeLaunch {
 
 /** One dispatch path for both `run` and `--now`. Throws after recording a failure. */
 function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): void {
+  const model = resolveItemModel(item, queue);
+  const effort = resolveItemEffort(item, queue);
+  if (!model) {
+    item.state = 'failed';
+    item.error = MISSING_MODEL_ERROR;
+    saveTodos(ctx.home, queue);
+    throw new Error(`todo #${item.id}: ${MISSING_MODEL_ERROR}`);
+  }
+  item.model = model;
+  item.effort = effort;
   item.state = 'dispatching';
   item.error = null;
   saveTodos(ctx.home, queue);
@@ -679,9 +727,9 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
       '--name', item.name,
       '--no-parent',
       '--agent', item.agent,
+      '--model', model,
     ];
-    if (item.model) args.push('--model', item.model);
-    if (item.effort) args.push('--effort', item.effort);
+    if (effort) args.push('--effort', effort);
     args.push('--prompt', buildStartPrompt(item.brief, extras), '--json');
 
     const launched = createWorktree(ctx, args);
@@ -767,11 +815,18 @@ function fillSlots(
   if (free <= 0) return;
   const eligible = queue.items.filter((item) => isEligible(item, queue.items));
   if (eligible.length === 0) return;
-  const ctx = makeContext(home, options);
+  const ctx = eligible.some((item) => Boolean(resolveItemModel(item, queue))) ? makeContext(home, options) : null;
   for (const item of eligible) {
     if (free <= 0) break;
+    if (!resolveItemModel(item, queue)) {
+      item.state = 'failed';
+      item.error = MISSING_MODEL_ERROR;
+      saveTodos(home, queue);
+      log(`todo #${item.id}: ${MISSING_MODEL_ERROR}`);
+      continue;
+    }
     try {
-      dispatchItem(queue, item, ctx);
+      dispatchItem(queue, item, ctx!);
       report.dispatched.push(item.id);
       free--;
     } catch (e) {
@@ -823,6 +878,12 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
     const waiting = item.after.filter((depId) => queue.items.find((i) => i.id === depId)?.state !== 'approved');
     if (waiting.length) {
       throw new Error(`todo #${id} waits for ${waiting.map((n) => `#${n}`).join(', ')} to be approved; --now only bypasses the slot limit`);
+    }
+    if (!resolveItemModel(item, queue)) {
+      item.state = 'failed';
+      item.error = MISSING_MODEL_ERROR;
+      saveTodos(home, queue);
+      throw new Error(`todo #${id}: ${MISSING_MODEL_ERROR}`);
     }
     dispatchItem(queue, item, makeContext(home, options));
     return item;

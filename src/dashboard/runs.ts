@@ -52,6 +52,8 @@ export interface RunState {
   phase: RunPhase;
   model: string | null;
   effort: string | null;
+  configuredModel?: string | null;
+  configuredEffort?: string | null;
   sessionId: string | null;
   workspace: RunWorkspace;
   startedAt: string;
@@ -168,6 +170,8 @@ export function parseRun(raw: unknown, where: string): RunState {
     phase,
     model: text(o.model),
     effort: text(o.effort),
+    configuredModel: text(o.configuredModel),
+    configuredEffort: text(o.configuredEffort),
     sessionId: text(o.sessionId),
     workspace: {
       worktreePath: text(workspace.worktreePath),

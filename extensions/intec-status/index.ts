@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { findTodoForCwd, readQueue, type QueueSnapshot, type TodoSnapshot } from './todos.js';
+import { findTodoForCwd, readQueue, type QueueDefaultsSnapshot, type QueueSnapshot, type TodoSnapshot } from './todos.js';
 
 /**
  * intec-status: publishes what this pi session is doing into
@@ -31,6 +31,8 @@ export interface RunRecord {
   phase: RunPhase;
   model: string | null;
   effort: string | null;
+  configuredModel: string | null;
+  configuredEffort: string | null;
   sessionId: string | null;
   workspace: { worktreePath: string | null; worktrees: string[] };
   startedAt: string;
@@ -103,10 +105,18 @@ export function modelLabel(model: unknown): string | null {
   return typeof provider === 'string' && typeof id === 'string' && provider && id ? `${provider}/${id}` : null;
 }
 
-export function detectTodo(queuePath: string, cwd: string): TodoSnapshot | null {
+export function detectTodoContext(
+  queuePath: string,
+  cwd: string,
+): { todo: TodoSnapshot; defaults: QueueDefaultsSnapshot } | null {
   const queue: QueueSnapshot | null = readQueue(queuePath);
   if (!queue) return null;
-  return findTodoForCwd(queue.items, cwd);
+  const todo = findTodoForCwd(queue.items, cwd);
+  return todo ? { todo, defaults: queue.defaults } : null;
+}
+
+export function detectTodo(queuePath: string, cwd: string): TodoSnapshot | null {
+  return detectTodoContext(queuePath, cwd)?.todo ?? null;
 }
 
 export function blankRun(todo: TodoSnapshot, sessionId: string | null, now: string): RunRecord {
@@ -117,6 +127,8 @@ export function blankRun(todo: TodoSnapshot, sessionId: string | null, now: stri
     phase: 'starting',
     model: todo.model,
     effort: todo.effort,
+    configuredModel: todo.model,
+    configuredEffort: todo.effort,
     sessionId,
     workspace: {
       worktreePath: todo.worktreePath,
@@ -156,6 +168,8 @@ export function mergeRun(file: string, next: RunRecord): RunRecord {
   const merged: RunRecord = {
     ...next,
     startedAt: previous.startedAt ?? next.startedAt,
+    configuredModel: previous.configuredModel ?? next.configuredModel ?? null,
+    configuredEffort: previous.configuredEffort ?? next.configuredEffort ?? null,
     report: next.report ?? (previous.report ?? null),
     reportMissing: next.reportMissing || previous.reportMissing === true,
     violations: next.violations.length ? next.violations : previousViolations(previous.violations),
@@ -180,8 +194,13 @@ export default function intecStatus(pi: PiLike): void {
   function resolve(ctx: any): boolean {
     if (run) return true;
     home = stateHome();
-    match = detectTodo(queueFile(home), String(ctx?.cwd ?? process.cwd()));
-    if (!match) return false;
+    const found = detectTodoContext(queueFile(home), String(ctx?.cwd ?? process.cwd()));
+    if (!found) return false;
+    match = {
+      ...found.todo,
+      model: found.todo.model ?? found.defaults.model,
+      effort: found.todo.effort ?? found.defaults.effort,
+    };
     const sessionId = typeof ctx?.sessionManager?.getSessionId === 'function'
       ? ctx.sessionManager.getSessionId()
       : null;

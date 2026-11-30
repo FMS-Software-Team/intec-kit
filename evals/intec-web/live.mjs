@@ -34,7 +34,7 @@ const flag = (name, fallback) => {
   const index = args.indexOf(`--${name}`);
   return index >= 0 && args[index + 1] ? args[index + 1] : fallback;
 };
-const MODEL = flag('model', process.env.INTEC_EVAL_MODEL || '');
+const MODEL = flag('model', process.env.INTEC_EVAL_MODEL || 'litellm/opencode_go/deepseek-v4.1-flash');
 const TIMEOUT_MS = Number(flag('timeout', process.env.INTEC_EVAL_TIMEOUT || '900')) * 1000;
 // 0 = ask the OS for a free port, so a stale dashboard from an earlier attempt cannot
 // block the run; pass --port to pin one.

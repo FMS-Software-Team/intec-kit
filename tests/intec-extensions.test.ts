@@ -19,13 +19,18 @@ interface FakePi {
   pi: {
     on: (event: string, handler: Handler) => void;
     registerTool: (definition: { name: string; execute: (...args: unknown[]) => Promise<unknown> }) => void;
+    setModel?: (model: unknown) => Promise<boolean>;
+    setThinkingLevel?: (level: string) => void;
   };
-  emit: (event: string, payload?: unknown, ctx?: unknown) => unknown;
+  emit: (event: string, payload?: unknown, ctx?: unknown) => Promise<unknown>;
   call: (name: string, params: unknown, ctx?: unknown) => Promise<unknown>;
   readonly tools: string[];
 }
 
-function fakePi(): FakePi {
+function fakePi(extra: {
+  setModel?: (model: unknown) => Promise<boolean>;
+  setThinkingLevel?: (level: string) => void;
+} = {}): FakePi {
   const handlers = new Map<string, Handler>();
   const tools = new Map<string, { name: string; execute: (...args: unknown[]) => Promise<unknown> }>();
   return {
@@ -36,8 +41,10 @@ function fakePi(): FakePi {
       registerTool: (definition) => {
         tools.set(definition.name, definition);
       },
+      ...(extra.setModel ? { setModel: extra.setModel } : {}),
+      ...(extra.setThinkingLevel ? { setThinkingLevel: extra.setThinkingLevel } : {}),
     },
-    emit: (event, payload = {}, ctx = {}) => handlers.get(event)?.(payload, ctx),
+    emit: async (event, payload = {}, ctx = {}) => await handlers.get(event)?.(payload, ctx),
     call: (name, params, ctx = {}) => {
       const tool = tools.get(name);
       if (!tool) throw new Error(`tool ${name} is not registered`);
@@ -111,18 +118,19 @@ const ctx = () => ({
 });
 
 describe('intec-status', () => {
-  it('publishes a runs file for the todo that owns the cwd', () => {
+  it('publishes a runs file for the todo that owns the cwd', async () => {
     seedTodo();
     const host = fakePi();
     intecStatus(host.pi);
-    host.emit('session_start', { reason: 'startup' }, ctx());
-    host.emit('tool_execution_start', { toolName: 'write' }, ctx());
-    host.emit('agent_end', {}, ctx());
+    await host.emit('session_start', { reason: 'startup' }, ctx());
+    await host.emit('tool_execution_start', { toolName: 'write' }, ctx());
+    await host.emit('agent_end', {}, ctx());
 
     const run = readRun(home, 4);
     expect(run).not.toBeNull();
     expect(run?.runner).toBe('pi');
     expect(run?.phase).toBe('working');
+    expect(run?.configuredModel).toBe('litellm/m');
     expect(run?.model).toBe('litellm/real-model');
     expect(run?.tokens).toEqual({ used: 1234, contextWindow: 200000 });
     expect(run?.checklist).toEqual([{ key: 'a', subject: 'Viết code', status: 'completed' }]);
@@ -130,21 +138,21 @@ describe('intec-status', () => {
     expect(run?.workspace.worktrees).toEqual([path.join(home, 'wt', 'extra')]);
   });
 
-  it('does nothing outside a running todo worktree', () => {
+  it('does nothing outside a running todo worktree', async () => {
     seedTodo();
     const host = fakePi();
     intecStatus(host.pi);
-    host.emit('session_start', { reason: 'startup' }, { ...ctx(), cwd: outside });
-    host.emit('agent_end', {}, { ...ctx(), cwd: outside });
+    await host.emit('session_start', { reason: 'startup' }, { ...ctx(), cwd: outside });
+    await host.emit('agent_end', {}, { ...ctx(), cwd: outside });
     expect(readRun(home, 4)).toBeNull();
     expect(fs.existsSync(path.join(home, '.local', 'state', 'intec', 'runs'))).toBe(false);
   });
 
-  it('ignores a todo that is not running yet', () => {
+  it('ignores a todo that is not running yet', async () => {
     seedTodo({ state: 'ready' });
     const host = fakePi();
     intecStatus(host.pi);
-    host.emit('session_start', { reason: 'startup' }, ctx());
+    await host.emit('session_start', { reason: 'startup' }, ctx());
     expect(readRun(home, 4)).toBeNull();
   });
 
@@ -152,7 +160,7 @@ describe('intec-status', () => {
     seedTodo();
     const status = fakePi();
     intecStatus(status.pi);
-    status.emit('session_start', { reason: 'startup' }, ctx());
+    await status.emit('session_start', { reason: 'startup' }, ctx());
 
     const guard = fakePi();
     intecGuard(guard.pi);
@@ -162,7 +170,7 @@ describe('intec-status', () => {
       doneMeans: [{ item: 'viết code', ok: true }],
     }, ctx());
 
-    status.emit('agent_settled', {}, ctx());
+    await status.emit('agent_settled', {}, ctx());
     const run = readRun(home, 4);
     expect(run?.phase).toBe('done');
     expect(run?.report).toMatchObject({ status: 'done', summary: 'đã xong' });
@@ -171,23 +179,23 @@ describe('intec-status', () => {
 
 describe('intec-guard', () => {
   it('registers intec_report and blocks a write outside the worktree', async () => {
-    seedTodo();
+    seedTodo({ model: 'litellm/real-model' });
     const status = fakePi();
     intecStatus(status.pi);
-    status.emit('session_start', { reason: 'startup' }, ctx());
+    await status.emit('session_start', { reason: 'startup' }, ctx());
 
     const guard = fakePi();
     intecGuard(guard.pi);
     expect(guard.tools).toContain('intec_report');
 
-    const blocked = guard.emit('tool_call', {
+    const blocked = (await guard.emit('tool_call', {
       toolName: 'write',
       input: { path: path.join(outside, 'leak.txt'), content: 'x' },
-    }, ctx()) as { block?: boolean; reason?: string };
+    }, ctx())) as { block?: boolean; reason?: string };
     expect(blocked.block).toBe(true);
     expect(blocked.reason).toMatch(/intec-guard/);
 
-    const allowed = guard.emit('tool_call', {
+    const allowed = await guard.emit('tool_call', {
       toolName: 'write',
       input: { path: path.join(worktree, 'src', 'ok.ts'), content: 'x' },
     }, ctx());
@@ -198,66 +206,66 @@ describe('intec-guard', () => {
     expect(run?.violations[0]).toMatchObject({ tool: 'write' });
   });
 
-  it('blocks a bash redirect to an absolute path outside the worktree', () => {
-    seedTodo();
+  it('blocks a bash redirect to an absolute path outside the worktree', async () => {
+    seedTodo({ model: 'litellm/real-model' });
     const status = fakePi();
     intecStatus(status.pi);
-    status.emit('session_start', { reason: 'startup' }, ctx());
+    await status.emit('session_start', { reason: 'startup' }, ctx());
 
     const guard = fakePi();
     intecGuard(guard.pi);
-    const blocked = guard.emit('tool_call', {
+    const blocked = (await guard.emit('tool_call', {
       toolName: 'bash',
       input: { command: `echo leak > ${path.join(outside, 'leak.txt')}` },
-    }, ctx()) as { block?: boolean };
+    }, ctx())) as { block?: boolean };
     expect(blocked.block).toBe(true);
 
-    const fine = guard.emit('tool_call', { toolName: 'bash', input: { command: 'pnpm test' } }, ctx());
+    const fine = await guard.emit('tool_call', { toolName: 'bash', input: { command: 'pnpm test' } }, ctx());
     expect(fine).toBeUndefined();
   });
 
-  it('stays inert when no runs file matches the cwd', () => {
+  it('stays inert when no runs file matches the cwd', async () => {
     seedTodo();
     const guard = fakePi();
     intecGuard(guard.pi);
-    const verdict = guard.emit('tool_call', {
+    const verdict = await guard.emit('tool_call', {
       toolName: 'write',
       input: { path: '/etc/passwd', content: 'x' },
     }, { ...ctx(), cwd: outside });
     expect(verdict).toBeUndefined();
   });
 
-  it('reminds twice at settle, then records a missing report', () => {
-    seedTodo();
+  it('reminds twice at settle, then records a missing report', async () => {
+    seedTodo({ model: 'litellm/real-model' });
     const status = fakePi();
     intecStatus(status.pi);
-    status.emit('session_start', { reason: 'startup' }, ctx());
-    status.emit('agent_settled', {}, ctx());
+    await status.emit('session_start', { reason: 'startup' }, ctx());
+    await status.emit('agent_settled', {}, ctx());
 
     const guard = fakePi();
     intecGuard(guard.pi);
     for (let attempt = 1; attempt <= MAX_REMINDERS; attempt++) {
-      const reminder = guard.emit('agent_before_settle', { entries: [] }, ctx()) as {
+      const reminder = (await guard.emit('agent_before_settle', { entries: [] }, ctx())) as {
         entries?: unknown[];
         continue?: boolean;
       };
       expect(reminder?.continue).toBe(true);
       expect(reminder?.entries).toHaveLength(1);
     }
-    expect(guard.emit('agent_before_settle', { entries: [] }, ctx())).toBeUndefined();
+    expect(await guard.emit('agent_before_settle', { entries: [] }, ctx())).toBeUndefined();
     expect(readRun(home, 4)?.reportMissing).toBe(true);
   });
 
   it('stops reminding once the report exists', async () => {
-    seedTodo();
+    seedTodo({ model: 'litellm/real-model' });
     const status = fakePi();
     intecStatus(status.pi);
-    status.emit('session_start', { reason: 'startup' }, ctx());
+    await status.emit('session_start', { reason: 'startup' }, ctx());
 
     const guard = fakePi();
     intecGuard(guard.pi);
     await guard.call('intec_report', { status: 'done', summary: 'ok', doneMeans: [] }, ctx());
-    expect(guard.emit('agent_before_settle', { entries: [] }, ctx())).toBeUndefined();
+    expect(await guard.emit('agent_before_settle', { entries: [] }, ctx())).toBeUndefined();
     expect(readRun(home, 4)?.reportMissing).toBe(false);
   });
 
@@ -269,5 +277,60 @@ describe('intec-guard', () => {
       content: { text: string }[];
     };
     expect(result.content[0].text).toMatch(/not published/);
+  });
+
+  it('switches pi to configuredModel via setModel when active model drifted', async () => {
+    seedTodo({ model: 'litellm/wanted-model', effort: 'high' });
+    const status = fakePi();
+    intecStatus(status.pi);
+    await status.emit('session_start', { reason: 'startup' }, ctx());
+
+    const switched: unknown[] = [];
+    const levels: string[] = [];
+    const guard = fakePi({
+      setModel: async (model) => {
+        switched.push(model);
+        return true;
+      },
+      setThinkingLevel: (level) => levels.push(level),
+    });
+    intecGuard(guard.pi);
+
+    const driftedCtx = {
+      ...ctx(),
+      model: { provider: 'litellm', id: 'wrong-default' },
+      modelRegistry: {
+        getAvailable: () => [{ provider: 'litellm', id: 'wanted-model' }],
+      },
+    };
+    await guard.emit('before_agent_start', {}, driftedCtx);
+    expect(switched).toEqual([{ provider: 'litellm', id: 'wanted-model' }]);
+    expect(levels).toEqual(['high']);
+
+    const alignedCtx = { ...driftedCtx, model: { provider: 'litellm', id: 'wanted-model' } };
+    const allowed = await guard.emit('tool_call', {
+      toolName: 'write',
+      input: { path: path.join(worktree, 'src', 'ok.ts'), content: 'x' },
+    }, alignedCtx);
+    expect(allowed).toBeUndefined();
+  });
+
+  it('blocks tool calls when configured model is missing or mismatched', async () => {
+    seedTodo({ model: null });
+    const status = fakePi();
+    intecStatus(status.pi);
+    await status.emit('session_start', { reason: 'startup' }, ctx());
+
+    const guard = fakePi();
+    intecGuard(guard.pi);
+    await guard.emit('before_agent_start', {}, ctx());
+
+    const blocked = (await guard.emit('tool_call', {
+      toolName: 'write',
+      input: { path: path.join(worktree, 'src', 'ok.ts'), content: 'x' },
+    }, ctx())) as { block?: boolean; reason?: string };
+    expect(blocked.block).toBe(true);
+    expect(blocked.reason).toMatch(/model-guard/);
+    expect(readRun(home, 4)?.phase).toBe('failed');
   });
 });

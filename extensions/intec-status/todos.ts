@@ -174,8 +174,15 @@ export interface TodoSnapshot {
   orcaSessionId: string | null;
 }
 
+export interface QueueDefaultsSnapshot {
+  agent: string;
+  model: string | null;
+  effort: string | null;
+}
+
 export interface QueueSnapshot {
   maxParallel: number;
+  defaults: QueueDefaultsSnapshot;
   items: TodoSnapshot[];
 }
 
@@ -196,6 +203,12 @@ function record(value: YamlValue | undefined): { [key: string]: YamlValue } {
 export function readQueue(file: string): QueueSnapshot | null {
   if (!fs.existsSync(file)) return null;
   const root = record(parseYaml(fs.readFileSync(file, 'utf-8')));
+  const rawDefaults = record(root.defaults);
+  const defaults: QueueDefaultsSnapshot = {
+    agent: str(rawDefaults.agent) ?? 'pi',
+    model: str(rawDefaults.model),
+    effort: str(rawDefaults.effort),
+  };
   const items = (Array.isArray(root.items) ? root.items : []).map((raw): TodoSnapshot => {
     const item = record(raw);
     const id = item.id;
@@ -216,7 +229,7 @@ export function readQueue(file: string): QueueSnapshot | null {
     };
   });
   const maxParallel = typeof root.maxParallel === 'number' ? root.maxParallel : 2;
-  return { maxParallel, items };
+  return { maxParallel, defaults, items };
 }
 
 /** realpath when the path exists, resolved otherwise, so a symlinked cwd still matches. */

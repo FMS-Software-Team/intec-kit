@@ -109,6 +109,7 @@ items: []
 ```
 
 Sửa bằng `intec web` → Cài đặt (có combobox model đọc từ `pi --list-models`), hoặc sửa tay file.
+**Bắt buộc có model:** mỗi todo phải có `--model` hoặc `defaults.model` đã cấu hình; nếu cả hai đều trống thì `intec todo run` và `--now` từ chối spawn agent, đồng thời `intec-guard` chặn mọi tool call nếu model thực tế của phiên pi lệch khỏi model cấu hình.
 intec **không bao giờ** ghi `~/.pi/agent/settings.json` và không đọc/hiển thị `models.json` hay
 `auth.json`; danh sách model chỉ lấy từ `pi --list-models` và cache ở
 `~/.local/state/intec/models.json`.

@@ -18,7 +18,7 @@ Chốt yêu cầu với người dùng tới khi rõ ràng, rồi bàn giao tr�
 | `<yêu cầu \| URL>` | bắt buộc | Ý tưởng, mô tả lỗi, ticket Jira/GitLab hoặc URL |
 | `--project` | suy từ yêu cầu | Alias dự án trong registry, nhiều alias cách bằng dấu phẩy; alias đầu là repo chính |
 | `--agent` | `defaults.agent` trong `~/.config/intec/todos.yaml` (chỉ `pi`) | Runner; không truyền thì lấy mặc định đã đặt ở `intec web` → Cài đặt |
-| `--model` | `defaults.model` trong `todos.yaml` | Model của agent (Pi dùng dạng `provider/id`); không có mặc định thì để agent tự chọn |
+| `--model` | `defaults.model` trong `todos.yaml` | Model của agent (Pi dùng dạng `provider/id`); **bắt buộc** phải có ở `--model` hoặc `defaults.model`, chưa cấu hình thì queue không cho chạy |
 | `--effort` | `defaults.effort` trong `todos.yaml` | Mức suy luận; Pi map sang `--thinking` |
 | `--name` | slug kebab-case suy từ yêu cầu | Tên worktree và nhánh |
 | `--now` | tắt | Giao ngay mục vừa thêm, bỏ qua giới hạn slot (`intec todo add --now`) |
