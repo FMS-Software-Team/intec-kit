@@ -17,7 +17,9 @@
     "intec": "node dist/cli.js",
     "build:bridge": "tsc -p packages/mausbot-orca/tsconfig.json",
     "setup:bridge": "bash scripts/install-mausbot-orca.sh",
-    "bridge": "node packages/mausbot-orca/dist/cli.js"
+    "bridge": "node packages/mausbot-orca/dist/cli.js",
+    "version": "node scripts/kit-version.mjs sync && git add kit.manifest.json",
+    "version:check": "node scripts/kit-version.mjs check"
   },
   "engines": {
     "node": ">=20"

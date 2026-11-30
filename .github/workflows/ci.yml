@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - name: Version consistency
+        run: npm run version:check
+      - run: npm run build
+      - run: npm test
+      - name: Smoke-test CLI
+        run: |
+          node dist/cli.js help
+          node dist/cli.js list
+          node dist/cli.js project list --home "$RUNNER_TEMP"
+      - name: Package contents
+        run: npm pack --dry-run

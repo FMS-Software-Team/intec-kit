@@ -65,6 +65,29 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 - Agent không cài trên máy → skip êm, không lỗi.
 - `remove` luôn ghi manifest global trước rồi mới prune trên từng agent; không có chế độ gỡ một-agent (đó là lý do `--agent` bị từ chối).
 
+## CI và phát hành
+
+- `.github/workflows/ci.yml` chạy khi push `dev`/`main` và mỗi PR, trên Node 20 và 22. Workflow kiểm version đồng nhất, build, test, smoke test `intec help|list|project list` rồi `npm pack --dry-run`.
+- `.github/workflows/release.yml` chạy khi push tag `vX.Y.Z`. Tag phải khớp version trong `package.json`, `package-lock.json` và `kit.manifest.json`; sau đó build, test, `npm pack` và tạo GitHub Release kèm file `intec-kit-X.Y.Z.tgz` cùng release note sinh từ commit. Tag có `-` (vd `v0.4.0-rc.1`) thành prerelease.
+
+Bump version trên `dev` (tree phải sạch):
+
+```bash
+npm version minor          # hoặc patch | major | prerelease --preid rc
+git push --follow-tags     # đẩy commit "chore(release): vX.Y.Z" + tag, kích hoạt Release
+```
+
+`npm version` tự đồng bộ `kit.manifest.json` qua `scripts/kit-version.mjs`. Kiểm tay: `npm run version:check`.
+
+Cài CLI từ release (repo private, cần `gh auth`):
+
+```bash
+gh release download vX.Y.Z -R FMS-Software-Team/intec-kit -p 'intec-kit-*.tgz'
+npm install -g ./intec-kit-X.Y.Z.tgz
+```
+
+Gói chỉ chứa CLI; các lệnh đồng bộ kit (`install`, `status`...) vẫn cần chạy trong checkout của repo.
+
 ## Override per-máy — `intec.config.json`
 
 ```json
