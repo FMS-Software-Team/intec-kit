@@ -88,10 +88,17 @@ export function orcaCommand(): string {
   return process.env.ORCA_CLI_COMMAND || 'orca-ide';
 }
 
-export function listOrcaRepos(cmd = orcaCommand()): OrcaRepo[] {
+/** One place that shells out to Orca, so tests can inject a runner instead. */
+export type OrcaRun = (cmd: string, args: string[]) => string;
+
+export function execOrca(cmd: string, args: string[]): string {
+  return execFileSync(cmd, args, { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+export function listOrcaRepos(cmd = orcaCommand(), run: OrcaRun = execOrca): OrcaRepo[] {
   let out: string;
   try {
-    out = execFileSync(cmd, ['repo', 'list', '--json'], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
+    out = run(cmd, ['repo', 'list', '--json']);
   } catch (e) {
     throw new Error(`cannot list Orca repos with "${cmd} repo list --json": ${e instanceof Error ? e.message : String(e)}`);
   }
