@@ -30,7 +30,8 @@
     "version": "node scripts/kit-version.mjs sync && git add kit.manifest.json",
     "version:check": "node scripts/kit-version.mjs check",
     "build:web": "npm --prefix web run build",
-    "build:verify": "node -e \"const fs=require('node:fs');const miss=['dist/cli.js','dist/dashboard/server.js','dist/web/index.html'].filter((p)=>!fs.existsSync(p));if(miss.length){console.error('missing build output: '+miss.join(', '));process.exit(1)}console.log('build output complete')\""
+    "build:verify": "node -e \"const fs=require('node:fs');const miss=['dist/cli.js','dist/dashboard/server.js','dist/web/index.html'].filter((p)=>!fs.existsSync(p));if(miss.length){console.error('missing build output: '+miss.join(', '));process.exit(1)}console.log('build output complete')\"",
+    "eval:live": "node evals/intec-web/live.mjs"
   },
   "engines": {
     "node": ">=20"
