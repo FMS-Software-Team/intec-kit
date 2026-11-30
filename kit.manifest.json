@@ -167,6 +167,16 @@
         "codex",
         "claude"
       ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/advise-dispatch",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
     }
   ]
 }
