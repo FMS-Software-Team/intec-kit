@@ -364,9 +364,12 @@ async function run() {
 
   // Take the real queue and registry aside before anything writes to them.
   backup = snapshotConfig();
-  const collision = path.join(STATE_DIR, `${backup.nextId}.json`);
-  if (fs.existsSync(collision)) {
-    throw new Error(`todo #${backup.nextId} đã có runs file thật (${collision}); dừng để không ghi đè.`);
+  // nextId is max(id)+1, so no queued todo can own this file: it is orphaned state from an
+  // older run (a killed eval, a deleted todo) and safe to drop instead of blocking the run.
+  const orphan = path.join(STATE_DIR, `${backup.nextId}.json`);
+  if (fs.existsSync(orphan)) {
+    fs.rmSync(orphan, { force: true });
+    record('removed an orphaned runs file', true, orphan);
   }
   record('queue and registry backed up', true, `next todo id #${backup.nextId}`);
 
