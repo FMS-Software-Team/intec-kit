@@ -16,11 +16,12 @@
   "files": [
     "dist",
     "skills",
+    "extensions",
     "kit.manifest.json",
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && npm run build:bridge",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.extensions.json && npm run build:bridge",
     "test": "vitest run",
     "intec": "node dist/cli.js",
     "build:bridge": "tsc -p packages/mausbot-orca/tsconfig.json",
