@@ -48,7 +48,6 @@ options:
   --now                 todo add: dispatch immediately, ignoring maxParallel
   --all                 todo list: include approved and cancelled
   --port <n>            web: listen port (default 4317; the command refuses to pick another)
-  --state-home <dir>    web: read runs/ from this home (the one the agents run under)
 `;
 
 async function main(): Promise<void> {

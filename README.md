@@ -150,13 +150,11 @@ Service ghi kèm `Environment=ORCA_CLI_COMMAND=<đường dẫn tuyệt đối>`
 ```bash
 npm run build      # build CLI + extensions + frontend vào dist/web
 intec web          # http://127.0.0.1:4317/?token=...
-intec web --port 4400 --home /tmp/thu   # home tạm để thử, không đụng registry thật
-intec web --home /tmp/thu --state-home "$HOME"   # queue ở home tạm, runs/ đọc từ home thật
+intec web --port 4400 --home /tmp/thu   # home tạm để thử registry/queue, không đụng dữ liệu thật
 ```
 
-`--state-home` chỉ đổi nơi đọc `runs/` (trạng thái agent). Agent pi luôn chạy dưới home thật của
-bạn, nên khi `--home` trỏ nơi khác thì phải thêm `--state-home "$HOME"` để dashboard thấy trạng thái;
-eval live dùng đúng cách này.
+`--home` chỉ đổi nơi đọc registry + queue + `runs/`; agent pi do Orca khởi động luôn chạy dưới
+`$HOME` thật, nên muốn thấy trạng thái agent thì chạy `intec web` không kèm `--home`.
 
 Server là `node:http` thuần, gọi thẳng hàm trong `src/projects.ts` / `src/todos.ts` (không shell ra
 `intec`), và chỉ bind `127.0.0.1`. Bảo vệ ba lớp:
