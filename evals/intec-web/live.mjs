@@ -276,8 +276,12 @@ async function cleanup() {
   restoreExtensions();
   if (todoId) fs.rmSync(path.join(STATE_DIR, `${todoId}.json`), { force: true });
   restoreConfig();
-  if (fixtureRepo) fs.rmSync(fixtureRepo, { recursive: true, force: true });
+  // The fixture repo stays: it is the one stable path Orca knows, reused by the next run.
   if (workdir) fs.rmSync(workdir, { recursive: true, force: true });
+  if (lockHeld) {
+    fs.rmSync(LOCK_FILE, { force: true });
+    lockHeld = false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -424,15 +428,16 @@ async function run() {
   record('intec_report published a report', Boolean(reported.report.status),
     `${reported.report.status}, ${reported.report.doneMeans.length} done-means`);
 
-  // The agent is finished, but only `intec todo run` reconciles the queue state.
-  const reconciled = execFileSync(process.execPath, [CLI, 'todo', 'run'], { encoding: 'utf-8' });
-  record('intec todo run reconciles the finished agent', /done: #/.test(reconciled),
-    reconciled.trim().replace(/\n+/g, ' | ').slice(0, 160));
-
+  // Only `intec todo run` reconciles the queue, and Orca needs a moment to mark the agent
+  // done, so this ticks the same command the systemd timer would.
+  let lastReport = '';
   const done = await waitFor('the todo to finish', () => {
+    lastReport = execFileSync(process.execPath, [CLI, 'todo', 'run'], { encoding: 'utf-8' });
     const state = todoState();
     return state?.state === 'done' ? state : null;
   }, 300000);
+  record('intec todo run reconciles the finished agent', /done: #/.test(lastReport),
+    lastReport.trim().replace(/\n+/g, ' | ').slice(0, 160));
   record('todo reached done', done.state === 'done');
 
   const approved = await api(`/api/todos/${todoId}/approve`, { method: 'POST', body: '{}' });
