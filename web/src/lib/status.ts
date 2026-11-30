@@ -85,8 +85,17 @@ export function statusOf(todo: TodoView): UiStatus {
   if (agentWaiting) {
     return { attention: 'waiting', key: 'agent-waiting', label: 'Agent chờ bạn', tone: 'attention', Icon: ICONS.waiting };
   }
+  // The agent finished, but the queue is only reconciled by `intec todo run`, so the todo
+  // cannot be approved yet. Say that instead of promising an approval that would be refused.
   if (run?.phase === 'done') {
-    return { attention: null, key: 'run-done', label: 'Xong, chờ duyệt', tone: 'ok', Icon: ICONS.done };
+    return {
+      attention: null,
+      key: 'run-done',
+      label: 'Xong, chờ đồng bộ',
+      tone: 'progress',
+      Icon: ICONS.done,
+      hint: 'intec todo run',
+    };
   }
   return {
     attention: null,
