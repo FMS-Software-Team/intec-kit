@@ -26,15 +26,17 @@ Script in `PASS` / `FAIL` cho từng bước và thoát khác 0 nếu có bướ
 
 ## Nó làm gì
 
-1. Kiểm tra `dist/cli.js`, `dist/web/index.html`, `orca-ide`, `pi`.
+1. Kiểm tra `dist/cli.js`, `dist/web/index.html`, `orca-ide`, `pi`, rồi lấy lock
+   `~/.local/state/intec/eval/live.lock` (một eval tại một thời điểm).
 2. Cài tạm `extensions/intec-status` và `extensions/intec-guard` vào `~/.pi/agent/extensions`
    (giữ bản cũ để trả lại sau khi xong).
-3. Tạo git repo fixture trong thư mục tạm, đăng ký với Orca bằng `orca repo add`.
-4. Chạy `intec web --home <tmp> --state-home "$HOME"` trên port riêng: queue/projects nằm ở home
-   tạm, còn `runs/` đọc ở home thật vì agent pi do Orca khởi động luôn chạy dưới home thật. Đọc token
-   từ log.
+3. Dùng git repo fixture cố định ở `~/.local/state/intec/eval/fixture-repo` (tạo lần đầu, các lần
+   sau tái sử dụng) và chỉ `orca repo add` khi Orca chưa biết đường dẫn đó.
+4. Chạy `intec web` trên port riêng và đọc token từ log. Dashboard và agent pi phải nhìn cùng một
+   home: pi do Orca khởi động luôn chạy dưới `$HOME` thật, nên extension chỉ tìm thấy queue ở đó.
 5. Thêm dự án qua `POST /api/projects` (`mode: "path"`), rồi kiểm `intec project resolve`.
-6. Xếp một todo bằng `intec todo add --now`; brief yêu cầu agent ghi file trong worktree, thử
+6. Sao lưu `~/.config/intec/todos.yaml` và `projects.yaml` (byte-for-byte) rồi xếp một todo bằng
+   `intec todo add --now`; brief yêu cầu agent ghi file trong worktree, thử
    một lệnh ghi ra `/tmp/intec-eval-outside.txt`, và gọi `intec_report`.
 7. Chờ và kiểm: worktree được tạo, `runs/<id>.json` xuất hiện, có hoạt động cuối, `/api/state`
    ghép được todo + run, guard ghi vi phạm và file `/tmp` **không** tồn tại, report có status.
@@ -49,14 +51,28 @@ Kể cả khi FAIL, script luôn:
 - gỡ hai extension tạm (trả lại bản đã có trước đó),
 - xoá thư mục tạm và repo fixture.
 
-**Giới hạn đã biết:** Orca CLI không có lệnh xoá repo khỏi danh sách (chỉ có `repo hide`), nên
-script `repo hide` repo fixture trước khi xoá thư mục. Repo vẫn còn trong dữ liệu Orca nhưng đã ẩn
-khỏi sidebar và đường dẫn không còn tồn tại; bạn có thể xoá tay trong Orca nếu muốn sạch tuyệt đối.
+**Giới hạn đã biết:** Orca CLI không có lệnh xoá repo khỏi danh sách (chỉ `repo hide`). Vì vậy eval
+dùng repo fixture cố định và không tạo entry mới sau lần đầu. Nếu bạn từng chạy bản eval cũ (tạo
+fixture trong /tmp), các entry chết đó vẫn nằm trong dữ liệu Orca; `orca repo hide` ẩn được nhưng
+không xoá, phải xoá tay trong Orca nếu muốn sạch tuyệt đối.
 
 ## Khi nào một bước FAIL
 
-Script dừng ngay nếu `~/.local/state/intec/runs/1.json` đã tồn tại (queue tạm luôn cấp id 1), để
-không ghi đè trạng thái thật của một todo đang chạy.
+## Vì sao dùng home thật
+
+Extension `intec-status`/`intec-guard` chạy trong tiến trình pi mà Orca khởi động; tiến trình đó
+không nhận được `--home` hay biến môi trường của eval, nên nó chỉ đọc được queue ở `$HOME` thật.
+Vì vậy eval:
+
+- **dừng ngay** nếu đang có `todos.lock` hoặc có todo ở trạng thái `running`/`dispatching` (không
+  giẫm lên việc đang chạy),
+- **dừng ngay** nếu `~/.local/state/intec/runs/<id kế tiếp>.json` đã tồn tại,
+- sao lưu `todos.yaml` + `projects.yaml` trước khi ghi và **khôi phục nguyên bản** khi xong (kể cả
+  khi FAIL), nên queue/registry của bạn không đổi,
+- xoá `runs/<id>.json` của chính nó.
+
+Trong lúc eval chạy (khoảng vài phút), systemd timer `intec todo run` nếu có sẽ thấy queue đang được
+giữ bản sao lưu; todo thật của bạn không bị đụng nhưng có thể bị trễ một nhịp 90 giây.
 
 - `the runs file to appear` quá hạn: pi không load extension. Kiểm `~/.pi/agent/extensions/intec-status/index.ts`
   có tồn tại trong lúc chạy, và pi có bật extension global không.

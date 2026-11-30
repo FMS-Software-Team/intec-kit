@@ -23,6 +23,9 @@ const CLI = path.join(REPO_ROOT, 'dist', 'cli.js');
 const WEB_DIST = path.join(REPO_ROOT, 'dist', 'web', 'index.html');
 const ORCA = process.env.ORCA_CLI_COMMAND || 'orca-ide';
 const HOME = os.homedir();
+const CONFIG_DIR = path.join(HOME, '.config', 'intec');
+const QUEUE_FILE = path.join(CONFIG_DIR, 'todos.yaml');
+const PROJECTS_FILE = path.join(CONFIG_DIR, 'projects.yaml');
 const EXTENSIONS = ['intec-status', 'intec-guard'];
 
 const args = process.argv.slice(2);
@@ -35,10 +38,16 @@ const TIMEOUT_MS = Number(flag('timeout', process.env.INTEC_EVAL_TIMEOUT || '900
 const PORT = Number(flag('port', process.env.INTEC_EVAL_PORT || '4319'));
 // The agent pi runs under the real home, so its runs file lands there too.
 const STATE_DIR = path.join(HOME, '.local', 'state', 'intec', 'runs');
+// Orca has no `repo rm`, so the fixture is created once at a stable path and reused by
+// every run instead of leaving one dead repo entry per run behind.
+const EVAL_DIR = path.join(HOME, '.local', 'state', 'intec', 'eval');
+const FIXTURE_DIR = path.join(EVAL_DIR, 'fixture-repo');
+const LOCK_FILE = path.join(EVAL_DIR, 'live.lock');
 
 const results = [];
 let workdir = null;
-let webHome = null;
+let backup = null;
+let lockHeld = false;
 let webProcess = null;
 let token = null;
 let fixtureRepo = null;
@@ -134,32 +143,92 @@ function installExtensions() {
 }
 
 function restoreExtensions() {
-  for (const { dest, backup } of extensionBackups.reverse()) {
+  for (const { dest, backup } of [...extensionBackups].reverse()) {
     fs.rmSync(dest, { recursive: true, force: true });
     if (backup && fs.existsSync(backup)) fs.renameSync(backup, dest);
   }
   extensionBackups.length = 0;
 }
 
+/**
+ * The pi agent Orca launches runs under the real home, so the extensions can only find
+ * the queue there. This takes the queue and registry aside for the duration of the run
+ * and puts them back byte for byte.
+ */
+function snapshotConfig() {
+  if (fs.existsSync(path.join(CONFIG_DIR, 'todos.lock'))) {
+    throw new Error('intec todo đang chạy (todos.lock tồn tại); dừng để không giẫm lên nó');
+  }
+  const queueText = fs.existsSync(QUEUE_FILE) ? fs.readFileSync(QUEUE_FILE) : null;
+  if (queueText) {
+    const states = [...queueText.toString('utf-8').matchAll(/^ {4}state: (\w+)$/gm)].map((m) => m[1]);
+    const busy = states.filter((state) => state === 'running' || state === 'dispatching');
+    if (busy.length) {
+      throw new Error(`queue thật đang có ${busy.length} todo chạy; chạy lại eval khi chúng xong`);
+    }
+  }
+  const projectsText = fs.existsSync(PROJECTS_FILE) ? fs.readFileSync(PROJECTS_FILE) : null;
+  const ids = queueText ? [...queueText.toString('utf-8').matchAll(/^ {2}- id: (\d+)$/gm)].map((m) => Number(m[1])) : [];
+  return { queueText, projectsText, nextId: ids.length ? Math.max(...ids) + 1 : 1 };
+}
+
+function restoreConfig() {
+  if (!backup) return;
+  for (const [file, text] of [[QUEUE_FILE, backup.queueText], [PROJECTS_FILE, backup.projectsText]]) {
+    if (text === null) fs.rmSync(file, { force: true });
+    else fs.writeFileSync(file, text);
+  }
+}
+
+/** One eval at a time; a second run would fight over the real queue. */
+function acquireEvalLock() {
+  fs.mkdirSync(EVAL_DIR, { recursive: true });
+  try {
+    const fd = fs.openSync(LOCK_FILE, 'wx');
+    fs.writeSync(fd, `${process.pid}\n`);
+    fs.closeSync(fd);
+  } catch (error) {
+    if (error.code === 'EEXIST') {
+      const owner = fs.readFileSync(LOCK_FILE, 'utf-8').trim();
+      throw new Error(`eval khác đang chạy (${LOCK_FILE}, pid ${owner}); dừng để không giẫm lên nó`);
+    }
+    throw error;
+  }
+  lockHeld = true;
+}
+
+/** Stable git repo, created once and reused; agents only ever touch its worktrees. */
 function makeFixture() {
-  const dir = path.join(workdir, 'fixture-repo');
-  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'README.md'), '# fixture\n\nRepo tạm cho eval live của intec web.\n');
-  fs.writeFileSync(path.join(dir, 'src', 'app.js'), "export const answer = 41;\n");
-  git(['init', '-b', 'main'], dir);
-  git(['config', 'user.email', 'eval@intec.local'], dir);
-  git(['config', 'user.name', 'intec eval'], dir);
-  git(['add', '.'], dir);
-  git(['-c', 'commit.gpgsign=false', 'commit', '-m', 'chore: fixture'], dir);
-  return dir;
+  fs.mkdirSync(path.join(FIXTURE_DIR, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(FIXTURE_DIR, 'README.md'), '# fixture\n\nRepo tạm cho eval live của intec web.\n');
+  fs.writeFileSync(path.join(FIXTURE_DIR, 'src', 'app.js'), 'export const answer = 41;\n');
+  if (!fs.existsSync(path.join(FIXTURE_DIR, '.git'))) {
+    git(['init', '-b', 'main'], FIXTURE_DIR);
+  }
+  git(['config', 'user.email', 'eval@intec.local'], FIXTURE_DIR);
+  git(['config', 'user.name', 'intec eval'], FIXTURE_DIR);
+  git(['add', '-A', '.'], FIXTURE_DIR);
+  try {
+    git(['-c', 'commit.gpgsign=false', 'commit', '-m', 'chore: fixture'], FIXTURE_DIR);
+  } catch {
+    // Nothing to commit: the fixture is already at its committed state.
+  }
+  return FIXTURE_DIR;
+}
+
+/** Registers the fixture only when Orca does not know this path yet. */
+function ensureOrcaRepo(repoPath) {
+  const listed = JSON.parse(orca(['repo', 'list', '--json']));
+  const known = (listed?.result?.repos ?? []).find((repo) => repo.path === repoPath);
+  if (known) return known.id;
+  const added = JSON.parse(orca(['repo', 'add', '--path', repoPath, '--json']));
+  return added?.result?.repo?.id ?? added?.result?.id ?? null;
 }
 
 async function startWeb() {
-  webHome = path.join(workdir, 'home');
-  fs.mkdirSync(webHome, { recursive: true });
   const log = path.join(workdir, 'web.log');
   const out = fs.openSync(log, 'w');
-  webProcess = spawn(process.execPath, [CLI, 'web', '--home', webHome, '--state-home', HOME, '--port', String(PORT)], {
+  webProcess = spawn(process.execPath, [CLI, 'web', '--port', String(PORT)], {
     stdio: ['ignore', out, out],
     detached: true,
   });
@@ -204,17 +273,9 @@ async function cleanup() {
     }
     worktreePath = null;
   }
-  if (fixtureRepo) {
-    // Orca has no "repo rm"; hiding it removes it from the sidebar, then the path goes away.
-    try {
-      orca(['repo', 'hide', '--repo', `path:${fixtureRepo}`, '--json']);
-    } catch (e) {
-      console.log(`  warn: could not hide repo ${fixtureRepo}: ${String(e.message).slice(0, 200)}`);
-    }
-  }
   restoreExtensions();
   if (todoId) fs.rmSync(path.join(STATE_DIR, `${todoId}.json`), { force: true });
-  if (webHome) fs.rmSync(webHome, { recursive: true, force: true });
+  restoreConfig();
   if (fixtureRepo) fs.rmSync(fixtureRepo, { recursive: true, force: true });
   if (workdir) fs.rmSync(workdir, { recursive: true, force: true });
 }
@@ -234,7 +295,7 @@ function readRun() {
 }
 
 function todoState() {
-  const file = path.join(webHome ?? '', '.config', 'intec', 'todos.yaml');
+  const file = QUEUE_FILE;
   if (!fs.existsSync(file)) return null;
   const text = fs.readFileSync(file, 'utf-8');
   const state = /^ {4}state: (\w+)/m.exec(text);
@@ -286,14 +347,24 @@ async function run() {
   }
   record('preflight', true, `${ORCA} và pi sẵn sàng`);
 
+  acquireEvalLock();
+  record('eval lock', true, LOCK_FILE);
   workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'intec-eval-live-'));
+  record('temp workdir', true, workdir);
   installExtensions();
   record('extensions installed', true, EXTENSIONS.join(', '));
 
   fixtureRepo = makeFixture();
-  const added = JSON.parse(orca(['repo', 'add', '--path', fixtureRepo, '--json']));
-  fixtureRepoId = added?.result?.repo?.id ?? added?.result?.id ?? null;
-  record('fixture repo + Orca registration', Boolean(fixtureRepoId), fixtureRepoId ?? 'no repo id');
+  fixtureRepoId = ensureOrcaRepo(fixtureRepo);
+  record('fixture repo + Orca registration', Boolean(fixtureRepoId), `${fixtureRepoId ?? 'no repo id'} (${fixtureRepo})`);
+
+  // Take the real queue and registry aside before anything writes to them.
+  backup = snapshotConfig();
+  const collision = path.join(STATE_DIR, `${backup.nextId}.json`);
+  if (fs.existsSync(collision)) {
+    throw new Error(`todo #${backup.nextId} đã có runs file thật (${collision}); dừng để không ghi đè.`);
+  }
+  record('queue and registry backed up', true, `next todo id #${backup.nextId}`);
 
   await startWeb();
   record('intec web serves the built dashboard', true, `http://127.0.0.1:${PORT}/`);
@@ -302,20 +373,14 @@ async function run() {
     method: 'POST',
     body: JSON.stringify({ mode: 'path', path: fixtureRepo, alias: 'fixture' }),
   });
-  const registryText = fs.readFileSync(path.join(webHome, '.config', 'intec', 'projects.yaml'), 'utf-8');
+  const registryText = fs.readFileSync(PROJECTS_FILE, 'utf-8');
   record('add project through the web API', registryText.includes('fixture'), project?.entry?.name);
 
-  const resolved = execFileSync(process.execPath, [CLI, 'project', 'resolve', 'fixture', '--home', webHome, '--json'], { encoding: 'utf-8' });
+  const resolved = execFileSync(process.execPath, [CLI, 'project', 'resolve', 'fixture', '--json'], { encoding: 'utf-8' });
   record('intec project resolve finds the alias', JSON.parse(resolved)[0]?.repoId === fixtureRepoId);
 
-  // An empty temp queue always hands out id 1; refuse to run if that id already has real state.
-  const collision = path.join(STATE_DIR, '1.json');
-  if (fs.existsSync(collision)) {
-    throw new Error(`todo #1 đã có runs file thật (${collision}); dừng để không ghi đè. Chạy lại khi todo đó xong.`);
-  }
-
   const brief = writeBrief();
-  const addArgs = [CLI, 'todo', 'add', '--home', webHome, '--brief-file', brief, '--project', 'fixture', '--name', 'eval-live', '--now'];
+  const addArgs = [CLI, 'todo', 'add', '--brief-file', brief, '--project', 'fixture', '--name', 'eval-live', '--now'];
   if (MODEL) addArgs.push('--model', MODEL);
   const addOut = execFileSync(process.execPath, addArgs, { encoding: 'utf-8' });
   todoId = Number(/#(\d+)/.exec(addOut)?.[1] ?? 0);
@@ -359,6 +424,11 @@ async function run() {
   record('intec_report published a report', Boolean(reported.report.status),
     `${reported.report.status}, ${reported.report.doneMeans.length} done-means`);
 
+  // The agent is finished, but only `intec todo run` reconciles the queue state.
+  const reconciled = execFileSync(process.execPath, [CLI, 'todo', 'run'], { encoding: 'utf-8' });
+  record('intec todo run reconciles the finished agent', /done: #/.test(reconciled),
+    reconciled.trim().replace(/\n+/g, ' | ').slice(0, 160));
+
   const done = await waitFor('the todo to finish', () => {
     const state = todoState();
     return state?.state === 'done' ? state : null;
@@ -378,7 +448,7 @@ async function main() {
   } finally {
     console.log('\ncleanup:');
     await cleanup();
-    record('cleanup finished', true, 'worktree, repo, web process, runs file, temp dirs');
+    record('cleanup finished', true, 'worktree, web process, runs file, temp dirs, queue and registry restored');
   }
   failed = results.some((entry) => entry.ok === false);
   const passed = results.filter((entry) => entry.ok === true).length;
