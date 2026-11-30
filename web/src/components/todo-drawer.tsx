@@ -118,7 +118,14 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
           ) : null}
 
           <section className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
-            <Field label="Model">{todo.model ?? run?.model ?? 'mặc định'}</Field>
+            <Field label="Model">
+              {run?.model ?? todo.model ?? 'mặc định'}
+              {todo.model && run?.model && todo.model !== run.model ? (
+                <span className="ml-1 text-attention" title="pi có thể đổi sang model mặc định của nó khi khởi động">
+                  (đặt {todo.model})
+                </span>
+              ) : null}
+            </Field>
             <Field label="Effort">{todo.effort ?? run?.effort ?? 'mặc định'}</Field>
             <Field label="Runner">
               <Badge>{run?.runner ?? todo.agent}</Badge>

@@ -4,7 +4,6 @@ import { copyText, relative } from '../lib/format';
 import { TONE_CLASS, isRunning, statusOf } from '../lib/status';
 import type { TodoView } from '../lib/types';
 import { cn } from '../lib/cn';
-import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 
 interface TodoTableProps {
@@ -82,9 +81,8 @@ export function TodoTable({ rows, onOpen, emptyAlias }: TodoTableProps) {
                   </div>
                   {todo.branch ? <div className="truncate font-mono text-[11px] text-ink-faint">{todo.branch}</div> : null}
                 </td>
-                <td className="truncate px-2 py-1.5 font-mono text-[11px] text-ink-dim" title={todo.model ?? todo.run?.model ?? ''}>
-                  {todo.model ?? todo.run?.model ?? '—'}
-                  {todo.effort ? <Badge className="ml-1">{todo.effort}</Badge> : null}
+                <td className="px-2 py-1.5 font-mono text-[11px] text-ink-dim">
+                  <ModelCell todo={todo} />
                 </td>
                 <td className="px-2 py-1.5">
                   <span className={cn('inline-flex items-center gap-1.5 text-xs', TONE_CLASS[status.tone])}>
@@ -105,6 +103,34 @@ export function TodoTable({ rows, onOpen, emptyAlias }: TodoTableProps) {
         </tbody>
       </table>
     </div>
+  );
+}
+
+/**
+ * The agent can end up on another model than the todo asked for (pi re-applies its own
+ * defaults at startup), so show the real one and flag the drift instead of hiding it.
+ */
+function ModelCell({ todo }: { todo: TodoView }) {
+  const configured = todo.model;
+  const actual = todo.run?.model ?? null;
+  if (!configured && !actual) return <span title="">—</span>;
+  if (!configured) return <span className="truncate">{actual}</span>;
+  if (!actual || actual === configured) {
+    return (
+      <span className="truncate" title={configured}>
+        {configured}
+      </span>
+    );
+  }
+  return (
+    <span className="block min-w-0">
+      <span className="block truncate text-attention" title={`đặt: ${configured}\nchạy: ${actual}`}>
+        {actual}
+      </span>
+      <span className="block truncate text-ink-faint" title="model đặt trong todo">
+        ↳ đặt {configured}
+      </span>
+    </span>
   );
 }
 
