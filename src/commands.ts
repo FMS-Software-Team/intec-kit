@@ -541,7 +541,7 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
   }
 }
 
-const WEB_USAGE = 'usage: intec web [--port <n>]';
+const WEB_USAGE = 'usage: intec web [--port <n>] [--state-home <dir>]';
 
 /**
  * Serves the dashboard on loopback only. The frontend ships in dist/web, so the
@@ -554,8 +554,10 @@ export async function web(home: string, flags: Record<string, string | boolean>)
     throw new Error(`${WEB_USAGE}\n--port must be an integer between 1 and 65535, got "${raw}"`);
   }
   const webRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), 'web');
-  const server = await startWebServer({ home, port, webRoot, log: (line) => console.log(line) });
+  const stateHome = typeof flags['state-home'] === 'string' ? flags['state-home'] : undefined;
+  const server = await startWebServer({ home, port, webRoot, stateHome, log: (line) => console.log(line) });
   console.log(`intec web — ${home}`);
+  if (stateHome) console.log(`  run state read from ${stateHome} (agents write there, not under ${home})`);
   console.log(`  listening on 127.0.0.1:${server.port} only (no other host can reach it)`);
   console.log(`  open: ${server.url}`);
   console.log('  the URL carries this run\'s token; POST requests also need the page\'s Origin');

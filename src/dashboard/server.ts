@@ -129,6 +129,11 @@ export interface Snapshot {
 
 export interface ServerOptions {
   home: string;
+  /**
+   * Directory holding `runs/` (agent state). Defaults to `home`, so a test is isolated;
+   * `intec web --state-home` points it at the home the agents really run under.
+   */
+  stateHome?: string;
   /** Directory holding the built frontend (`dist/web`). */
   webRoot: string;
   port?: number;
@@ -219,6 +224,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
   const run = options.run;
   const log = options.log ?? (() => {});
   const pollMs = options.pollMs ?? POLL_MS;
+  const stateHome = options.stateHome ?? options.home;
   const now = options.now ?? (() => Date.now());
   const token = makeToken();
   const clients = new Set<http.ServerResponse>();
@@ -248,7 +254,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     } catch (e) {
       errors.queue = e instanceof Error ? e.message : String(e);
     }
-    const { runs, broken } = listRuns(options.home);
+    const { runs, broken } = listRuns(stateHome);
     const runById = new Map(runs.map((r) => [r.todoId, r]));
     const settings: SettingsSnapshot = {
       maxParallel: queue?.maxParallel ?? 2,
@@ -384,7 +390,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
       } else if (action === 'retry') {
         // A retry is a fresh launch, so the previous run state must not be shown against it.
         const item = retryTodo(options.home, id);
-        clearRun(options.home, id);
+        clearRun(stateHome, id);
         sendJson(res, 200, { ok: true, item });
       } else {
         sendJson(res, 404, { ok: false, error: `unknown todo action "${action}"` });

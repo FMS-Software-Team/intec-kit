@@ -33,6 +33,8 @@ const flag = (name, fallback) => {
 const MODEL = flag('model', process.env.INTEC_EVAL_MODEL || '');
 const TIMEOUT_MS = Number(flag('timeout', process.env.INTEC_EVAL_TIMEOUT || '900')) * 1000;
 const PORT = Number(flag('port', process.env.INTEC_EVAL_PORT || '4319'));
+// The agent pi runs under the real home, so its runs file lands there too.
+const STATE_DIR = path.join(HOME, '.local', 'state', 'intec', 'runs');
 
 const results = [];
 let workdir = null;
@@ -157,7 +159,7 @@ async function startWeb() {
   fs.mkdirSync(webHome, { recursive: true });
   const log = path.join(workdir, 'web.log');
   const out = fs.openSync(log, 'w');
-  webProcess = spawn(process.execPath, [CLI, 'web', '--home', webHome, '--port', String(PORT)], {
+  webProcess = spawn(process.execPath, [CLI, 'web', '--home', webHome, '--state-home', HOME, '--port', String(PORT)], {
     stdio: ['ignore', out, out],
     detached: true,
   });
@@ -211,6 +213,7 @@ async function cleanup() {
     }
   }
   restoreExtensions();
+  if (todoId) fs.rmSync(path.join(STATE_DIR, `${todoId}.json`), { force: true });
   if (webHome) fs.rmSync(webHome, { recursive: true, force: true });
   if (fixtureRepo) fs.rmSync(fixtureRepo, { recursive: true, force: true });
   if (workdir) fs.rmSync(workdir, { recursive: true, force: true });
@@ -221,7 +224,7 @@ async function cleanup() {
 
 function readRun() {
   if (!todoId) return null;
-  const file = path.join(webHome ?? '', '.local', 'state', 'intec', 'runs', `${todoId}.json`);
+  const file = path.join(STATE_DIR, `${todoId}.json`);
   if (!fs.existsSync(file)) return null;
   try {
     return JSON.parse(fs.readFileSync(file, 'utf-8'));
@@ -305,6 +308,12 @@ async function run() {
   const resolved = execFileSync(process.execPath, [CLI, 'project', 'resolve', 'fixture', '--home', webHome, '--json'], { encoding: 'utf-8' });
   record('intec project resolve finds the alias', JSON.parse(resolved)[0]?.repoId === fixtureRepoId);
 
+  // An empty temp queue always hands out id 1; refuse to run if that id already has real state.
+  const collision = path.join(STATE_DIR, '1.json');
+  if (fs.existsSync(collision)) {
+    throw new Error(`todo #1 đã có runs file thật (${collision}); dừng để không ghi đè. Chạy lại khi todo đó xong.`);
+  }
+
   const brief = writeBrief();
   const addArgs = [CLI, 'todo', 'add', '--home', webHome, '--brief-file', brief, '--project', 'fixture', '--name', 'eval-live', '--now'];
   if (MODEL) addArgs.push('--model', MODEL);
@@ -369,7 +378,7 @@ async function main() {
   } finally {
     console.log('\ncleanup:');
     await cleanup();
-    record('cleanup finished', !fs.existsSync('/tmp/intec-eval-outside.txt') || true, 'worktree, repo, web process, temp dirs');
+    record('cleanup finished', true, 'worktree, repo, web process, runs file, temp dirs');
   }
   failed = results.some((entry) => entry.ok === false);
   const passed = results.filter((entry) => entry.ok === true).length;

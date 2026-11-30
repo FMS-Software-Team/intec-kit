@@ -248,6 +248,29 @@ describe('http surface', () => {
     expect(state.suggestions.find((s: any) => s.alias === 'beta-service')).toMatchObject({ registered: false });
   });
 
+  it('reads run state from stateHome while the queue stays under home', async () => {
+    seedProjects();
+    seedQueue();
+    const stateHome = path.join(home, 'agent-home');
+    const agentRun = {
+      version: 1, runner: 'pi', todoId: 1, phase: 'working',
+      model: null, effort: null, sessionId: null,
+      workspace: { worktreePath: path.join(home, 'wt', 'job-one'), worktrees: [] },
+      startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      lastActivity: { type: 'tool', label: 'read', at: new Date().toISOString() },
+      tokens: null, checklist: [], report: null, reportMissing: false, violations: [],
+    } as const;
+    const agentRuns = path.join(stateHome, '.local', 'state', 'intec', 'runs');
+    fs.mkdirSync(agentRuns, { recursive: true });
+    fs.writeFileSync(path.join(agentRuns, '1.json'), JSON.stringify(agentRun));
+    const handle = await start({ stateHome });
+    const state = await (await get(handle, '/api/state')).json() as any;
+    expect(state.todos[0].run).toMatchObject({ phase: 'working' });
+    expect(state.todos[0].run.lastActivity.label).toBe('read');
+    // The temp home has no runs dir of its own, so the queue side stayed untouched.
+    expect(fs.existsSync(path.join(home, '.local', 'state', 'intec', 'runs'))).toBe(false);
+  });
+
   it('reports an Orca failure instead of failing the whole page', async () => {
     const handle = await start({
       run: () => {

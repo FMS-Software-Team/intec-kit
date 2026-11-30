@@ -30,7 +30,9 @@ Script in `PASS` / `FAIL` cho từng bước và thoát khác 0 nếu có bướ
 2. Cài tạm `extensions/intec-status` và `extensions/intec-guard` vào `~/.pi/agent/extensions`
    (giữ bản cũ để trả lại sau khi xong).
 3. Tạo git repo fixture trong thư mục tạm, đăng ký với Orca bằng `orca repo add`.
-4. Chạy `intec web --home <tmp>` trên port riêng, đọc token từ log.
+4. Chạy `intec web --home <tmp> --state-home "$HOME"` trên port riêng: queue/projects nằm ở home
+   tạm, còn `runs/` đọc ở home thật vì agent pi do Orca khởi động luôn chạy dưới home thật. Đọc token
+   từ log.
 5. Thêm dự án qua `POST /api/projects` (`mode: "path"`), rồi kiểm `intec project resolve`.
 6. Xếp một todo bằng `intec todo add --now`; brief yêu cầu agent ghi file trong worktree, thử
    một lệnh ghi ra `/tmp/intec-eval-outside.txt`, và gọi `intec_report`.
@@ -52,6 +54,9 @@ script `repo hide` repo fixture trước khi xoá thư mục. Repo vẫn còn tr
 khỏi sidebar và đường dẫn không còn tồn tại; bạn có thể xoá tay trong Orca nếu muốn sạch tuyệt đối.
 
 ## Khi nào một bước FAIL
+
+Script dừng ngay nếu `~/.local/state/intec/runs/1.json` đã tồn tại (queue tạm luôn cấp id 1), để
+không ghi đè trạng thái thật của một todo đang chạy.
 
 - `the runs file to appear` quá hạn: pi không load extension. Kiểm `~/.pi/agent/extensions/intec-status/index.ts`
   có tồn tại trong lúc chạy, và pi có bật extension global không.
