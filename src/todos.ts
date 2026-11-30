@@ -38,20 +38,33 @@ export interface TodoItem {
   state: TodoState;
   createdAt: string;
   worktreePath: string | null;
+  /** Extra repo worktrees created for this todo; the guard may write in these too. */
+  worktrees?: string[];
   orcaSessionId: string | null;
   operationId: string | null;
   branch: string | null;
   error: string | null;
 }
 
+/** What `intec todo add` uses when a flag is absent; edited from `intec web` Settings. */
+export interface TodoDefaults {
+  agent: string;
+  model: string | null;
+  effort: string | null;
+}
+
 export interface TodoQueue {
   version: 1;
   maxParallel: number;
+  defaults?: TodoDefaults;
   items: TodoItem[];
 }
 
 export const DEFAULT_MAX_PARALLEL = 2;
 export const DEFAULT_AGENT = 'pi';
+/** Only pi runs todo work; the web UI shows this as a read-only runner badge. */
+export const ALLOWED_RUNNERS: readonly string[] = ['pi'];
+export const DEFAULT_DEFAULTS: TodoDefaults = { agent: DEFAULT_AGENT, model: null, effort: null };
 /** Prompt outcomes that prove the brief reached the agent. */
 export const DELIVERED_OUTCOMES = ['handed-to-terminal', 'journaled'];
 
@@ -96,6 +109,22 @@ function stringList(value: unknown, where: string): string[] {
   return value.map((v, i) => requiredString(v, `${where}[${i}]`));
 }
 
+function optionalStringList(value: unknown, where: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new Error(`${where} must be a list of paths`);
+  return value.map((v, i) => requiredString(v, `${where}[${i}]`));
+}
+
+function parseDefaults(raw: unknown, where: string): TodoDefaults {
+  if (raw === undefined || raw === null) return { ...DEFAULT_DEFAULTS };
+  const o = asRecord(raw, where);
+  const agent = o.agent === undefined ? DEFAULT_AGENT : requiredString(o.agent, `${where}.agent`);
+  if (!ALLOWED_RUNNERS.includes(agent)) {
+    throw new Error(`${where}.agent "${agent}" is not supported (expected: ${ALLOWED_RUNNERS.join(', ')})`);
+  }
+  return { agent, model: optionalString(o.model), effort: optionalString(o.effort) };
+}
+
 function parseItem(raw: unknown, where: string): TodoItem {
   const o = asRecord(raw, where);
   const id = o.id;
@@ -116,6 +145,7 @@ function parseItem(raw: unknown, where: string): TodoItem {
     state,
     createdAt: typeof o.createdAt === 'string' && o.createdAt ? o.createdAt : new Date(0).toISOString(),
     worktreePath: optionalString(o.worktreePath),
+    worktrees: optionalStringList(o.worktrees, `${where}.worktrees`),
     orcaSessionId: optionalString(o.orcaSessionId),
     operationId: optionalString(o.operationId),
     branch: optionalString(o.branch),
@@ -126,7 +156,9 @@ function parseItem(raw: unknown, where: string): TodoItem {
 /** Absent file = an empty queue with the default slot count. */
 export function loadTodos(home: string): TodoQueue {
   const file = todosPath(home);
-  if (!fs.existsSync(file)) return { version: 1, maxParallel: DEFAULT_MAX_PARALLEL, items: [] };
+  if (!fs.existsSync(file)) {
+    return { version: 1, maxParallel: DEFAULT_MAX_PARALLEL, defaults: { ...DEFAULT_DEFAULTS }, items: [] };
+  }
   const raw = asRecord(YAML.parse(fs.readFileSync(file, 'utf-8')), file);
   if (raw.version !== 1) throw new Error(`${file}: unsupported version ${String(raw.version)} (expected 1)`);
   const maxParallel = raw.maxParallel === undefined ? DEFAULT_MAX_PARALLEL : raw.maxParallel;
@@ -142,7 +174,8 @@ export function loadTodos(home: string): TodoQueue {
   }
   items.sort((a, b) => a.id - b.id);
   assertDependencies(items);
-  return { version: 1, maxParallel, items };
+  const defaults = parseDefaults(raw.defaults, `${file}: defaults`);
+  return { version: 1, maxParallel, defaults, items };
 }
 
 function serializeItem(item: TodoItem): Record<string, unknown> {
@@ -158,6 +191,7 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     state: item.state,
     createdAt: item.createdAt,
     worktreePath: item.worktreePath,
+    worktrees: item.worktrees ?? [],
     orcaSessionId: item.orcaSessionId,
     operationId: item.operationId,
     branch: item.branch,
@@ -170,7 +204,12 @@ export function saveTodos(home: string, queue: TodoQueue): string {
   const file = todosPath(home);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const text = YAML.stringify(
-    { version: queue.version, maxParallel: queue.maxParallel, items: queue.items.map(serializeItem) },
+    {
+      version: queue.version,
+      maxParallel: queue.maxParallel,
+      defaults: queue.defaults ?? DEFAULT_DEFAULTS,
+      items: queue.items.map(serializeItem),
+    },
     { lineWidth: 0 },
   );
   const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`;
@@ -286,11 +325,39 @@ export function defaultName(brief: string, id: number): string {
 export interface AddTodoInput {
   projects: string[];
   brief: string;
+  /** Absent fields fall back to the queue defaults, so the web Settings page drives both. */
   agent?: string;
   model?: string | null;
   effort?: string | null;
   name?: string | null;
   after?: number[];
+}
+
+/** Settings the web UI edits; every field is optional so a partial update keeps the rest. */
+export interface QueueSettings {
+  maxParallel?: number;
+  defaults?: Partial<TodoDefaults>;
+}
+
+export function updateQueueSettings(home: string, patch: QueueSettings): TodoQueue {
+  return withLock(home, () => {
+    const queue = loadTodos(home);
+    if (patch.maxParallel !== undefined) {
+      if (!Number.isInteger(patch.maxParallel) || patch.maxParallel < 1) {
+        throw new Error('maxParallel must be a positive integer');
+      }
+      queue.maxParallel = patch.maxParallel;
+    }
+    if (patch.defaults) {
+      const next: TodoDefaults = { ...(queue.defaults ?? DEFAULT_DEFAULTS), ...patch.defaults };
+      if (!ALLOWED_RUNNERS.includes(next.agent)) {
+        throw new Error(`runner "${next.agent}" is not supported (expected: ${ALLOWED_RUNNERS.join(', ')})`);
+      }
+      queue.defaults = next;
+    }
+    saveTodos(home, queue);
+    return queue;
+  });
 }
 
 export function addTodo(home: string, input: AddTodoInput): TodoItem {
@@ -309,19 +376,25 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
       throw new Error(`unknown project alias(es): ${unknown.join(', ')} (known: ${[...known].join(', ') || 'none'})`);
     }
     const queue = loadTodos(home);
+    const defaults = queue.defaults ?? DEFAULT_DEFAULTS;
+    const agent = input.agent?.trim() || defaults.agent;
+    if (!ALLOWED_RUNNERS.includes(agent)) {
+      throw new Error(`runner "${agent}" is not supported (expected: ${ALLOWED_RUNNERS.join(', ')})`);
+    }
     const id = nextId(queue.items);
     const item: TodoItem = {
       id,
       projects,
-      agent: (input.agent?.trim() || DEFAULT_AGENT),
-      model: input.model ?? null,
-      effort: input.effort ?? null,
+      agent,
+      model: input.model === undefined ? defaults.model : input.model,
+      effort: input.effort === undefined ? defaults.effort : input.effort,
       name: input.name?.trim() || defaultName(brief, id),
       brief,
       after: input.after ?? [],
       state: 'ready',
       createdAt: new Date().toISOString(),
       worktreePath: null,
+      worktrees: [],
       orcaSessionId: null,
       operationId: null,
       branch: null,
@@ -378,6 +451,7 @@ export function retryTodo(home: string, id: number): TodoItem {
     item.state = 'ready';
     item.error = null;
     item.worktreePath = null;
+    item.worktrees = [];
     item.orcaSessionId = null;
     item.operationId = null;
     item.branch = null;
@@ -611,6 +685,7 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
     args.push('--prompt', buildStartPrompt(item.brief, extras), '--json');
 
     const launched = createWorktree(ctx, args);
+    item.worktrees = extras.map((e) => e.path);
     item.worktreePath = launched.worktreePath;
     item.branch = launched.branch;
     item.orcaSessionId = launched.orcaSessionId;

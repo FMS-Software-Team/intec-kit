@@ -7,7 +7,7 @@ import { registryPath, type OrcaRun } from '../src/projects.js';
 import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
   findAgent, installTimer, isEligible, listAgents, loadTodos, parseWorktreeCreate, removeTimer, renderTimerUnits,
-  retryLaunchId, retryTodo, runQueue, saveTodos, todosPath, unblockTodo,
+  retryLaunchId, retryTodo, runQueue, saveTodos, todosPath, unblockTodo, updateQueueSettings,
   type AgentRow, type TodoItem, type TodoQueue,
 } from '../src/todos.js';
 
@@ -179,17 +179,76 @@ describe('add', () => {
     const item = addTodo(home, {
       projects: ['be', 'be'],
       brief: 'Objective: x',
-      agent: 'codex',
+      agent: 'pi',
       model: 'litellm/x',
       effort: 'high',
       name: 'custom',
       after: [],
     });
     expect(item.projects).toEqual(['be']);
-    expect(item.agent).toBe('codex');
+    expect(item.agent).toBe('pi');
     expect(item.name).toBe('custom');
     expect(item.model).toBe('litellm/x');
     expect(item.effort).toBe('high');
+  });
+
+  it('rejects a runner other than pi', () => {
+    expect(() => addTodo(home, { projects: ['be'], brief: 'Objective: x', agent: 'codex' }))
+      .toThrow(/not supported/);
+  });
+
+  it('falls back to the queue defaults when a flag is absent', () => {
+    saveTodos(home, {
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', model: 'litellm/default', effort: 'medium' },
+      items: [],
+    });
+    const item = addTodo(home, { projects: ['be'], brief: 'Objective: x' });
+    expect(item.model).toBe('litellm/default');
+    expect(item.effort).toBe('medium');
+    const explicit = addTodo(home, { projects: ['be'], brief: 'Objective: y', model: 'litellm/other' });
+    expect(explicit.model).toBe('litellm/other');
+    expect(explicit.effort).toBe('medium');
+  });
+
+  it('round-trips defaults and extra worktrees through todos.yaml', () => {
+    saveTodos(home, {
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', model: 'litellm/m', effort: 'high' },
+      items: [baseItem(1, { worktrees: ['/tmp/extra'] })],
+    });
+    const queue = loadTodos(home);
+    expect(queue.defaults).toEqual({ agent: 'pi', model: 'litellm/m', effort: 'high' });
+    expect(queue.items[0].worktrees).toEqual(['/tmp/extra']);
+  });
+
+  it('defaults a queue written before defaults existed', () => {
+    fs.mkdirSync(path.dirname(todosPath(home)), { recursive: true });
+    fs.writeFileSync(todosPath(home), YAML.stringify({ version: 1, maxParallel: 2, items: [] }));
+    expect(loadTodos(home).defaults).toEqual({ agent: 'pi', model: null, effort: null });
+    expect(loadTodos(home).items).toEqual([]);
+  });
+
+  it('rejects an unsupported runner in todos.yaml defaults', () => {
+    fs.mkdirSync(path.dirname(todosPath(home)), { recursive: true });
+    fs.writeFileSync(todosPath(home), YAML.stringify({
+      version: 1, maxParallel: 2, defaults: { agent: 'codex' }, items: [],
+    }));
+    expect(() => loadTodos(home)).toThrow(/not supported/);
+  });
+
+  it('updates settings without dropping items', () => {
+    seed([baseItem(1)]);
+    const queue = updateQueueSettings(home, { maxParallel: 4, defaults: { model: 'litellm/m' } });
+    expect(queue.maxParallel).toBe(4);
+    expect(queue.items).toHaveLength(1);
+    const reloaded = loadTodos(home);
+    expect(reloaded.maxParallel).toBe(4);
+    expect(reloaded.defaults?.model).toBe('litellm/m');
+    expect(reloaded.defaults?.agent).toBe('pi');
+    expect(() => updateQueueSettings(home, { maxParallel: 0 })).toThrow(/positive integer/);
   });
 
   it('numbers ids monotonically', () => {
@@ -470,7 +529,7 @@ describe('lock', () => {
     const orca = fakeOrca();
     const broken: OrcaRun = (_cmd, args) => {
       if (args[0] === 'repo') throw new Error('orca is down');
-      return orca.run(cmd, args);
+      return orca.run(_cmd, args);
     };
     expect(() => runQueue(home, { run: broken, cmd: 'orca-ide' })).toThrow(/orca is down/);
     expect(fs.existsSync(path.join(home, '.config', 'intec', 'todos.lock'))).toBe(false);
