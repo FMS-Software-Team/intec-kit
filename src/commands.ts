@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, execSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import type { AgentId } from './types.js';
-import { adapters, ALL_AGENTS, makeAdapter } from './agents.js';
+import { adapters, ALL_AGENTS } from './agents.js';
 import { csvFlag } from './args.js';
 import { loadManifest, saveManifest, destName } from './manifest.js';
 import { configPath, loadConfig } from './config.js';
@@ -19,6 +20,7 @@ import {
   retryTodo, runQueue, todosPath, unblockTodo,
   type TimerResult, type TodoItem,
 } from './todos.js';
+import { DEFAULT_PORT, startWebServer } from './dashboard/server.js';
 
 export interface Ctx {
   kitRoot: string;
@@ -66,12 +68,17 @@ function baseOpts(ctx: Ctx, flags: Record<string, string | boolean>): Omit<Apply
   };
 }
 
+function actionLabel(p: Planned, dryRun: boolean): string {
+  if (p.action === 'skip') return 'skip';
+  return dryRun ? `would-${p.action}` : p.action;
+}
+
 function printPlan(agent: string, plan: Planned[], dryRun: boolean): { applied: number; skipped: number } {
   const rows = plan.map((p) => [
     p.type,
     p.dest,
     p.status,
-    p.action === 'skip' ? 'skip' : (dryRun ? `would-${p.action}` : p.action),
+    actionLabel(p, dryRun),
     p.note ?? '',
   ]);
   console.log(`\n${agent}`);
@@ -92,12 +99,12 @@ export function init(ctx: Ctx): void {
     a.lockDir(ctx.home),
   ]);
   console.log(renderTable(['agent', 'status', 'root'], rows));
-  if (!fs.existsSync(file)) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ agents: {} }, null, 2) + '\n');
-    console.log(`\nwrote ${file} — edit to override dirs or disable agents`);
-  } else {
+  if (fs.existsSync(file)) {
     console.log(`\n${file} already exists`);
+  } else {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `${JSON.stringify({ agents: {} }, null, 2)}\n`);
+    console.log(`\nwrote ${file} — edit to override dirs or disable agents`);
   }
 }
 
@@ -145,7 +152,10 @@ export function install(ctx: Ctx, flags: Record<string, string | boolean>): void
 }
 
 export function update(ctx: Ctx, flags: Record<string, string | boolean>): void {
-  if (ctx.bundled) return updatePackage(ctx, flags);
+  if (ctx.bundled) {
+    updatePackage(ctx, flags);
+    return;
+  }
   if (flags['no-pull'] !== true && flags['dry-run'] !== true) {
     // Untracked files (e.g. local reports) cannot be lost by a fast-forward; git refuses on a clash itself.
     const dirty = execSync('git status --porcelain --untracked-files=no', { cwd: ctx.kitRoot, encoding: 'utf-8' }).trim();
@@ -248,7 +258,8 @@ export function newSkill(ctx: Ctx, flags: Record<string, string | boolean>, posi
   if (type !== 'skill' && type !== 'agent' && type !== 'rule') {
     throw new Error('intec new supports skill, agent, or rule; extensions require executable package sources');
   }
-  const dir = path.join(ctx.kitRoot, type === 'skill' ? 'skills' : type + 's', name);
+  const group = type === 'skill' ? 'skills' : `${type}s`;
+  const dir = path.join(ctx.kitRoot, group, name);
   if (flags['dry-run'] === true) {
     console.log(`dry run — would create ${dir} and register in kit.manifest.json`);
     return;
@@ -396,6 +407,7 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
   const item = addTodo(home, {
     projects: csvFlag(flags.project) ?? [],
     brief: readBriefFile(home, file),
+    // Absent flags stay undefined so the queue defaults from `intec web` Settings apply.
     agent: optionalFlag(flags, 'agent') ?? undefined,
     model: optionalFlag(flags, 'model'),
     effort: optionalFlag(flags, 'effort'),
@@ -527,4 +539,35 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
     default:
       throw new Error(TODO_USAGE);
   }
+}
+
+const WEB_USAGE = 'usage: intec web [--port <n>]';
+
+/**
+ * Serves the dashboard on loopback only. The frontend ships in dist/web, so the
+ * command never needs a dev server; Ctrl+C is the only way out.
+ */
+export async function web(home: string, flags: Record<string, string | boolean>): Promise<void> {
+  const raw = typeof flags.port === 'string' ? flags.port.trim() : '';
+  const port = raw === '' ? DEFAULT_PORT : Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`${WEB_USAGE}\n--port must be an integer between 1 and 65535, got "${raw}"`);
+  }
+  const webRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), 'web');
+  const server = await startWebServer({ home, port, webRoot, log: (line) => console.log(line) });
+  console.log(`intec web — ${home}`);
+  console.log(`  listening on 127.0.0.1:${server.port} only (no other host can reach it)`);
+  console.log(`  open: ${server.url}`);
+  console.log('  the URL carries this run\'s token; POST requests also need the page\'s Origin');
+  console.log('  Ctrl+C stops the server');
+  await new Promise<void>((resolve) => {
+    const stop = (): void => {
+      process.off('SIGINT', stop);
+      process.off('SIGTERM', stop);
+      console.log('\nstopping intec web');
+      void server.close().then(() => resolve());
+    };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+  });
 }
