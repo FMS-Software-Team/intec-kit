@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync, execSync } from 'node:child_process';
-import type { AgentId, ManifestResource } from './types.js';
+import { execSync } from 'node:child_process';
+import type { AgentId } from './types.js';
 import { adapters, ALL_AGENTS, makeAdapter } from './agents.js';
 import { csvFlag } from './args.js';
 import { loadManifest, saveManifest, destName } from './manifest.js';
@@ -111,22 +111,6 @@ export function install(ctx: Ctx, flags: Record<string, string | boolean>): void
   const opts = baseOpts(ctx, flags);
   const manifest = opts.manifest;
   const active = selectedAdapters(ctx, csvFlag(flags.agent));
-  const mailboxResource = (resource: ManifestResource): boolean =>
-    resource.path.startsWith('build/orca-mailbox/')
-    && (!opts.only || opts.only.has(destName(resource)))
-    && active.some((agent) => !resource.targets || resource.targets.includes(agent.id));
-  if (manifest.resources.some(mailboxResource)) {
-    if (!opts.dryRun) execFileSync('npm', ['run', 'build:mailbox'], { cwd: ctx.kitRoot, stdio: 'inherit' });
-    if (opts.dryRun) console.log('DRY RUN: would build mailbox assets; preview uses current assets and does not prove readiness');
-    for (const resource of manifest.resources) {
-      if (!mailboxResource(resource)) continue;
-      const entry = 'index.js';
-      if (!fs.statSync(path.join(ctx.kitRoot, resource.path, entry), { throwIfNoEntry: false })?.isFile()) {
-        if (!opts.dryRun) throw new Error(`mailbox assets missing for ${resource.path}; run npm run build:mailbox before installation`);
-        console.log(`DRY RUN: unbuilt mailbox asset ${resource.path}/${entry}`);
-      }
-    }
-  }
   console.log(`${manifest.name} v${manifest.version}${opts.dryRun ? ' — DRY RUN' : ''}`);
   let totalApplied = 0, totalPruned = 0, totalSkipped = 0;
   for (const a of active) {
