@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import net from 'node:net';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -35,7 +36,9 @@ const flag = (name, fallback) => {
 };
 const MODEL = flag('model', process.env.INTEC_EVAL_MODEL || '');
 const TIMEOUT_MS = Number(flag('timeout', process.env.INTEC_EVAL_TIMEOUT || '900')) * 1000;
-const PORT = Number(flag('port', process.env.INTEC_EVAL_PORT || '4319'));
+// 0 = ask the OS for a free port, so a stale dashboard from an earlier attempt cannot
+// block the run; pass --port to pin one.
+let PORT = Number(flag('port', process.env.INTEC_EVAL_PORT || '0'));
 // The agent pi runs under the real home, so its runs file lands there too.
 const STATE_DIR = path.join(HOME, '.local', 'state', 'intec', 'runs');
 // Orca has no `repo rm`, so the fixture is created once at a stable path and reused by
@@ -74,6 +77,17 @@ function orca(argv, options = {}) {
 
 function git(argv, cwd) {
   return execFileSync('git', argv, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address();
+      probe.close(() => resolve(port));
+    });
+  });
 }
 
 function sleep(ms) {
@@ -343,6 +357,7 @@ function writeBrief() {
 }
 
 async function run() {
+  if (!PORT) PORT = await findFreePort();
   console.log(`intec web live eval — port ${PORT}, timeout ${TIMEOUT_MS / 1000}s`);
   const missing = preflight();
   if (missing.length) {
