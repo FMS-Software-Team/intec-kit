@@ -6,10 +6,11 @@ import YAML from 'yaml';
 import { registryPath, type OrcaRun } from '../src/projects.js';
 import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
-  findAgent, installTimer, isEligible, listAgents, loadTodos, parseWorktreeCreate, removeTimer, renderTimerUnits,
-  retryLaunchId, retryTodo, runQueue, saveTodos, todosPath, unblockTodo,
-  type AgentRow, type TodoItem, type TodoQueue,
+  findAgent, installTimer, isEligible, listAgents, loadTodos, MISSING_MODEL_ERROR, parseWorktreeCreate,
+  removeTimer, renderTimerUnits, retryLaunchId, retryTodo, runQueue, saveTodos, todosPath, unblockTodo,
+  updateQueueSettings, type AgentRow, type TodoDefaults, type TodoItem, type TodoQueue,
 } from '../src/todos.js';
+import { todo as todoCommand } from '../src/commands.js';
 
 let home: string;
 let repoDir: string;
@@ -53,8 +54,12 @@ function baseItem(id: number, overrides: Partial<TodoItem> = {}): TodoItem {
   };
 }
 
-function seed(items: TodoItem[], maxParallel = 2): void {
-  saveTodos(home, { version: 1, maxParallel, items });
+function seed(
+  items: TodoItem[],
+  maxParallel = 2,
+  defaults: TodoDefaults = { agent: 'pi', model: 'litellm/default', effort: null },
+): void {
+  saveTodos(home, { version: 1, maxParallel, defaults, items });
 }
 
 const worktreeFor = (name: string): string => path.join(home, 'wt', name);
@@ -179,23 +184,92 @@ describe('add', () => {
     const item = addTodo(home, {
       projects: ['be', 'be'],
       brief: 'Objective: x',
-      agent: 'codex',
+      agent: 'pi',
       model: 'litellm/x',
       effort: 'high',
       name: 'custom',
       after: [],
     });
     expect(item.projects).toEqual(['be']);
-    expect(item.agent).toBe('codex');
+    expect(item.agent).toBe('pi');
     expect(item.name).toBe('custom');
     expect(item.model).toBe('litellm/x');
     expect(item.effort).toBe('high');
+  });
+
+  it('rejects a runner other than pi', () => {
+    expect(() => addTodo(home, { projects: ['be'], brief: 'Objective: x', agent: 'codex' }))
+      .toThrow(/not supported/);
+  });
+
+  it('falls back to the queue defaults when a flag is absent', () => {
+    saveTodos(home, {
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', model: 'litellm/default', effort: 'medium' },
+      items: [],
+    });
+    const item = addTodo(home, { projects: ['be'], brief: 'Objective: x' });
+    expect(item.model).toBe('litellm/default');
+    expect(item.effort).toBe('medium');
+    const explicit = addTodo(home, { projects: ['be'], brief: 'Objective: y', model: 'litellm/other' });
+    expect(explicit.model).toBe('litellm/other');
+    expect(explicit.effort).toBe('medium');
+  });
+
+  it('round-trips defaults and extra worktrees through todos.yaml', () => {
+    saveTodos(home, {
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', model: 'litellm/m', effort: 'high' },
+      items: [baseItem(1, { worktrees: ['/tmp/extra'] })],
+    });
+    const queue = loadTodos(home);
+    expect(queue.defaults).toEqual({ agent: 'pi', model: 'litellm/m', effort: 'high' });
+    expect(queue.items[0].worktrees).toEqual(['/tmp/extra']);
+  });
+
+  it('defaults a queue written before defaults existed', () => {
+    fs.mkdirSync(path.dirname(todosPath(home)), { recursive: true });
+    fs.writeFileSync(todosPath(home), YAML.stringify({ version: 1, maxParallel: 2, items: [] }));
+    expect(loadTodos(home).defaults).toEqual({ agent: 'pi', model: null, effort: null });
+    expect(loadTodos(home).items).toEqual([]);
+  });
+
+  it('rejects an unsupported runner in todos.yaml defaults', () => {
+    fs.mkdirSync(path.dirname(todosPath(home)), { recursive: true });
+    fs.writeFileSync(todosPath(home), YAML.stringify({
+      version: 1, maxParallel: 2, defaults: { agent: 'codex' }, items: [],
+    }));
+    expect(() => loadTodos(home)).toThrow(/not supported/);
+  });
+
+  it('updates settings without dropping items', () => {
+    seed([baseItem(1)]);
+    const queue = updateQueueSettings(home, { maxParallel: 4, defaults: { model: 'litellm/m' } });
+    expect(queue.maxParallel).toBe(4);
+    expect(queue.items).toHaveLength(1);
+    const reloaded = loadTodos(home);
+    expect(reloaded.maxParallel).toBe(4);
+    expect(reloaded.defaults?.model).toBe('litellm/m');
+    expect(reloaded.defaults?.agent).toBe('pi');
+    expect(() => updateQueueSettings(home, { maxParallel: 0 })).toThrow(/positive integer/);
   });
 
   it('numbers ids monotonically', () => {
     addTodo(home, { projects: ['be'], brief: 'Objective: one' });
     const second = addTodo(home, { projects: ['be'], brief: 'Objective: two' });
     expect(second.id).toBe(2);
+  });
+
+  it('CLI todo add inherits queue defaults when --model and --effort are omitted', () => {
+    updateQueueSettings(home, { defaults: { model: 'litellm/default-cli', effort: 'high' } });
+    const briefFile = path.join(home, 'brief.md');
+    fs.writeFileSync(briefFile, 'Objective: test cli inheritance\n');
+    todoCommand(home, { 'brief-file': briefFile, project: 'be' }, ['add']);
+    const item = loadTodos(home).items[0];
+    expect(item.model).toBe('litellm/default-cli');
+    expect(item.effort).toBe('high');
   });
 });
 
@@ -435,6 +509,44 @@ describe('dispatchNow', () => {
     expect(orca.creates()).toHaveLength(0);
     expect(stateOf(2)).toBe('ready');
   });
+
+  it('refuses to spawn in runQueue or dispatchNow when no model is configured', () => {
+    const orca = fakeOrca();
+    seed([baseItem(1)], 2, { agent: 'pi', model: null, effort: null });
+    const report = runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(report.dispatched).toEqual([]);
+    expect(orca.calls).toHaveLength(0);
+    expect(stateOf(1)).toBe('failed');
+    expect(loadTodos(home).items[0].error).toBe(MISSING_MODEL_ERROR);
+
+    addTodo(home, { projects: ['be'], brief: 'Objective: second' });
+    expect(() => dispatchNow(home, 2, { run: orca.run, cmd: 'orca-ide' })).toThrow(/Chưa cấu hình model/);
+    expect(orca.calls).toHaveLength(0);
+    expect(stateOf(2)).toBe('failed');
+  });
+
+  it('dispatches with queue defaults.model when item.model is null and passes --model to Orca', () => {
+    const orca = fakeOrca();
+    seed([baseItem(1, { model: null, effort: null })], 2, { agent: 'pi', model: 'litellm/from-settings', effort: 'high' });
+    const report = runQueue(home, { run: orca.run, cmd: 'orca-ide' });
+    expect(report.dispatched).toEqual([1]);
+    const args = orca.creates()[0];
+    expect(args.slice(args.indexOf('--model'), args.indexOf('--model') + 2)).toEqual(['--model', 'litellm/from-settings']);
+    expect(args.slice(args.indexOf('--effort'), args.indexOf('--effort') + 2)).toEqual(['--effort', 'high']);
+    expect(loadTodos(home).items[0].model).toBe('litellm/from-settings');
+  });
+
+  it('dispatches a retried todo after configuring defaults.model', () => {
+    const orca = fakeOrca();
+    seed([baseItem(1)], 2, { agent: 'pi', model: null, effort: null });
+    runQueue(home, { run: orca.run, cmd: 'orca-ide' });
+    expect(stateOf(1)).toBe('failed');
+    updateQueueSettings(home, { defaults: { model: 'litellm/recovered' } });
+    retryTodo(home, 1);
+    const report = runQueue(home, { run: orca.run, cmd: 'orca-ide' });
+    expect(report.dispatched).toEqual([1]);
+    expect(loadTodos(home).items[0].model).toBe('litellm/recovered');
+  });
 });
 
 describe('lock', () => {
@@ -470,7 +582,7 @@ describe('lock', () => {
     const orca = fakeOrca();
     const broken: OrcaRun = (_cmd, args) => {
       if (args[0] === 'repo') throw new Error('orca is down');
-      return orca.run(cmd, args);
+      return orca.run(_cmd, args);
     };
     expect(() => runQueue(home, { run: broken, cmd: 'orca-ide' })).toThrow(/orca is down/);
     expect(fs.existsSync(path.join(home, '.config', 'intec', 'todos.lock'))).toBe(false);

@@ -1,0 +1,319 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { findTodoForCwd, readQueue, type QueueDefaultsSnapshot, type QueueSnapshot, type TodoSnapshot } from './todos.js';
+
+/**
+ * intec-status: publishes what this pi session is doing into
+ * `~/.local/state/intec/runs/<todoId>.json` so `intec web` can show it.
+ *
+ * It never calls HTTP and never writes the queue. Outside a worktree that belongs to a
+ * running todo it is a silent no-op.
+ */
+
+// Minimal structural types: the extension runs under pi's jiti loader, where importing
+// pi's own type package from this repo would not resolve.
+type Handler = (event: any, ctx: any) => unknown;
+interface PiLike {
+  on(event: string, handler: Handler): void;
+  registerTool(definition: Record<string, unknown>): void;
+}
+
+export type RunPhase = 'starting' | 'working' | 'waiting' | 'done' | 'failed' | 'unreported';
+
+export interface ChecklistItem { key: string; subject: string; status: string }
+export interface Activity { type: string; label: string; at: string }
+
+export interface RunRecord {
+  version: 1;
+  runner: string;
+  todoId: number;
+  phase: RunPhase;
+  model: string | null;
+  effort: string | null;
+  configuredModel: string | null;
+  configuredEffort: string | null;
+  sessionId: string | null;
+  workspace: { worktreePath: string | null; worktrees: string[] };
+  startedAt: string;
+  updatedAt: string;
+  lastActivity: Activity | null;
+  tokens: { used: number; contextWindow: number } | null;
+  checklist: ChecklistItem[];
+  report: unknown;
+  reportMissing: boolean;
+  violations: unknown[];
+}
+
+export const THROTTLE_MS = 2000;
+export const QUEUE_RELATIVE = path.join('.config', 'intec', 'todos.yaml');
+
+export function stateHome(env: NodeJS.ProcessEnv = process.env): string {
+  return env.INTEC_HOME && env.INTEC_HOME.trim() ? env.INTEC_HOME.trim() : os.homedir();
+}
+
+export function runsDir(home: string): string {
+  return path.join(home, '.local', 'state', 'intec', 'runs');
+}
+
+export function runFile(home: string, todoId: number): string {
+  return path.join(runsDir(home), `${todoId}.json`);
+}
+
+export function queueFile(home: string): string {
+  return path.join(home, QUEUE_RELATIVE);
+}
+
+/** Newest `pi-todo-state` entry on the current branch; a missing checklist is not an error. */
+export function checklistFromEntries(entries: unknown[]): ChecklistItem[] {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i] as { customType?: unknown; data?: any; details?: any } | null;
+    if (!entry || entry.customType !== 'pi-todo-state') continue;
+    const state = entry.data ?? entry.details;
+    const tasks = Array.isArray(state?.tasks) ? state.tasks : null;
+    if (!tasks) continue;
+    return tasks.map((task: any) => ({
+      key: String(task?.key ?? ''),
+      subject: String(task?.subject ?? ''),
+      status: String(task?.status ?? 'pending'),
+    }));
+  }
+  return [];
+}
+
+/** Short one-line label for a tool call or an assistant reply. */
+export function activityLabel(type: string, detail: unknown): string {
+  const text = typeof detail === 'string' ? detail : '';
+  const flat = text.replace(/[\r\n\u2028\u2029]+/g, ' ').trim();
+  return flat.length > 120 ? `${flat.slice(0, 117)}…` : flat || type;
+}
+
+/** Flattens an assistant message body to text; image or tool parts are ignored. */
+export function assistantText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((part: any) => part?.type === 'text')
+    .map((part: any) => String(part.text ?? ''))
+    .join(' ');
+}
+
+export function modelLabel(model: unknown): string | null {
+  if (!model || typeof model !== 'object') return null;
+  const provider = (model as { provider?: unknown }).provider;
+  const id = (model as { id?: unknown }).id;
+  return typeof provider === 'string' && typeof id === 'string' && provider && id ? `${provider}/${id}` : null;
+}
+
+export function detectTodoContext(
+  queuePath: string,
+  cwd: string,
+): { todo: TodoSnapshot; defaults: QueueDefaultsSnapshot } | null {
+  const queue: QueueSnapshot | null = readQueue(queuePath);
+  if (!queue) return null;
+  const todo = findTodoForCwd(queue.items, cwd);
+  return todo ? { todo, defaults: queue.defaults } : null;
+}
+
+export function detectTodo(queuePath: string, cwd: string): TodoSnapshot | null {
+  return detectTodoContext(queuePath, cwd)?.todo ?? null;
+}
+
+export function blankRun(todo: TodoSnapshot, sessionId: string | null, now: string): RunRecord {
+  return {
+    version: 1,
+    runner: 'pi',
+    todoId: todo.id,
+    phase: 'starting',
+    model: todo.model,
+    effort: todo.effort,
+    configuredModel: todo.model,
+    configuredEffort: todo.effort,
+    sessionId,
+    workspace: {
+      worktreePath: todo.worktreePath,
+      worktrees: todo.worktrees,
+    },
+    startedAt: now,
+    updatedAt: now,
+    lastActivity: null,
+    tokens: null,
+    checklist: [],
+    report: null,
+    reportMissing: false,
+    violations: [],
+  };
+}
+
+const TERMINAL_PHASES: RunPhase[] = ['done', 'failed', 'unreported'];
+
+export function terminalPhase(phase: unknown): boolean {
+  return typeof phase === 'string' && TERMINAL_PHASES.includes(phase as RunPhase);
+}
+
+function previousViolations(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+/** Read-modify-write so the guard's report and violations survive a status update. */
+export function mergeRun(file: string, next: RunRecord): RunRecord {
+  let previous: Partial<RunRecord> = {};
+  if (fs.existsSync(file)) {
+    try {
+      previous = JSON.parse(fs.readFileSync(file, 'utf-8')) as Partial<RunRecord>;
+    } catch {
+      previous = {};
+    }
+  }
+  const merged: RunRecord = {
+    ...next,
+    startedAt: previous.startedAt ?? next.startedAt,
+    configuredModel: previous.configuredModel ?? next.configuredModel ?? null,
+    configuredEffort: previous.configuredEffort ?? next.configuredEffort ?? null,
+    report: next.report ?? (previous.report ?? null),
+    reportMissing: next.reportMissing || previous.reportMissing === true,
+    violations: next.violations.length ? next.violations : previousViolations(previous.violations),
+    // A terminal phase (report, missing report) is the guard's answer; a later tick must not
+    // downgrade it back to "working" just because the agent process is still alive.
+    phase: terminalPhase(previous.phase) ? (previous.phase as RunPhase) : next.phase,
+  };
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`;
+  fs.writeFileSync(tmp, `${JSON.stringify(merged, null, 2)}\n`);
+  fs.renameSync(tmp, file);
+  return merged;
+}
+
+export default function intecStatus(pi: PiLike): void {
+  let home = stateHome();
+  let match: TodoSnapshot | null = null;
+  let run: RunRecord | null = null;
+  let lastFlush = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  function resolve(ctx: any): boolean {
+    if (run) return true;
+    home = stateHome();
+    const found = detectTodoContext(queueFile(home), String(ctx?.cwd ?? process.cwd()));
+    if (!found) return false;
+    match = {
+      ...found.todo,
+      model: found.todo.model ?? found.defaults.model,
+      effort: found.todo.effort ?? found.defaults.effort,
+    };
+    const sessionId = typeof ctx?.sessionManager?.getSessionId === 'function'
+      ? ctx.sessionManager.getSessionId()
+      : null;
+    run = blankRun(match, typeof sessionId === 'string' ? sessionId : null, new Date().toISOString());
+    return true;
+  }
+
+  function flush(ctx: any, force = false): void {
+    if (!run) return;
+    const now = Date.now();
+    if (!force && now - lastFlush < THROTTLE_MS) {
+      if (timer === null) {
+        timer = setTimeout(() => {
+          timer = null;
+          flush(ctx, true);
+        }, THROTTLE_MS - (now - lastFlush));
+        if (typeof timer.unref === 'function') timer.unref();
+      }
+      return;
+    }
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    lastFlush = now;
+    run.model = modelLabel(ctx?.model) ?? run.model;
+    const effort = typeof ctx?.thinkingLevel === 'string' ? ctx.thinkingLevel : null;
+    run.effort = effort ?? run.effort;
+    const usage = typeof ctx?.getContextUsage === 'function' ? ctx.getContextUsage() : null;
+    if (usage && Number.isFinite(usage.tokens)) {
+      run.tokens = { used: Number(usage.tokens), contextWindow: Number(usage.contextWindow) || 0 };
+    }
+    const entries = typeof ctx?.sessionManager?.getBranch === 'function' ? ctx.sessionManager.getBranch() : null;
+    if (Array.isArray(entries)) run.checklist = checklistFromEntries(entries);
+    run.updatedAt = new Date().toISOString();
+    try {
+      run = mergeRun(runFile(home, run.todoId), run);
+    } catch {
+      // A read-only or vanished state dir must never break the agent turn.
+    }
+  }
+
+  function setPhase(phase: RunPhase, ctx: any, activity?: Activity): void {
+    if (!resolve(ctx) || !run) return;
+    run.phase = phase;
+    if (activity) run.lastActivity = activity;
+    flush(ctx, phase !== 'working');
+  }
+
+  pi.on('session_start', (event: any, ctx: any) => {
+    run = null;
+    match = null;
+    if (event?.reason === 'reload') return;
+    setPhase('starting', ctx, { type: 'state', label: 'session started', at: new Date().toISOString() });
+  });
+
+  pi.on('before_agent_start', (_event: any, ctx: any) => {
+    setPhase('working', ctx, { type: 'message', label: 'turn started', at: new Date().toISOString() });
+  });
+
+  pi.on('tool_execution_start', (event: any, ctx: any) => {
+    if (!resolve(ctx)) return;
+    setPhase('working', ctx, {
+      type: 'tool',
+      label: activityLabel(String(event?.toolName ?? 'tool'), event?.toolName),
+      at: new Date().toISOString(),
+    });
+  });
+
+  pi.on('message_end', (event: any, ctx: any) => {
+    if (event?.message?.role !== 'assistant') return;
+    const text = assistantText(event.message.content);
+    if (!text.trim()) return;
+    setPhase('working', ctx, { type: 'message', label: activityLabel('message', text), at: new Date().toISOString() });
+  });
+
+  pi.on('turn_end', (_event: any, ctx: any) => {
+    if (!resolve(ctx)) return;
+    flush(ctx);
+  });
+
+  pi.on('agent_end', (_event: any, ctx: any) => {
+    if (!resolve(ctx)) return;
+    flush(ctx, true);
+  });
+
+  pi.on('agent_settled', (_event: any, ctx: any) => {
+    if (!run) return;
+    if (run.phase === 'done' || run.phase === 'failed' || run.phase === 'unreported') {
+      flush(ctx, true);
+      return;
+    }
+    setPhase('waiting', ctx, { type: 'state', label: 'agent idle', at: new Date().toISOString() });
+  });
+
+  pi.on('session_shutdown', (_event: any, ctx: any) => {
+    if (!run) return;
+    flush(ctx, true);
+  });
+
+  pi.registerTool({
+    name: 'intec_run_status',
+    label: 'Intec Run Status',
+    description: 'Show which intec todo this pi session is publishing status for, and where.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    async execute(_id: string, _params: unknown, _signal: unknown, _onUpdate: unknown, ctx: any) {
+      if (!resolve(ctx)) {
+        return { content: [{ type: 'text', text: 'no running intec todo matches this workspace; nothing is published' }], details: {} };
+      }
+      flush(ctx, true);
+      const location = runFile(home, run!.todoId);
+      const text = `todo #${run!.todoId} (${match?.name ?? ''}) → ${location} — phase ${run!.phase}`;
+      return { content: [{ type: 'text', text }], details: { todoId: run!.todoId, file: location, phase: run!.phase } };
+    },
+  });
+}

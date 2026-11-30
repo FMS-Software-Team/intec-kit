@@ -17,13 +17,15 @@ Chốt yêu cầu với người dùng tới khi rõ ràng, rồi bàn giao tr�
 |---|---|---|
 | `<yêu cầu \| URL>` | bắt buộc | Ý tưởng, mô tả lỗi, ticket Jira/GitLab hoặc URL |
 | `--project` | suy từ yêu cầu | Alias dự án trong registry, nhiều alias cách bằng dấu phẩy; alias đầu là repo chính |
-| `--agent` | `pi` | Agent id, kiểm tra bằng `ORCA agent installed --json` |
-| `--model` | `litellm/opencode_go/deepseek-v4.1-flash` | Model của agent (Pi dùng dạng `provider/id`) |
-| `--effort` | `high` | Mức suy luận; luôn truyền kèm `--model` (Pi map sang `--thinking`) |
+| `--agent` | `defaults.agent` trong `~/.config/intec/todos.yaml` (chỉ `pi`) | Runner; không truyền thì lấy mặc định đã đặt ở `intec web` → Cài đặt |
+| `--model` | `defaults.model` trong `todos.yaml` | Model của agent (Pi dùng dạng `provider/id`); **bắt buộc** phải có ở `--model` hoặc `defaults.model`, chưa cấu hình thì queue không cho chạy |
+| `--effort` | `defaults.effort` trong `todos.yaml` | Mức suy luận; Pi map sang `--thinking` |
 | `--name` | slug kebab-case suy từ yêu cầu | Tên worktree và nhánh |
 | `--now` | tắt | Giao ngay mục vừa thêm, bỏ qua giới hạn slot (`intec todo add --now`) |
 
-Người dùng không truyền gì thì dùng mặc định, không hỏi lại.
+Người dùng không truyền gì thì dùng mặc định, không hỏi lại. Mặc định model/effort/agent nằm trong
+khối `defaults` của `~/.config/intec/todos.yaml` và được sửa ở `intec web` → Cài đặt; `intec todo add`
+tự áp dụng chúng khi brief không truyền cờ, nên **không** truyền cờ chỉ để lặp lại mặc định.
 
 ## Quy trình
 

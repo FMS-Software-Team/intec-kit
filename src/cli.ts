@@ -28,6 +28,7 @@ commands:
   todo run              one pass: fill free slots by dispatching queued work via Orca
   todo retry|cancel|approve|unblock <id>   move one todo to another state
   todo timer install|remove                systemd user timer running 'intec todo run' every 90s
+  web                   dashboard for projects, todos and running pi tasks (loopback only)
 
 options:
   --agent pi,omp,...    limit to these agents
@@ -46,9 +47,10 @@ options:
   --after 1,2           todo add: wait until these todos are approved
   --now                 todo add: dispatch immediately, ignoring maxParallel
   --all                 todo list: include approved and cancelled
+  --port <n>            web: listen port (default 4317; the command refuses to pick another)
 `;
 
-function main(): void {
+async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const { cmd, positional, flags } = parseArgs(argv);
   if (!cmd || cmd === 'help' || flags.help === true) {
@@ -61,6 +63,11 @@ function main(): void {
   if (cmd === 'project') return commands.project(home, flags, positional);
   if (cmd === 'todo') {
     commands.todo(home, flags, positional);
+    return;
+  }
+  // The dashboard is per-machine like `project`/`todo`; it only needs its built frontend.
+  if (cmd === 'web') {
+    await commands.web(home, flags);
     return;
   }
   const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -81,9 +88,7 @@ function main(): void {
   }
 }
 
-try {
-  main();
-} catch (e) {
+void main().catch((e: unknown) => {
   console.error(`intec: ${e instanceof Error ? e.message : String(e)}`);
   process.exit(1);
-}
+});

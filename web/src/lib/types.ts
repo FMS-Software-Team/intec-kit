@@ -1,0 +1,125 @@
+/** Mirror of the snapshot `intec web` serves; keep in step with src/web/server.ts. */
+
+export type TodoState =
+  | 'ready' | 'dispatching' | 'running' | 'done' | 'approved'
+  | 'failed' | 'blocked' | 'cancelled';
+
+export type RunPhase = 'starting' | 'working' | 'waiting' | 'done' | 'failed' | 'unreported';
+
+export interface ChecklistItem {
+  key: string;
+  subject: string;
+  status: 'pending' | 'in_progress' | 'completed';
+}
+
+export interface RunActivity {
+  type: string;
+  label: string;
+  at: string;
+}
+
+export interface RunReport {
+  status: 'done' | 'failed';
+  summary: string;
+  doneMeans: { item: string; ok: boolean }[];
+  reportedAt: string;
+}
+
+export interface RunViolation {
+  at: string;
+  tool: string;
+  path: string;
+  reason: string;
+}
+
+export interface RunState {
+  version: number;
+  runner: string;
+  todoId: number;
+  phase: RunPhase;
+  model: string | null;
+  effort: string | null;
+  configuredModel?: string | null;
+  configuredEffort?: string | null;
+  sessionId: string | null;
+  workspace: { worktreePath: string | null; worktrees: string[] };
+  startedAt: string;
+  updatedAt: string;
+  lastActivity: RunActivity | null;
+  tokens: { used: number; contextWindow: number } | null;
+  checklist: ChecklistItem[];
+  report: RunReport | null;
+  reportMissing: boolean;
+  violations: RunViolation[];
+}
+
+export interface TodoView {
+  id: number;
+  projects: string[];
+  agent: string;
+  model: string | null;
+  effort: string | null;
+  name: string;
+  brief: string;
+  after: number[];
+  state: TodoState;
+  createdAt: string;
+  worktreePath: string | null;
+  worktrees: string[];
+  orcaSessionId: string | null;
+  branch: string | null;
+  error: string | null;
+  run: RunState | null;
+  stale: boolean;
+  staleMinutes: number | null;
+  agentState: string | null;
+}
+
+export interface ProjectView {
+  name: string;
+  cwd: string;
+  role: string;
+  exists: boolean;
+  inOrca: boolean;
+  repoId: string | null;
+}
+
+export interface ProjectSuggestion {
+  repoId: string;
+  path: string;
+  displayName: string;
+  alias: string;
+  registered: boolean;
+  registryName: string | null;
+}
+
+export interface Snapshot {
+  generatedAt: string;
+  settings: {
+    maxParallel: number;
+    defaults: { agent: string; model: string | null; effort: string | null };
+    runner: string;
+    allowedRunners: string[];
+  };
+  projects: ProjectView[];
+  suggestions: ProjectSuggestion[];
+  todos: TodoView[];
+  brokenRuns: { file: string; error: string }[];
+  errors: { orca?: string; queue?: string };
+}
+
+export interface ModelInfo {
+  provider: string;
+  id: string;
+  ref: string;
+  context: string;
+  maxOut: string;
+  thinking: boolean;
+  images: boolean;
+}
+
+export interface ModelCache {
+  fetchedAt: string;
+  error: string | null;
+  models: ModelInfo[];
+}

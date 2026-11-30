@@ -19,9 +19,13 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
           registry-url: https://npm.pkg.github.com
           scope: '@fms-software-team'
       - run: npm ci
+      - run: npm --prefix web ci
       - name: Tag matches package version
         run: node scripts/kit-version.mjs check "$GITHUB_REF_NAME"
       - run: npm run build
