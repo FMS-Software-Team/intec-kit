@@ -13,13 +13,29 @@ export function expandHome(p: string, home: string): string {
   return p;
 }
 
-export function resolveKitRoot(startDir: string): string {
-  // Walk up until kit.manifest.json is found.
+export interface KitLocation {
+  root: string;
+  /** true when the kit comes from an installed package rather than a git checkout. */
+  bundled: boolean;
+}
+
+function findUp(startDir: string): string | null {
   let dir = path.resolve(startDir);
   for (;;) {
     if (fs.existsSync(path.join(dir, 'kit.manifest.json'))) return dir;
     const parent = path.dirname(dir);
-    if (parent === dir) throw new Error('kit.manifest.json not found (run inside the kit repo)');
+    if (parent === dir) return null;
     dir = parent;
   }
+}
+
+/**
+ * A kit checkout containing the working directory wins, so maintainers edit the
+ * repo they stand in; otherwise the kit shipped next to the CLI is used.
+ */
+export function locateKit(startDir: string, packageRoot: string): KitLocation {
+  const root = findUp(startDir)
+    ?? (fs.existsSync(path.join(packageRoot, 'kit.manifest.json')) ? packageRoot : null);
+  if (!root) throw new Error('kit.manifest.json not found (run inside the kit repo or reinstall the package)');
+  return { root, bundled: !fs.existsSync(path.join(root, '.git')) };
 }

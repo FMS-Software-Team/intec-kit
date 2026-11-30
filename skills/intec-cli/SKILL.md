@@ -7,10 +7,12 @@ description: "Sử dụng `intec` CLI (repo intec-kit) để đồng bộ skills
 
 # intec CLI — đồng bộ kit vào agent harnesses
 
-`intec` (Node/TS, repo `intec-kit`) đọc `kit.manifest.json` ở root repo và copy
+`intec` (Node/TS, repo `intec-kit`, package `@fms-software-team/intec-kit` trên GitHub Packages) đọc `kit.manifest.json` và copy
 resource vào thư mục của từng harness, kèm `.intec-lock.json` ghi hash. Chạy qua
 `node dist/cli.js <cmd>` trong repo, hoặc `intec <cmd>` nếu đã `npm link` /
-cài global.
+cài global. Kit được tìm theo thứ tự: checkout chứa thư mục hiện tại, rồi kit đi kèm
+package (`intec list` in ra nguồn). Ở chế độ package, `update`/`new`/`remove` bị từ
+chối; cập nhật bằng `npm update -g @fms-software-team/intec-kit && intec install`.
 
 ## Khi dùng
 
@@ -49,7 +51,7 @@ Flags: `--agent pi,omp,codex,claude` · `--skill a,b` · `--dry-run` · `--force
 | codex | `~/.codex/skills` | — (skip, TOML-registered) | — (skip) |
 | claude | `~/.claude/skills` | `~/.claude/agents` | — (skip) |
 
-Override qua `intec.config.json`: `{ "agents": { "pi": { "dirs": {"skill": "x"}, "enabled": false } } }`.
+Override qua `intec.config.json` (checkout) hoặc `~/.config/intec/config.json` (package): `{ "agents": { "pi": { "dirs": {"skill": "x"}, "enabled": false } } }`.
 Harness không có trên máy → skip êm, không lỗi.
 
 ## Manifest

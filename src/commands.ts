@@ -5,7 +5,7 @@ import type { AgentId } from './types.js';
 import { adapters, ALL_AGENTS, makeAdapter } from './agents.js';
 import { csvFlag } from './args.js';
 import { loadManifest, saveManifest, destName } from './manifest.js';
-import { loadConfig } from './config.js';
+import { configPath, loadConfig } from './config.js';
 import { planAgent, applyPlan, type ApplyOptions, type Planned } from './sync.js';
 import { renderTable } from './table.js';
 import { LOCKFILE_NAME } from './lockfile.js';
@@ -18,10 +18,22 @@ import { expandHome } from './paths.js';
 export interface Ctx {
   kitRoot: string;
   home: string;
+  bundled: boolean;
 }
 
+const PACKAGE_NAME = '@fms-software-team/intec-kit';
+
+/** Commands that rewrite the kit itself only make sense in a git checkout. */
+function requireCheckout(ctx: Ctx, cmd: string): void {
+  if (ctx.bundled) {
+    throw new Error(`${cmd} edits the kit and needs a git checkout of intec-kit; this kit comes from the installed package at ${ctx.kitRoot}`);
+  }
+}
+
+const cfgFile = (ctx: Ctx) => configPath(ctx.kitRoot, ctx.bundled, ctx.home);
+
 function selectedAdapters(ctx: Ctx, agentFlag?: string[]) {
-  const config = loadConfig(ctx.kitRoot);
+  const config = loadConfig(cfgFile(ctx));
   const all = adapters(config.agents);
   const list = agentFlag
     ? all.filter((a) => agentFlag.includes(a.id))
@@ -66,7 +78,8 @@ function printPlan(agent: string, plan: Planned[], dryRun: boolean): { applied: 
 }
 
 export function init(ctx: Ctx): void {
-  const config = loadConfig(ctx.kitRoot);
+  const file = cfgFile(ctx);
+  const config = loadConfig(file);
   const all = adapters(config.agents);
   const rows = all.map((a) => [
     a.id,
@@ -74,18 +87,18 @@ export function init(ctx: Ctx): void {
     a.lockDir(ctx.home),
   ]);
   console.log(renderTable(['agent', 'status', 'root'], rows));
-  const cfgFile = path.join(ctx.kitRoot, 'intec.config.json');
-  if (!fs.existsSync(cfgFile)) {
-    fs.writeFileSync(cfgFile, JSON.stringify({ agents: {} }, null, 2) + '\n');
-    console.log(`\nwrote ${cfgFile} — edit to override dirs or disable agents`);
+  if (!fs.existsSync(file)) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ agents: {} }, null, 2) + '\n');
+    console.log(`\nwrote ${file} — edit to override dirs or disable agents`);
   } else {
-    console.log(`\n${cfgFile} already exists`);
+    console.log(`\n${file} already exists`);
   }
 }
 
 export function list(ctx: Ctx): void {
   const m = loadManifest(ctx.kitRoot);
-  console.log(`${m.name} v${m.version} — ${m.resources.length} resources`);
+  console.log(`${m.name} v${m.version} — ${m.resources.length} resources (${ctx.bundled ? 'package' : 'checkout'}: ${ctx.kitRoot})`);
   const rows = m.resources.map((r) => [
     r.type,
     r.path,
@@ -127,6 +140,9 @@ export function install(ctx: Ctx, flags: Record<string, string | boolean>): void
 }
 
 export function update(ctx: Ctx, flags: Record<string, string | boolean>): void {
+  if (ctx.bundled) {
+    throw new Error(`this kit comes from the installed package; run "npm update -g ${PACKAGE_NAME}" then "intec install"`);
+  }
   if (flags['no-pull'] !== true && flags['dry-run'] !== true) {
     const dirty = execSync('git status --porcelain', { cwd: ctx.kitRoot, encoding: 'utf-8' }).trim();
     if (dirty) {
@@ -141,6 +157,7 @@ export function update(ctx: Ctx, flags: Record<string, string | boolean>): void 
 export function remove(ctx: Ctx, flags: Record<string, string | boolean>, positional: string[]): void {
   const name = positional[0];
   if (!name) throw new Error('usage: intec remove <name>');
+  requireCheckout(ctx, 'remove');
   if (flags.agent !== undefined) throw new Error('remove changes the global manifest; --agent is not supported');
   const manifest = loadManifest(ctx.kitRoot);
   const removed = manifest.resources.filter((r) => destName(r) === name || r.path === name);
@@ -191,6 +208,7 @@ export function newSkill(ctx: Ctx, flags: Record<string, string | boolean>, posi
   if (!name || !/^[a-z0-9][a-z0-9-]*$/.test(name)) {
     throw new Error('usage: intec new <name>  (lowercase-kebab)');
   }
+  requireCheckout(ctx, 'new');
   const type = typeof flags.type === 'string' ? flags.type : 'skill';
   if (type !== 'skill' && type !== 'agent' && type !== 'rule') {
     throw new Error('intec new supports skill, agent, or rule; extensions require executable package sources');

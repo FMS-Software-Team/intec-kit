@@ -3,7 +3,31 @@
 CLI đồng bộ bộ kit (skills / agents / rules) từ repo này vào các agent harness:
 **pi, omp, codex, claude code** — theo cơ chế copy + `.intec-lock.json` hash tracking.
 
-## Cài đặt
+## Cài đặt cho người dùng (GitHub Packages)
+
+Package `@fms-software-team/intec-kit` nằm trên GitHub Packages (private, thuộc org). Gói chứa cả CLI lẫn toàn bộ skills và manifest, nên không cần clone repo.
+
+Cấu hình một lần (cần quyền đọc repo và token có scope `read:packages`):
+
+```bash
+gh auth refresh -s read:packages
+npm config set @fms-software-team:registry https://npm.pkg.github.com
+npm config set //npm.pkg.github.com/:_authToken "$(gh auth token)"
+```
+
+Cài và dùng:
+
+```bash
+npm install -g @fms-software-team/intec-kit
+intec init        # ghi ~/.config/intec/config.json
+intec install     # copy skills vào các harness có trên máy
+```
+
+Cập nhật: `npm update -g @fms-software-team/intec-kit && intec install`. Ngoài checkout, `intec update`, `new` và `remove` bị từ chối vì chúng sửa kit; config per-máy đọc từ `~/.config/intec/config.json` thay cho `intec.config.json`.
+
+CLI tìm kit theo thứ tự: checkout chứa thư mục hiện tại, rồi tới thư mục package của chính CLI. `intec list` in ra đang dùng `checkout` hay `package`.
+
+## Cài đặt cho maintainer (checkout)
 
 ```bash
 npm install        # dev deps
@@ -67,8 +91,8 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 
 ## CI và phát hành
 
-- `.github/workflows/ci.yml` chạy khi push `dev`/`main` và mỗi PR, trên Node 20 và 22. Workflow kiểm version đồng nhất, build, test, smoke test `intec help|list|project list` rồi `npm pack --dry-run`.
-- `.github/workflows/release.yml` chạy khi push tag `vX.Y.Z`. Tag phải khớp version trong `package.json`, `package-lock.json` và `kit.manifest.json`; sau đó build, test, `npm pack` và tạo GitHub Release kèm file `intec-kit-X.Y.Z.tgz` cùng release note sinh từ commit. Tag có `-` (vd `v0.4.0-rc.1`) thành prerelease.
+- `.github/workflows/ci.yml` chạy khi push `dev`/`main` và mỗi PR, trên Node 20 và 22. Workflow kiểm version đồng nhất, build, test, smoke test `intec help|list|project list`, rồi `npm pack` và cài gói vào prefix tạm để chạy `intec list|status` ở ngoài checkout.
+- `.github/workflows/release.yml` chạy khi push tag `vX.Y.Z`. Tag phải khớp version trong `package.json`, `package-lock.json` và `kit.manifest.json`; sau đó build, test, `npm publish` lên GitHub Packages và tạo GitHub Release kèm file `fms-software-team-intec-kit-X.Y.Z.tgz` cùng release note sinh từ commit. Tag có `-` (vd `v0.5.0-rc.1`) publish với dist-tag `next` và thành prerelease.
 
 Bump version trên `dev` (tree phải sạch):
 
@@ -79,16 +103,9 @@ git push --follow-tags     # đẩy commit "chore(release): vX.Y.Z" + tag, kích
 
 `npm version` tự đồng bộ `kit.manifest.json` qua `scripts/kit-version.mjs`. Kiểm tay: `npm run version:check`.
 
-Cài CLI từ release (repo private, cần `gh auth`):
+Không dùng được registry thì cài từ tarball của release: `gh release download vX.Y.Z -R FMS-Software-Team/intec-kit -p '*.tgz'` rồi `npm install -g ./fms-software-team-intec-kit-X.Y.Z.tgz`.
 
-```bash
-gh release download vX.Y.Z -R FMS-Software-Team/intec-kit -p 'intec-kit-*.tgz'
-npm install -g ./intec-kit-X.Y.Z.tgz
-```
-
-Gói chỉ chứa CLI; các lệnh đồng bộ kit (`install`, `status`...) vẫn cần chạy trong checkout của repo.
-
-## Override per-máy — `intec.config.json`
+## Override per-máy — `intec.config.json` (checkout) / `~/.config/intec/config.json` (package)
 
 ```json
 {

@@ -35,5 +35,10 @@ jobs:
           node dist/cli.js help
           node dist/cli.js list
           node dist/cli.js project list --home "$RUNNER_TEMP"
-      - name: Package contents
-        run: npm pack --dry-run
+      - name: Install packed CLI outside the checkout
+        run: |
+          npm pack --pack-destination "$RUNNER_TEMP"
+          npm install -g --prefix "$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/fms-software-team-intec-kit-*.tgz
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/prefix/bin/intec" list
+          "$RUNNER_TEMP/prefix/bin/intec" status --home "$RUNNER_TEMP/home"

@@ -10,9 +10,16 @@ export interface IntecConfig {
 
 const TYPES: ResourceType[] = ['skill', 'agent', 'rule', 'extension'];
 
-/** intec.config.json lives in the kit repo; absent file = defaults. */
-export function loadConfig(kitRoot: string): IntecConfig {
-  const file = path.join(kitRoot, 'intec.config.json');
+/**
+ * A kit checkout keeps its config in intec.config.json; an installed package must not
+ * be edited in place, so it reads ~/.config/intec/config.json instead.
+ */
+export function configPath(kitRoot: string, bundled: boolean, home: string): string {
+  return bundled ? path.join(home, '.config', 'intec', 'config.json') : path.join(kitRoot, 'intec.config.json');
+}
+
+/** Absent file = defaults. */
+export function loadConfig(file: string): IntecConfig {
   if (!fs.existsSync(file)) return { agents: {} };
   const raw: unknown = JSON.parse(fs.readFileSync(file, 'utf-8'));
   if (!raw || typeof raw !== 'object') throw new Error(`${file}: must be an object`);

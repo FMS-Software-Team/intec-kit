@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import os from 'node:os';
 import { parseArgs } from './args.js';
-import { resolveKitRoot } from './paths.js';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { locateKit } from './paths.js';
 import * as commands from './commands.js';
 
 const USAGE = `intec — sync the intec-kit into agent harnesses
@@ -42,7 +44,9 @@ function main(): void {
 
   const home = typeof flags.home === 'string' ? flags.home : os.homedir();
   if (cmd === 'project') return commands.project(home, flags, positional);
-  const ctx = { kitRoot: resolveKitRoot(process.cwd()), home };
+  const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const kit = locateKit(process.cwd(), packageRoot);
+  const ctx = { kitRoot: kit.root, bundled: kit.bundled, home };
 
   switch (cmd) {
     case 'init': return commands.init(ctx);
