@@ -670,28 +670,29 @@ function printServicePlan(plan: ServicePlan, dryRun: boolean, removed = false): 
 async function startViaService(home: string, port: number, host: string, log: Log): Promise<void> {
   const plan = servicePlan(serviceContextFor(home, port, host));
   runServiceCommand(plan.start[0]);
-  const state = await waitForState(home, START_TIMEOUT_MS, log, port, host);
-  if (!state) {
-    throw new Error(`service đã start nhưng /healthz chưa trả 200; xem \`intec web logs\`${plan.platform === 'linux' ? ' hoặc journalctl --user -u intec-web' : ''}`);
+  const waited = await waitForState(home, START_TIMEOUT_MS, port, host);
+  if (!waited.healthy) {
+    throw new Error(`service đã start nhưng /healthz chưa trả 200 sau ${START_TIMEOUT_MS}ms; xem \`intec web logs\`${plan.platform === 'linux' ? ' hoặc journalctl --user -u intec-web' : ''}`);
   }
-  log(`intec web đã chạy qua ${plan.kind}: pid ${state.pid} — http://${displayHost(state.host)}:${state.port}/`);
+  const where = waited.state ? `${displayHost(waited.state.host)}:${waited.state.port}` : `${displayHost(host)}:${port}`;
+  log(`intec web đã chạy qua ${plan.kind}: ${waited.state ? `pid ${waited.state.pid} — ` : ''}http://${where}/`);
 }
 
-async function waitForState(home: string, timeoutMs: number, log: Log, port: number, host: string): Promise<WebState | null> {
+interface ServiceWait {
+  /** Set when the health reply came from the recorded pid. */
+  state: WebState | null;
+  healthy: boolean;
+}
+
+async function waitForState(home: string, timeoutMs: number, port: number, host: string): Promise<ServiceWait> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const state = readWebState(home);
-    if (state && pidAlive(state.pid)) {
-      const health = await fetchHealth(state.port, state.host);
-      if (health.ok) return state;
-    } else {
-      const health = await fetchHealth(port, host);
-      if (health.ok) return readWebState(home);
+    if (state && pidAlive(state.pid) && (await fetchHealth(state.port, state.host)).ok) {
+      return { state, healthy: true };
     }
-    if (Date.now() >= deadline) {
-      log(`chưa thấy /healthz trả 200 sau ${timeoutMs}ms`);
-      return null;
-    }
+    if ((await fetchHealth(port, host)).ok) return { state: readWebState(home), healthy: true };
+    if (Date.now() >= deadline) return { state, healthy: false };
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
 }
@@ -787,7 +788,8 @@ async function webService(home: string, flags: Record<string, string | boolean>,
     printServicePlan(result.plan, dryRun);
     if (!dryRun) {
       console.log(`đã ghi ${result.artifacts.map((artifact) => artifact.path).join(', ')}`);
-      console.log(result.activated ? `đã bật service ${result.plan.kind} (${result.plan.label})` : 'chưa bật service (xem lưu ý ở trên)');
+      if (result.activated) console.log(`đã bật service ${result.plan.kind} (${result.plan.label})`);
+      else console.log(`chưa bật service: ${result.skipped ?? 'không rõ lý do'}`);
     }
     return;
   }

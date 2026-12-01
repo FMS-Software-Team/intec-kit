@@ -11,6 +11,7 @@ import {
 } from '../src/dashboard/server.js';
 import { SESSION_COOKIE, issueSession, setPassword } from '../src/dashboard/auth.js';
 import { CONTROL_HEADER, CONTROL_SHUTDOWN_PATH, readWebState } from '../src/dashboard/daemon.js';
+import { sameControlKey } from '../src/dashboard/server.js';
 import { loadModels, parseModelList, modelsCachePath } from '../src/dashboard/models.js';
 import { addProjectFromPath, aliasFromPath, orcaSuggestions, uniqueAlias } from '../src/dashboard/projects-api.js';
 import type { OrcaRepo, OrcaRun } from '../src/projects.js';
@@ -249,6 +250,13 @@ describe('http surface', () => {
     expect(await ok.text()).toContain('dashboard');
   });
 
+  it('compares the control key without leaking its length or prefix', () => {
+    expect(sameControlKey('abc', 'abc')).toBe(true);
+    expect(sameControlKey('abc', 'abcd')).toBe(false);
+    expect(sameControlKey('', '')).toBe(false);
+    expect(sameControlKey('abd', 'abc')).toBe(false);
+  });
+
   it('serves /healthz without a session and records itself in the state file', async () => {
     const handle = await start();
     const res = await fetch(`http://127.0.0.1:${handle.port}/healthz`);
@@ -300,6 +308,18 @@ describe('http surface', () => {
     // A session in the URL is no longer a thing; only the cookie counts.
     const withQuery = await fetch(`http://127.0.0.1:${handle.port}/api/state?token=${PASSWORD}`);
     expect(withQuery.status).toBe(401);
+  });
+
+  it('refuses a login POST from a foreign origin', async () => {
+    const handle = await start();
+    const res = await fetch(`http://127.0.0.1:${handle.port}/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://evil.example' },
+      body: new URLSearchParams({ password: PASSWORD }).toString(),
+      redirect: 'manual',
+    });
+    expect(res.status).toBe(403);
+    expect(res.headers.get('set-cookie')).toBeNull();
   });
 
   it('rate-limits five bad logins per minute from one address', async () => {

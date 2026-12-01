@@ -199,6 +199,13 @@ describe('install and uninstall', () => {
     expect(fs.existsSync(path.join(home, '.config', 'systemd', 'user', LINUX_UNIT))).toBe(false);
   });
 
+  it('records why activation was skipped so the CLI can print it', () => {
+    const result = installService({ context: ctx, platform: 'linux', run: () => {} });
+    expect(result.activated).toBe(false);
+    expect(result.skipped).toContain('--home khác');
+    expect(result.skipped).toContain(ctx.home);
+  });
+
   it('writes the Windows task file as UTF-16 with a BOM', () => {
     installService({ context: ctx, platform: 'win32', run: () => {} });
     const file = serviceArtifactPath(home, 'win32');

@@ -22,6 +22,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.extensions.json && npm run build:bridge && npm run build:web && npm run build:verify",
+    "pretest": "npm run build",
     "test": "vitest run",
     "intec": "node dist/cli.js",
     "build:bridge": "tsc -p packages/mausbot-orca/tsconfig.json",

@@ -624,6 +624,12 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
       res.writeHead(405, { allow: 'GET, POST', 'content-type': 'text/plain; charset=utf-8' }).end('method not allowed');
       return;
     }
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    if (!originAllowedIn(allowed, origin)) {
+      // A login POST is a state change; a foreign origin must not pick the session.
+      sendLoginPage(res, 403, { passwordSet: config !== null, error: 'origin không phải dashboard này' });
+      return;
+    }
     if (!config) {
       sendLoginPage(res, 503, { passwordSet: false });
       return;

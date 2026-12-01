@@ -76,7 +76,7 @@ jobs:
         run: |
           home="$RUNNER_TEMP/intec-home"
           base="http://127.0.0.1:4399"
-          printf '%s\n' "ci-password-123" \
+          printf '%s\n' "intec-ci-password-0123456789" \
             | node dist/cli.js web passwd --home "$home" --password-stdin
           node dist/cli.js web start --home "$home" --port 4399
           node dist/cli.js web status --home "$home"

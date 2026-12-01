@@ -103,6 +103,14 @@ describe('session tokens', () => {
     expect(expiredCookie()).toContain('Max-Age=0');
   });
 
+  it('rejects a session whose signature length differs without throwing', () => {
+    const token = issueSession('secret');
+    const [header, payload] = token.split('.');
+    expect(verifySession('secret', `${header}.${payload}`)).toBe(false);
+    expect(verifySession('secret', `${header}.${payload}.`)).toBe(false);
+    expect(verifySession('', token)).toBe(false);
+  });
+
   it('parses a Cookie header with several cookies', () => {
     expect(parseCookies(`${SESSION_COOKIE}=abc.def; theme=dark`)).toEqual({ [SESSION_COOKIE]: 'abc.def', theme: 'dark' });
     expect(parseCookies(undefined)).toEqual({});
