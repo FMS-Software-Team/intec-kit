@@ -7,8 +7,8 @@ import { registryPath, type OrcaRun } from '../src/projects.js';
 import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
   findAgent, isEligible, listAgents, loadTodos, MISSING_MODEL_ERROR, parseWorktreeCreate,
-  retryLaunchId, retryTodo, runQueue, saveTodos, todosPath, unblockTodo,
-  updateQueueSettings, type AgentRow, type TodoDefaults, type TodoItem, type TodoQueue,
+  reconcileQueue, retryLaunchId, retryTodo, runQueue, saveTodos, todosPath, unblockTodo,
+  updateQueueSettings, waitForTodos, type AgentRow, type TodoDefaults, type TodoItem, type TodoQueue,
 } from '../src/todos.js';
 import { todo as todoCommand } from '../src/commands.js';
 
@@ -546,6 +546,125 @@ describe('dispatchNow', () => {
     const report = runQueue(home, { run: orca.run, cmd: 'orca-ide' });
     expect(report.dispatched).toEqual([1]);
     expect(loadTodos(home).items[0].model).toBe('litellm/recovered');
+  });
+});
+
+
+describe('wait', () => {
+  function clock() {
+    let t = 0;
+    const sleeps: number[] = [];
+    return {
+      now: () => t,
+      sleep: async (ms: number) => { sleeps.push(ms); t += ms; },
+      sleeps,
+    };
+  }
+
+  it('syncs a running todo with Orca until its agent is done, without dispatching', async () => {
+    const agents: AgentRow[] = [{ worktreeId: `repo-be::${worktreeFor('job-1')}`, state: 'working' }];
+    const orca = fakeOrca({ agents });
+    seed([baseItem(1, { state: 'running', worktreePath: worktreeFor('job-1') }), baseItem(2)]);
+    const c = clock();
+    const changes: string[] = [];
+    const result = await waitForTodos(home, [1], {
+      run: orca.run, cmd: 'orca-ide', now: c.now, intervalMs: 5_000,
+      sleep: async (ms) => { await c.sleep(ms); agents[0].state = 'done'; },
+      onChange: (item, prev) => changes.push(`${prev ?? '-'}>${item.state}`),
+    });
+    expect(result.outcome).toBe('done');
+    expect(changes).toEqual(['->running', 'running>done']);
+    expect(c.sleeps).toEqual([5_000]);
+    expect(stateOf(1)).toBe('done');
+    expect(stateOf(2)).toBe('ready');
+    expect(orca.creates()).toHaveLength(0);
+  });
+
+  it('needs every id done or approved, and stops at the first failed one', async () => {
+    const orca = fakeOrca();
+    seed([baseItem(1, { state: 'approved' }), baseItem(2, { state: 'done' })]);
+    expect((await waitForTodos(home, [1, 2, 2], { run: orca.run, cmd: 'orca-ide' })).outcome).toBe('done');
+
+    seed([baseItem(1, { state: 'failed', error: 'boom' }), baseItem(2, { state: 'running', worktreePath: worktreeFor('x') })]);
+    const agents: AgentRow[] = [{ worktreeId: `repo-be::${worktreeFor('x')}`, state: 'working' }];
+    const failed = await waitForTodos(home, [1, 2], { run: fakeOrca({ agents }).run, cmd: 'orca-ide' });
+    expect(failed.outcome).toBe('failed');
+    expect(failed.items.map((i) => i.state)).toEqual(['failed', 'running']);
+  });
+
+  it('reports a dependent of a failed todo as failed, since it is blocked', async () => {
+    const orca = fakeOrca();
+    seed([baseItem(1, { state: 'failed' }), baseItem(2, { after: [1] })]);
+    const result = await waitForTodos(home, [2], { run: orca.run, cmd: 'orca-ide' });
+    expect(result.outcome).toBe('failed');
+    expect(result.items[0].state).toBe('blocked');
+  });
+
+  it('times out on a todo that nobody dispatches, sleeping no longer than the deadline', async () => {
+    const orca = fakeOrca();
+    seed([baseItem(1)]);
+    const c = clock();
+    const result = await waitForTodos(home, [1], {
+      run: orca.run, cmd: 'orca-ide', now: c.now, sleep: c.sleep, timeoutMs: 12_000, intervalMs: 5_000,
+    });
+    expect(result.outcome).toBe('timeout');
+    expect(c.sleeps).toEqual([5_000, 5_000, 2_000]);
+    expect(orca.creates()).toHaveLength(0);
+    expect(stateOf(1)).toBe('ready');
+  });
+
+  it('keeps waiting through an Orca error and while another command holds the lock', async () => {
+    seed([baseItem(1, { state: 'running', worktreePath: worktreeFor('job-1') })]);
+    let calls = 0;
+    const flaky: OrcaRun = (_cmd, args) => {
+      calls++;
+      if (calls === 1) throw new Error('orca is down');
+      return JSON.stringify({ ok: true, result: { agents: [] } });
+    };
+    const c = clock();
+    const result = await waitForTodos(home, [1], {
+      run: flaky, cmd: 'orca-ide', now: c.now, sleep: c.sleep, intervalMs: 1_000, log: (l) => logs.push(l),
+    });
+    expect(result.outcome).toBe('done');
+    expect(logs.join('\n')).toMatch(/could not sync with Orca: .*orca is down/);
+
+    seed([baseItem(1, { state: 'done' })]);
+    const release = acquireLock(home);
+    try {
+      expect(reconcileQueue(home, { run: flaky, cmd: 'orca-ide' })).toBeNull();
+      expect((await waitForTodos(home, [1], { run: flaky, cmd: 'orca-ide' })).outcome).toBe('done');
+    } finally {
+      release();
+    }
+  });
+
+  it('rejects an unknown id', async () => {
+    seed([baseItem(1)]);
+    await expect(waitForTodos(home, [9], { run: fakeOrca().run, cmd: 'orca-ide' })).rejects.toThrow(/#9/);
+  });
+
+  it('intec todo wait --json prints one document and sets the exit code', async () => {
+    seed([baseItem(1, { state: 'done', worktreePath: '/w/1', branch: 'b1' }), baseItem(2, { state: 'cancelled' })]);
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      await todoCommand(home, { json: true }, ['wait', '1']);
+      expect(process.exitCode).toBe(0);
+      expect(JSON.parse(out.join('\n'))).toEqual({
+        outcome: 'done',
+        items: [{ id: 1, name: 'job-1', state: 'done', error: null, worktreePath: '/w/1', branch: 'b1' }],
+      });
+      out.length = 0;
+      await todoCommand(home, {}, ['wait', '1,2']);
+      expect(process.exitCode).toBe(2);
+      expect(out.at(-1)).toBe('ended without success: #2 cancelled');
+      await expect(async () => todoCommand(home, {}, ['wait'])).rejects.toThrow(/usage: intec todo wait/);
+      await expect(async () => todoCommand(home, { timeout: 'soon' }, ['wait', '1'])).rejects.toThrow(/--timeout expects seconds/);
+    } finally {
+      console.log = original;
+      process.exitCode = 0;
+    }
   });
 });
 

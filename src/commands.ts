@@ -18,8 +18,8 @@ import {
 import { expandHome, globalPrefix } from './paths.js';
 import {
   addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, readBriefFile,
-  retryTodo, runQueue, todosPath, unblockTodo, updateQueueSettings,
-  type TodoDefaults, type TodoItem,
+  retryTodo, runQueue, todosPath, unblockTodo, updateQueueSettings, waitForTodos,
+  WAIT_SUCCESS_STATES, type TodoDefaults, type TodoItem, type WaitOutcome,
 } from './todos.js';
 import { DEFAULT_HOST, DEFAULT_PORT, modeFromEnv, startWebServer, type Log, type WebServerHandle } from './dashboard/server.js';
 import { loadAuth, promptNewPassword, setPassword, webConfigPath } from './dashboard/auth.js';
@@ -386,7 +386,10 @@ commands:
   retry <id>            requeue a failed todo
   cancel <id>           cancel a ready/failed/blocked/done todo
   approve <id>          mark a done todo reviewed+merged, unlocking its dependents
-  unblock <id>          requeue a blocked todo`;
+  unblock <id>          requeue a blocked todo
+  wait <id[,id]>        block until the todos finish: exit 0 done/approved,
+                        2 failed/cancelled/blocked, 3 timeout
+                        [--timeout <s>] [--interval <s>] [--json]`;
 
 function optionalFlag(flags: Record<string, string | boolean>, key: string): string | null {
   const value = flags[key];
@@ -500,8 +503,54 @@ function todoApprove(home: string, arg: string | undefined): void {
   for (const next of unlocked) console.log(`  unlocked #${next.id} (${next.name}) — ready to dispatch`);
 }
 
+/** Exit codes `todo wait` returns, so a coordinator can branch without parsing output. */
+export const WAIT_EXIT_CODES: Record<WaitOutcome, number> = { done: 0, failed: 2, timeout: 3 };
+
+function secondsFlag(flags: Record<string, string | boolean>, key: string): number | undefined {
+  const value = optionalFlag(flags, key);
+  if (value === null) return undefined;
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds < 0) throw new Error(`--${key} expects seconds (>= 0), got "${value}"`);
+  return seconds * 1000;
+}
+
+async function todoWait(home: string, flags: Record<string, string | boolean>, args: string[]): Promise<void> {
+  const usage = 'usage: intec todo wait <id[,id]> [--timeout <s>] [--interval <s>] [--json]';
+  const ids = args.flatMap((a) => a.split(',')).map((s) => s.trim()).filter(Boolean).map((s) => parseTodoId(s, usage));
+  if (ids.length === 0) throw new Error(usage);
+  const json = flags.json === true;
+  const timeoutMs = secondsFlag(flags, 'timeout');
+  const intervalMs = secondsFlag(flags, 'interval');
+  const result = await waitForTodos(home, ids, {
+    timeoutMs,
+    intervalMs,
+    // JSON mode prints one document at the end; progress goes to stderr so stdout stays parseable.
+    log: (line) => (json ? console.error(line) : console.log(line)),
+    onChange: json ? undefined : (item, previous) => {
+      const note = item.error ? ` — ${item.error}` : '';
+      console.log(`#${item.id} ${item.name}: ${previous ? `${previous} → ` : ''}${item.state}${note}`);
+    },
+  });
+  if (json) {
+    console.log(JSON.stringify({
+      outcome: result.outcome,
+      items: result.items.map((i) => ({
+        id: i.id, name: i.name, state: i.state, error: i.error, worktreePath: i.worktreePath, branch: i.branch,
+      })),
+    }, null, 2));
+  } else if (result.outcome === 'done') {
+    console.log(`done: ${result.items.map((i) => `#${i.id}`).join(', ')}`);
+  } else if (result.outcome === 'failed') {
+    const bad = result.items.filter((i) => !WAIT_SUCCESS_STATES.includes(i.state));
+    console.log(`ended without success: ${bad.map((i) => `#${i.id} ${i.state}`).join(', ')}`);
+  } else {
+    console.log(`timed out: ${result.items.map((i) => `#${i.id} ${i.state}`).join(', ')}`);
+  }
+  process.exitCode = WAIT_EXIT_CODES[result.outcome];
+}
+
 /** Queue commands are per-machine and work from any directory, like `project`. */
-export function todo(home: string, flags: Record<string, string | boolean>, positional: string[]): void {
+export function todo(home: string, flags: Record<string, string | boolean>, positional: string[]): void | Promise<void> {
   const [sub, arg] = positional;
   switch (sub) {
     case 'add':
@@ -521,6 +570,8 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
     case 'approve':
       todoApprove(home, arg);
       return;
+    case 'wait':
+      return todoWait(home, flags, positional.slice(1));
     default:
       throw new Error(TODO_USAGE);
   }

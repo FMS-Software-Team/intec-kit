@@ -28,6 +28,7 @@ commands:
   todo list             queued work (--json, --all)
   todo run              one pass: fill free slots by dispatching queued work via Orca
   todo retry|cancel|approve|unblock <id>   move one todo to another state
+  todo wait <id[,id]>   block until todos finish (exit 0 done, 2 failed/cancelled/blocked, 3 timeout)
   web                   dashboard for projects, todos and running pi tasks
   web start|stop|status|restart|logs   run it in the background and control that process
   web passwd            set/change the dashboard password (TTY or --password-stdin)
@@ -50,6 +51,8 @@ options:
   --after 1,2           todo add: wait until these todos are approved
   --now                 todo add: dispatch immediately, ignoring maxParallel
   --all                 todo list: include approved and cancelled
+  --timeout <s>         todo wait: give up after this many seconds (default: no limit)
+  --interval <s>        todo wait: seconds between checks (default 15)
   --yes                 setup: never ask; fail with the list of flags a non-interactive run needs
   --reconfigure         setup: ask every step again, including the ones already done
   --project <name>=<path>   setup: register a project (repeatable)
@@ -72,7 +75,7 @@ async function main(): Promise<void> {
   // Per-machine registries and queues work from any dir, so they never need the kit root.
   if (cmd === 'project') return commands.project(home, flags, positional);
   if (cmd === 'todo') {
-    commands.todo(home, flags, positional);
+    await commands.todo(home, flags, positional);
     return;
   }
   // The dashboard is per-machine like `project`/`todo`; it only needs its built frontend.

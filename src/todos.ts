@@ -875,6 +875,101 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
   }
 }
 
+// ---------------------------------------------------------------------------
+// waiting for completion
+
+/** States a waiter treats as success: the agent finished, or the work is already approved. */
+export const WAIT_SUCCESS_STATES: readonly TodoState[] = ['done', 'approved'];
+/** States a waiter treats as an end without success; none of them moves on by itself. */
+export const WAIT_FAILURE_STATES: readonly TodoState[] = ['failed', 'cancelled', 'blocked'];
+export const DEFAULT_WAIT_INTERVAL_MS = 15_000;
+
+/**
+ * A `run` pass without dispatching: syncs running items with `orca agent list` and blocks
+ * dependents of failed items, so a waiter sees `done` without waiting for the 90s web pass.
+ * Returns null when there is no queue file or another command holds the lock (that holder
+ * reconciles the queue itself).
+ */
+export function reconcileQueue(home: string, options: RunOptions = {}): RunReport | null {
+  if (!fs.existsSync(todosPath(home))) return null;
+  let release: () => void;
+  try {
+    release = acquireLock(home);
+  } catch (e) {
+    if (e instanceof Error && e.message.startsWith('another ')) return null;
+    throw e;
+  }
+  try {
+    const queue = loadTodos(home);
+    const before = JSON.stringify(queue.items);
+    const report: RunReport = {
+      maxParallel: queue.maxParallel, active: 0, completed: [], interrupted: [], blocked: [], dispatched: [],
+    };
+    reconcileRunning(queue, options.cmd ?? orcaCommand(), options.run ?? execOrca, report);
+    blockDependents(queue, report);
+    report.active = countActive(queue.items);
+    // A waiter checks every few seconds; rewrite the queue only when a state actually moved.
+    if (JSON.stringify(queue.items) !== before) saveTodos(home, queue);
+    return report;
+  } finally {
+    release();
+  }
+}
+
+export type WaitOutcome = 'done' | 'failed' | 'timeout';
+
+export interface WaitOptions extends RunOptions {
+  /** Give up after this long; absent or 0 waits without a limit. */
+  timeoutMs?: number;
+  /** Pause between checks (default 15s). */
+  intervalMs?: number;
+  /** Called once per todo whenever its state differs from the last check (and on the first one). */
+  onChange?: (item: TodoItem, previous: TodoState | null) => void;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+}
+
+export interface WaitResult {
+  outcome: WaitOutcome;
+  items: TodoItem[];
+}
+
+/**
+ * Blocks until every id is done/approved, any id ends failed/cancelled/blocked, or the timeout
+ * passes. It never dispatches: a `ready` todo still waits for `intec web` or `intec todo run`.
+ * An Orca error during a check is logged and the wait goes on.
+ */
+export async function waitForTodos(home: string, ids: number[], options: WaitOptions = {}): Promise<WaitResult> {
+  const targets = [...new Set(ids)];
+  if (targets.length === 0) throw new Error('intec todo wait needs at least one todo id');
+  const log = options.log ?? (() => {});
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const now = options.now ?? Date.now;
+  const interval = Math.max(1, options.intervalMs ?? DEFAULT_WAIT_INTERVAL_MS);
+  const deadline = options.timeoutMs && options.timeoutMs > 0 ? now() + options.timeoutMs : null;
+  const last = new Map<number, TodoState>();
+  for (;;) {
+    try {
+      reconcileQueue(home, options);
+    } catch (e) {
+      log(`could not sync with Orca: ${errorText(e)}; waiting`);
+    }
+    const queue = loadTodos(home);
+    const items = targets.map((id) => requireTodo(queue, id));
+    for (const item of items) {
+      const previous = last.get(item.id) ?? null;
+      if (previous !== item.state) {
+        options.onChange?.(item, previous);
+        last.set(item.id, item.state);
+      }
+    }
+    if (items.some((i) => WAIT_FAILURE_STATES.includes(i.state))) return { outcome: 'failed', items };
+    if (items.every((i) => WAIT_SUCCESS_STATES.includes(i.state))) return { outcome: 'done', items };
+    if (deadline !== null && now() >= deadline) return { outcome: 'timeout', items };
+    await sleep(deadline === null ? interval : Math.min(interval, Math.max(0, deadline - now())));
+  }
+}
+
 /** Expands a brief-file argument; `-` reads stdin. */
 export function readBriefFile(home: string, file: string): string {
   return file === '-' ? fs.readFileSync(0, 'utf-8') : fs.readFileSync(expandHome(file, home), 'utf-8');
