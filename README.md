@@ -19,9 +19,23 @@ Cài và dùng:
 
 ```bash
 npm install -g @fms-software-team/intec-kit
-intec init        # ghi ~/.config/intec/config.json
-intec install     # copy skills vào các harness có trên máy
+intec setup       # một lần: kit vào harness, đăng ký dự án, model/effort mặc định, mật khẩu web, web service
 ```
+
+`intec setup` chạy tuần tự và đọc trạng thái thật của máy: bước nào xong thì lần sau hiện `✓`
+rồi bỏ qua, chỉ hỏi bước còn thiếu; hỏng ở đâu thì dừng ở đó và chạy lại sẽ tiếp từ chỗ hỏng.
+Thiếu Node >= 20, `pi`, `orca-ide` hay harness thì setup in lệnh/link cài theo OS, đánh dấu
+`blocked` cho bước phụ thuộc và vẫn chạy các bước còn lại. Không tương tác được (CI, pipe) thì
+truyền đủ cờ, thiếu cờ nào setup liệt kê đúng cờ đó rồi thoát khác 0:
+
+```bash
+intec setup --yes --model <provider/id> --effort high --password-stdin \
+  --project my-app=~/work/my-app [--project other=~/work/other]
+```
+
+`--reconfigure` hỏi lại mọi bước; `--dry-run` in việc sẽ làm mà không ghi file. Các lệnh lẻ
+(`intec init`, `intec install`, `intec project add`, `intec web passwd`, `intec web service install`)
+vẫn dùng được như cũ — setup chỉ gọi lại chúng.
 
 Cập nhật: `intec update` cài bản `latest` từ GitHub Packages (cùng npm prefix với bản đang chạy) rồi chạy `intec install` bằng code và kit mới; `--dry-run` chỉ in lệnh sẽ chạy. Ngoài checkout, `new` và `remove` bị từ chối vì chúng sửa kit; config per-máy đọc từ `~/.config/intec/config.json` thay cho `intec.config.json`.
 
@@ -50,6 +64,7 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 
 | lệnh | tác dụng |
 |---|---|
+| `intec setup` | wizard một lần: doctor (Node/pi/orca-ide/harness) → kit (`init` + `install`) → dự án → model/effort mặc định → mật khẩu web → web service (gỡ luôn unit `intec-todo` cũ). Cờ: `--yes`, `--model`, `--effort`, `--password-stdin`, `--project <name>=<path>` (lặp được), `--reconfigure`, `--dry-run` |
 | `intec init` | detect 4 harness (`~/.pi/agent`, `~/.omp/agent`, `~/.codex`, `~/.claude`), ghi `intec.config.json` |
 | `intec list` | liệt kê resource trong `kit.manifest.json` |
 | `intec status` | bảng trạng thái per-agent: `applied` / `outdated` / `missing` / `local-modified` / `extra` |
@@ -58,12 +73,12 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 | `intec remove <name>` | gỡ khỏi manifest + xoá bản cài trên **mọi** agent detect được (chỉ khi hash khớp lockfile); match theo `installAs`/basename hoặc `path` — một `installAs` dùng chung nhiều variant (khác `targets`) gỡ hết các entry khớp; `--delete-source` xoá luôn thư mục trong kit |
 | `intec new <name>` | scaffold skill mới (SKILL.md + frontmatter) và đăng ký vào manifest |
 | `intec project list\|add\|remove\|resolve` | quản lý registry dự án per-máy `~/.config/intec/projects.yaml` (chạy được từ mọi thư mục); `resolve <a,b> --json` trả `cwd` tuyệt đối + Orca repo id cho skill `advise-dispatch` |
-| `intec todo add\|list\|run\|approve\|retry\|cancel\|unblock\|timer` | hàng đợi brief per-máy `~/.config/intec/todos.yaml`: xếp việc, giao qua Orca theo slot, khai báo phụ thuộc, timer systemd tự giao |
-| `intec web` | dashboard để xem dự án, todo, task pi đang chạy; duyệt/huỷ/retry todo, đặt model/effort mặc định. `passwd` đặt mật khẩu; `start`/`stop`/`status`/`restart`/`logs` chạy nền; `service install\|uninstall\|status` cài service tự khởi động |
+| `intec todo add\|list\|run\|approve\|retry\|cancel\|unblock` | hàng đợi brief per-máy `~/.config/intec/todos.yaml`: xếp việc, giao qua Orca theo slot, khai báo phụ thuộc; `intec web` chạy `todo run` mỗi 90 giây |
+| `intec web` | dashboard để xem dự án, todo, task pi đang chạy; duyệt/huỷ/retry todo, đặt model/effort mặc định, và tự chạy `intec todo run` mỗi 90 giây. `passwd` đặt mật khẩu; `start`/`stop`/`status`/`restart`/`logs` chạy nền; `service install\|uninstall\|status` cài service tự khởi động |
 
 ## Flags
 
-`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove) · `--cwd <path>` / `--role <role>` (project add) · `--json` (project list/resolve, todo list) · `--brief-file <f>|-` / `--project a,b` / `--model <id>` / `--effort <level>` / `--name <name>` / `--after 1,2` / `--now` (todo add) · `--all` (todo list kèm `approved`/`cancelled`) · `--port <n>` (web, mặc định 4317 và **không** tự đổi port) · `--host <addr>` (web, mặc định 127.0.0.1; `0.0.0.0` mở LAN) · `--password-stdin` (web passwd) · `--lines <n>` / `--follow` (web logs)
+`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove) · `--cwd <path>` / `--role <role>` (project add) · `--json` (project list/resolve, todo list) · `--brief-file <f>|-` / `--project a,b` / `--model <id>` / `--effort <level>` / `--name <name>` / `--after 1,2` / `--now` (todo add) · `--all` (todo list kèm `approved`/`cancelled`) · `--yes` / `--reconfigure` / `--project <name>=<path>` / `--password-stdin` / `--model` / `--effort` (setup) · `--port <n>` (web, mặc định 4317 và **không** tự đổi port) · `--host <addr>` (web, mặc định 127.0.0.1; `0.0.0.0` mở LAN) · `--password-stdin` (web passwd) · `--lines <n>` / `--follow` (web logs)
 
 ## Hàng đợi todo per-máy
 
@@ -131,20 +146,20 @@ lập runner: `runner: "pi"` là một field, không phải hình dạng riêng 
 | `intec todo run` | một lượt rồi thoát: đồng bộ trạng thái từ `orca-ide agent list --json`, trả slot cho agent đã done hoặc biến mất, rồi giao theo thứ tự id tới khi đủ N |
 | `intec todo approve <id>` | đánh dấu đã review + merge (chỉ từ `done`); in các todo vừa được mở khoá |
 | `intec todo retry <id>` / `cancel <id>` / `unblock <id>` | `failed → ready`, `→ cancelled`, `blocked → ready` |
-| `intec todo timer install\|remove` | cài/gỡ systemd user timer chạy `intec todo run` mỗi 90 giây (`--dry-run` chỉ in nội dung unit) |
 
 Cách giao dùng đúng lệnh Orca của skill: `worktree create --repo id:<id> --name <name> --no-parent` cho từng repo phụ (`--setup skip`, không agent), rồi repo chính kèm `--agent/--model/--effort/--prompt "/ak-cook\n\n<brief + worktree repo phụ>"`. Giao xong khi `result.launch.prompt.outcome` là `handed-to-terminal` hoặc `journaled`; mất phản hồi thì replay đúng lệnh cũ với `--retry-launch <operationId>`; lỗi khác thì đánh `failed` kèm nguyên văn lỗi và không tự retry.
 
 Slot chỉ đếm agent trong worktree do queue tạo. Agent đang `blocked`/`waiting` vẫn chiếm slot vì còn chờ người trả lời; mục đang chờ phụ thuộc thì không. Phụ thuộc `failed`/`cancelled` làm mục sau `blocked` cho tới khi `unblock`.
 
-Timer là tuỳ chọn:
+Ai giao việc định kỳ: `intec web` (kể cả khi chạy nền hoặc qua service) tự spawn một tiến trình con
+`intec todo run` mỗi 90 giây, bỏ qua lượt nếu lượt trước chưa xong, và ghi output vào `web.log`.
+Không cần timer systemd riêng, và lệnh này không chạy trong process dashboard nên Orca chậm cũng
+không treo UI. Cài bằng `intec setup` hoặc `intec web service install` để có lượt chạy tự động;
+muốn giao ngay thì vẫn gọi `intec todo run` hoặc `intec todo add --now`. Máy từng cài timer cũ thì
+chạy `intec setup` một lần: setup gỡ unit cũ (nếu còn) rồi cài web service thay thế. Lưu ý `intec web`
+giờ cũng giao việc, không chỉ hiển thị.
 
-```bash
-intec todo timer install   # ~/.config/systemd/user/intec-todo.{service,timer}
-intec todo timer remove
-```
-
-Service ghi kèm `Environment=ORCA_CLI_COMMAND=<đường dẫn tuyệt đối>` vì systemd user session thường không có `~/.local/bin` trong `PATH`; không tìm thấy Orca thì unit bỏ dòng đó và in cảnh báo. `--home <dir>` khác home thật chỉ ghi unit vào home đó và bỏ qua `systemctl`, dùng để thử. Worktree không bị xoá tự động: review, merge, `intec todo approve <id>`, rồi xoá worktree bằng Orca.
+Worktree không bị xoá tự động: review, merge, `intec todo approve <id>`, rồi xoá worktree bằng Orca.
 
 ## Dashboard `intec web`
 
@@ -210,7 +225,9 @@ pid + `/healthz` nên không báo "đang chạy" cho state file cũ.
 ### Service tự khởi động
 
 `intec web service install|uninstall|status [--dry-run]`; unit/plist/task đều chạy `intec web`
-foreground, ghi `INTEC_WEB_MODE=service`, kèm log vào `web.log`:
+foreground, ghi `INTEC_WEB_MODE=service`, kèm log vào `web.log` và chu kỳ 90 giây `intec todo run`
+chạy như tiến trình con. Khi tìm thấy `orca-ide` lúc cài, unit/plist ghi thêm
+`ORCA_CLI_COMMAND=<đường dẫn tuyệt đối>` vì PATH của service thường thiếu `~/.local/bin`:
 
 - **Linux**: `~/.config/systemd/user/intec-web.service`, `Restart=on-failure`, `RestartSec=5`,
   `systemctl --user enable --now`. Cần `loginctl enable-linger $USER` nếu muốn sống sau logout.

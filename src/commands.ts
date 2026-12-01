@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -11,14 +12,14 @@ import { planAgent, applyPlan, type ApplyOptions, type Planned } from './sync.js
 import { renderTable } from './table.js';
 import { LOCKFILE_NAME } from './lockfile.js';
 import {
-  listOrcaRepos, loadRegistry, registryPath, resolveProjects, saveRegistry, validateName,
-  type ProjectRegistry,
+  findOnPath, listOrcaRepos, loadRegistry, registryPath, resolveOrcaExecutable, resolveProjects,
+  saveRegistry, validateName, type ProjectRegistry,
 } from './projects.js';
 import { expandHome, globalPrefix } from './paths.js';
 import {
-  addTodo, approveTodo, cancelTodo, dispatchNow, installTimer, loadTodos, readBriefFile, removeTimer,
-  retryTodo, runQueue, todosPath, unblockTodo,
-  type TimerResult, type TodoItem,
+  addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, readBriefFile,
+  retryTodo, runQueue, todosPath, unblockTodo, updateQueueSettings,
+  type TodoDefaults, type TodoItem,
 } from './todos.js';
 import { DEFAULT_HOST, DEFAULT_PORT, modeFromEnv, startWebServer, type Log, type WebServerHandle } from './dashboard/server.js';
 import { loadAuth, promptNewPassword, setPassword, webConfigPath } from './dashboard/auth.js';
@@ -32,6 +33,10 @@ import {
   uninstallService, type ServicePlan,
 } from './dashboard/service.js';
 import { acquireFileLock } from './flock.js';
+import { loadModels } from './dashboard/models.js';
+import {
+  parseSetupOptions, probeTools, runSetup, type SetupActions,
+} from './setup.js';
 
 export interface Ctx {
   kitRoot: string;
@@ -381,8 +386,7 @@ commands:
   retry <id>            requeue a failed todo
   cancel <id>           cancel a ready/failed/blocked/done todo
   approve <id>          mark a done todo reviewed+merged, unlocking its dependents
-  unblock <id>          requeue a blocked todo
-  timer install|remove  systemd user timer that runs 'intec todo run' every 90s`;
+  unblock <id>          requeue a blocked todo`;
 
 function optionalFlag(flags: Record<string, string | boolean>, key: string): string | null {
   const value = flags[key];
@@ -403,13 +407,6 @@ function parseAfter(value: string | boolean | undefined): number[] {
     if (!Number.isInteger(id) || id <= 0) throw new Error(`--after expects todo ids, got "${part.trim()}"`);
     return id;
   });
-}
-
-function printTimerUnits(units: TimerResult): void {
-  console.log(`# ${units.servicePath}`);
-  console.log(units.service.trimEnd());
-  console.log(`# ${units.timerPath}`);
-  console.log(units.timer.trimEnd());
 }
 
 function todoAdd(home: string, flags: Record<string, string | boolean>): void {
@@ -433,7 +430,7 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
     console.log('warning: chưa cấu hình model mặc định; todo sẽ không chạy cho tới khi đặt model ở intec web (Cài đặt) hoặc truyền --model <provider/id>');
   }
   if (flags.now !== true) {
-    console.log('queued; the timer dispatches it when a slot frees (or run: intec todo run)');
+    console.log('queued; intec web dispatches it at the next 90s pass (or run: intec todo run)');
     return;
   }
   const sent = dispatchNow(home, item.id, { log: (line) => console.log(line) });
@@ -503,32 +500,6 @@ function todoApprove(home: string, arg: string | undefined): void {
   for (const next of unlocked) console.log(`  unlocked #${next.id} (${next.name}) — ready to dispatch`);
 }
 
-function todoTimer(home: string, flags: Record<string, string | boolean>, action: string | undefined): void {
-  const dryRun = flags['dry-run'] === true;
-  const log = (line: string) => console.log(line);
-  if (action === 'install') {
-    const units = installTimer({ home, dryRun, log });
-    if (dryRun) {
-      printTimerUnits(units);
-      return;
-    }
-    console.log(`wrote ${units.servicePath}`);
-    console.log(`wrote ${units.timerPath}`);
-    if (units.enabled) console.log('enabled intec-todo.timer');
-    return;
-  }
-  if (action === 'remove') {
-    const units = removeTimer({ home, dryRun, log });
-    if (dryRun) {
-      printTimerUnits(units);
-      return;
-    }
-    console.log(units.removed ? `removed ${units.servicePath} and ${units.timerPath}` : `no units at ${units.timerPath}`);
-    return;
-  }
-  throw new Error(TODO_USAGE);
-}
-
 /** Queue commands are per-machine and work from any directory, like `project`. */
 export function todo(home: string, flags: Record<string, string | boolean>, positional: string[]): void {
   const [sub, arg] = positional;
@@ -549,9 +520,6 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       return;
     case 'approve':
       todoApprove(home, arg);
-      return;
-    case 'timer':
-      todoTimer(home, flags, arg);
       return;
     default:
       throw new Error(TODO_USAGE);
@@ -635,7 +603,7 @@ async function webForeground(home: string, port: number, host: string): Promise<
   });
   try {
     const server = await startWebServer({
-      home, port, host, webRoot, mode: modeFromEnv(), log: (line) => console.log(line),
+      home, port, host, webRoot, mode: modeFromEnv(), log: (line) => console.log(line), todoRunner: {},
     });
     printWebBanner(home, server.state, server.state.mode);
     if (serviceInstalled(home)) {
@@ -651,7 +619,8 @@ async function webForeground(home: string, port: number, host: string): Promise<
 }
 
 function serviceContextFor(home: string, port: number, host: string) {
-  return serviceContext({ home, cli: cliEntryPath(), port, host });
+  // The service environment often lacks ~/.local/bin, so pin the Orca CLI when we can find it.
+  return serviceContext({ home, cli: cliEntryPath(), port, host, orca: resolveOrcaExecutable() });
 }
 
 function printServicePlan(plan: ServicePlan, dryRun: boolean, removed = false): void {
@@ -850,4 +819,106 @@ export async function web(home: string, flags: Record<string, string | boolean>,
     default:
       throw new Error(WEB_USAGE);
   }
+}
+
+// ---------------------------------------------------------------------------
+// setup
+
+/** Units left behind by the removed `intec todo timer` command. */
+export const LEGACY_TIMER_UNITS = ['intec-todo.service', 'intec-todo.timer'];
+
+function legacyTimerUnitPaths(home: string): string[] {
+  const dir = path.join(home, '.config', 'systemd', 'user');
+  return LEGACY_TIMER_UNITS.map((name) => path.join(dir, name));
+}
+
+/** Every action here calls the plain command it belongs to; setup owns no logic of its own. */
+function setupActions(ctx: Ctx): SetupActions {
+  const detected = () => selectedAdapters(ctx, undefined);
+  const serviceContextForHome = () => serviceContextFor(ctx.home, DEFAULT_PORT, DEFAULT_HOST);
+  return {
+    harnesses: () => detected().map((adapter) => adapter.id),
+    kitState: () => {
+      const opts = baseOpts(ctx, {});
+      let pending = 0;
+      for (const adapter of detected()) {
+        const { plan } = planAgent({ ...opts, adapter });
+        pending += plan.filter((entry) => entry.action !== 'skip').length;
+      }
+      return { agents: detected().map((adapter) => adapter.id), pending };
+    },
+    initKit: (dryRun) => {
+      if (dryRun) {
+        console.log(`dry run — would detect harnesses and write ${cfgFile(ctx)}`);
+        return;
+      }
+      init(ctx);
+    },
+    installKit: (dryRun) => install(ctx, dryRun ? { 'dry-run': true } : {}),
+    projects: () => (loadRegistry(ctx.home)?.sessions ?? []).map((session) => ({ name: session.name, cwd: session.cwd })),
+    addProject: (name, cwd) => project(ctx.home, { cwd }, ['add', name]),
+    defaultsState: () => {
+      const defaults: TodoDefaults = loadTodos(ctx.home).defaults ?? { agent: 'pi', model: null, effort: null };
+      return { model: defaults.model, effort: defaults.effort };
+    },
+    setDefaults: (defaults) => {
+      updateQueueSettings(ctx.home, { defaults: { model: defaults.model, effort: defaults.effort } });
+    },
+    webPasswordSet: () => loadAuth(ctx.home) !== null,
+    setWebPassword: (password) => {
+      setPassword(ctx.home, password);
+    },
+    webServiceInstalled: () => serviceInstalled(ctx.home),
+    installWebService: (dryRun) => {
+      const result = installService({ context: serviceContextForHome(), dryRun, log: (line) => console.log(line) });
+      return {
+        activated: result.activated,
+        skipped: result.skipped,
+        artifacts: result.plan.artifacts.map((artifact) => artifact.path),
+      };
+    },
+    legacyTimerUnits: () => legacyTimerUnitPaths(ctx.home).filter((file) => fs.existsSync(file)),
+    removeLegacyTimer: (dryRun) => {
+      const files = legacyTimerUnitPaths(ctx.home).filter((file) => fs.existsSync(file));
+      if (files.length === 0) return;
+      if (dryRun) {
+        for (const file of files) console.log(`dry run — would remove ${file}`);
+        return;
+      }
+      // A test home has no systemd user session behind it, so only the real one is disabled.
+      const realHome = process.platform === 'linux' && path.resolve(ctx.home) === path.resolve(os.homedir());
+      if (realHome && files.some((file) => file.endsWith('.timer'))) {
+        try {
+          execFileSync('systemctl', ['--user', 'disable', '--now', 'intec-todo.timer'], { stdio: 'ignore' });
+        } catch {
+          // The timer may already be gone; removing the files is what matters.
+        }
+      }
+      for (const file of files) fs.rmSync(file, { force: true });
+      if (realHome) {
+        try {
+          execFileSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' });
+        } catch {
+          // No user manager in this session; the files are deleted either way.
+        }
+      }
+    },
+    listModels: () => {
+      const cache = loadModels({ home: ctx.home, refresh: true });
+      return { refs: cache.models.map((model) => model.ref), error: cache.error };
+    },
+  };
+}
+
+/** One pass that leaves a machine ready: kit, projects, defaults, password, web service. */
+export async function setup(ctx: Ctx, flags: Record<string, string | boolean>, repeated: Record<string, string[]>): Promise<void> {
+  const options = parseSetupOptions(flags, repeated, {
+    home: ctx.home,
+    cwd: process.cwd(),
+    isTTY: process.stdin.isTTY === true,
+  });
+  const actions = setupActions(ctx);
+  const tools = probeTools(actions, { find: findOnPath });
+  const result = await runSetup(options, { actions, tools, log: (line) => console.log(line) });
+  if (!result.ok) process.exitCode = 1;
 }

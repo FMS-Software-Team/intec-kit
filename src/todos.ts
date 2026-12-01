@@ -1,8 +1,5 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
 import { acquireFileLock } from './flock.js';
@@ -241,7 +238,7 @@ export function saveTodos(home: string, queue: TodoQueue): string {
   return file;
 }
 
-/** O_EXCL lock, so a timer tick and a manual run never dispatch the same item twice. */
+/** O_EXCL lock, so a scheduled web pass and a manual run never dispatch the same item twice. */
 export function acquireLock(home: string): () => void {
   return acquireFileLock(todosLockPath(home), {
     label: 'intec todo',
@@ -876,162 +873,6 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
   } finally {
     release();
   }
-}
-
-// ---------------------------------------------------------------------------
-// systemd user timer
-
-export const TIMER_INTERVAL = '90s';
-
-export function timerPaths(home: string): { dir: string; servicePath: string; timerPath: string } {
-  const dir = path.join(home, '.config', 'systemd', 'user');
-  return {
-    dir,
-    servicePath: path.join(dir, 'intec-todo.service'),
-    timerPath: path.join(dir, 'intec-todo.timer'),
-  };
-}
-
-function quoteUnit(value: string): string {
-  return /[\s"'\\]/.test(value) ? `"${value.replace(/(["\\])/g, '\\$1')}"` : value;
-}
-
-function findExecutable(name: string): string | null {
-  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
-    if (!dir) continue;
-    const candidate = path.join(dir, name);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch {
-      // keep looking
-    }
-  }
-  return null;
-}
-
-/**
- * The timer runs in a systemd user session whose PATH often lacks ~/.local/bin, so the
- * service pins the Orca executable it can actually run.
- */
-export function resolveOrcaExecutable(explicit?: string | null): string | null {
-  const wanted = explicit ?? process.env.ORCA_CLI_COMMAND ?? 'orca-ide';
-  return path.isAbsolute(wanted) ? wanted : findExecutable(wanted);
-}
-
-export function renderTimerUnits(node: string, cli: string, orca?: string | null): { service: string; timer: string } {
-  const service = [
-    '[Unit]',
-    'Description=intec todo queue dispatcher',
-    '',
-    '[Service]',
-    'Type=oneshot',
-    ...(orca ? [`Environment=ORCA_CLI_COMMAND=${orca}`] : []),
-    `ExecStart=${quoteUnit(node)} ${quoteUnit(cli)} todo run`,
-    '',
-  ].join('\n');
-  const timer = [
-    '[Unit]',
-    'Description=intec todo queue timer',
-    '',
-    '[Timer]',
-    `OnBootSec=${TIMER_INTERVAL}`,
-    `OnUnitActiveSec=${TIMER_INTERVAL}`,
-    'Unit=intec-todo.service',
-    '',
-    '[Install]',
-    'WantedBy=timers.target',
-    '',
-  ].join('\n');
-  return { service, timer };
-}
-
-function defaultCliPath(): string {
-  return path.join(path.dirname(fileURLToPath(import.meta.url)), 'cli.js');
-}
-
-function runSystemctl(args: string[]): void {
-  try {
-    execFileSync('systemctl', ['--user', ...args], { stdio: ['ignore', 'inherit', 'inherit'] });
-  } catch (e) {
-    throw new Error(`systemctl --user ${args.join(' ')} failed: ${errorText(e)}`);
-  }
-}
-
-export interface TimerInstallOptions {
-  home: string;
-  dryRun?: boolean;
-  node?: string;
-  cli?: string;
-  /** Orca executable for the unit; null omits the variable, undefined resolves it. */
-  orca?: string | null;
-  log?: (line: string) => void;
-  systemctl?: (args: string[]) => void;
-}
-
-export interface TimerResult {
-  servicePath: string;
-  timerPath: string;
-  service: string;
-  timer: string;
-  wrote: boolean;
-  enabled: boolean;
-}
-
-/** Both timer commands render the same units, with the Orca executable resolved once. */
-function timerPlan(options: TimerInstallOptions) {
-  const orca = options.orca === null ? null : resolveOrcaExecutable(options.orca);
-  const units = renderTimerUnits(options.node ?? process.execPath, options.cli ?? defaultCliPath(), orca);
-  return { orca, units, paths: timerPaths(options.home) };
-}
-
-export function installTimer(options: TimerInstallOptions): TimerResult {
-  const log = options.log ?? (() => {});
-  const { orca, units, paths } = timerPlan(options);
-  const { dir, servicePath, timerPath } = paths;
-  const base = { servicePath, timerPath, ...units };
-  if (!orca) {
-    log('warning: orca-ide was not found on PATH; the unit has no ORCA_CLI_COMMAND, so the timer may not find Orca');
-  }
-  if (options.dryRun) return { ...base, wrote: false, enabled: false };
-
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(servicePath, units.service);
-  fs.writeFileSync(timerPath, units.timer);
-
-  // A test home has no systemd user session behind it; install the files only.
-  if (path.resolve(options.home) !== path.resolve(os.homedir())) {
-    log(`--home differs from ${os.homedir()}, so systemctl was skipped; units are in ${dir}`);
-    return { ...base, wrote: true, enabled: false };
-  }
-  const systemctl = options.systemctl ?? runSystemctl;
-  systemctl(['daemon-reload']);
-  systemctl(['enable', '--now', 'intec-todo.timer']);
-  return { ...base, wrote: true, enabled: true };
-}
-
-export function removeTimer(options: TimerInstallOptions): TimerResult & { removed: boolean } {
-  const log = options.log ?? (() => {});
-  const { units, paths } = timerPlan(options);
-  const { dir, servicePath, timerPath } = paths;
-  const base = { servicePath, timerPath, ...units };
-  const existed = fs.existsSync(servicePath) || fs.existsSync(timerPath);
-  if (options.dryRun) return { ...base, wrote: false, enabled: false, removed: false };
-
-  const systemctl = options.systemctl ?? runSystemctl;
-  const realHome = path.resolve(options.home) === path.resolve(os.homedir());
-  if (realHome && fs.existsSync(timerPath)) {
-    try {
-      systemctl(['disable', '--now', 'intec-todo.timer']);
-    } catch (e) {
-      log(errorText(e));
-    }
-  }
-  fs.rmSync(servicePath, { force: true });
-  fs.rmSync(timerPath, { force: true });
-  if (realHome) systemctl(['daemon-reload']);
-  else log(`--home differs from ${os.homedir()}, so systemctl was skipped; units removed from ${dir}`);
-  return { ...base, wrote: existed, enabled: false, removed: existed };
 }
 
 /** Expands a brief-file argument; `-` reads stdin. */

@@ -24,6 +24,7 @@ import {
   CONTROL_HEADER, CONTROL_SHUTDOWN_PATH, HEALTH_PATH, clearWebState, isLoopback, probeHost,
   webLogPath, writeWebState, type WebMode, type WebState,
 } from './daemon.js';
+import { startTodoRunner, type TodoRunnerSettings } from './runner.js';
 import { describePortInUse as describePortInUseImpl, portOwner as portOwnerImpl } from './ports.js';
 
 /**
@@ -290,6 +291,11 @@ export interface ServerOptions {
   addresses?: string[];
   hostname?: string;
   loginLimiter?: LoginLimiter;
+  /**
+   * The queue dispatcher that runs beside the server (`intec todo run` every 90s).
+   * Absent keeps the server HTTP-only; `intec web` always passes settings.
+   */
+  todoRunner?: TodoRunnerSettings | false;
 }
 
 export interface WebServerHandle {
@@ -849,9 +855,15 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
   };
   writeWebState(options.home, state);
 
+  // The dashboard owns the 90s queue pass; the queue work runs in its own child process.
+  const todoRunner = options.todoRunner
+    ? startTodoRunner({ home: options.home, log, settings: options.todoRunner })
+    : null;
+
   async function close(): Promise<void> {
     if (closing) return;
     closing = true;
+    todoRunner?.stop();
     stopPolling();
     for (const client of clients) client.end();
     clients.clear();

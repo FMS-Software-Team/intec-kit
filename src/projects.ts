@@ -88,6 +88,29 @@ export function orcaCommand(): string {
   return process.env.ORCA_CLI_COMMAND || 'orca-ide';
 }
 
+export function findOnPath(name: string): string | null {
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, name);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // keep looking
+    }
+  }
+  return null;
+}
+
+/**
+ * A systemd user session or a spawned service often lacks ~/.local/bin in PATH, so the
+ * caller pins the Orca executable it can actually run.
+ */
+export function resolveOrcaExecutable(explicit?: string | null): string | null {
+  const wanted = explicit ?? orcaCommand();
+  return path.isAbsolute(wanted) ? wanted : findOnPath(wanted);
+}
+
 /** One place that shells out to Orca, so tests can inject a runner instead. */
 export type OrcaRun = (cmd: string, args: string[]) => string;
 
