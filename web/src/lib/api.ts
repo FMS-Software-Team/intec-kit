@@ -1,18 +1,27 @@
 import type { ModelCache, Snapshot } from './types';
 
-const token = new URLSearchParams(window.location.search).get('token') ?? '';
-
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
   }
 }
 
+/** The session lives in an HttpOnly cookie, so the browser sends it and the app never sees it. */
+function handleUnauthorized(response: Response): void {
+  if (response.status !== 401) return;
+  // A lost or revoked session is a login problem, not an app error.
+  window.location.assign('/login');
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const url = new URL(path, window.location.origin);
-  url.searchParams.set('token', token);
   // Origin is set by the browser; the server rejects a foreign one on POST.
-  const response = await fetch(url, { ...init, headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) } });
+  const response = await fetch(url, {
+    ...init,
+    credentials: 'same-origin',
+    headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
+  });
+  handleUnauthorized(response);
   const text = await response.text();
   const body = text ? (JSON.parse(text) as unknown) : null;
   if (!response.ok) {
@@ -24,15 +33,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 async function requestText(path: string): Promise<string> {
   const url = new URL(path, window.location.origin);
-  url.searchParams.set('token', token);
-  const response = await fetch(url);
+  const response = await fetch(url, { credentials: 'same-origin' });
+  handleUnauthorized(response);
   const text = await response.text();
   if (!response.ok) throw new ApiError(text || `HTTP ${response.status}`, response.status);
   return text;
 }
 
 export const api = {
-  hasToken: token !== '',
   state: () => request<Snapshot>('/api/state'),
   stateMarkdown: () => requestText('/api/state.md'),
   models: (refresh = false) => request<ModelCache>(`/api/models${refresh ? '?refresh=1' : ''}`),
@@ -51,10 +59,9 @@ export function openEvents(
   onStatus: (connected: boolean) => void,
 ): () => void {
   const url = new URL('/api/events', window.location.origin);
-  url.searchParams.set('token', token);
   let source: EventSource | null = null;
   try {
-    source = new EventSource(url);
+    source = new EventSource(url, { withCredentials: true });
   } catch {
     onStatus(false);
     return () => {};

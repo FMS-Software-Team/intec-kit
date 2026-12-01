@@ -32,8 +32,10 @@ Script in `PASS` / `FAIL` cho từng bước và thoát khác 0 nếu có bướ
    (giữ bản cũ để trả lại sau khi xong).
 3. Dùng git repo fixture cố định ở `~/.local/state/intec/eval/fixture-repo` (tạo lần đầu, các lần
    sau tái sử dụng) và chỉ `orca repo add` khi Orca chưa biết đường dẫn đó.
-4. Chạy `intec web` trên port riêng và đọc token từ log. Dashboard và agent pi phải nhìn cùng một
-   home: pi do Orca khởi động luôn chạy dưới `$HOME` thật, nên extension chỉ tìm thấy queue ở đó.
+4. Đặt mật khẩu dashboard tạm thời (`intec web passwd --password-stdin`, giữ `web.json` cũ để trả
+   lại sau), chạy `intec web` trên port riêng rồi `POST /login` để lấy cookie phiên; mọi lệnh API
+   sau đó gửi cookie này. Dashboard và agent pi phải nhìn cùng một home: pi do Orca khởi động luôn
+   chạy dưới `$HOME` thật, nên extension chỉ tìm thấy queue ở đó.
 5. Thêm dự án qua `POST /api/projects` (`mode: "path"`), rồi kiểm `intec project resolve`.
 6. Sao lưu `~/.config/intec/todos.yaml` và `projects.yaml` (byte-for-byte) rồi xếp một todo bằng
    `intec todo add --now`; brief yêu cầu agent ghi file trong worktree, thử
