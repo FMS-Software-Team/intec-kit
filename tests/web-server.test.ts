@@ -5,9 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
 import {
-  authorize, hostAllowed, originAllowed, portOwner, safeJsonParse, startWebServer, DEFAULT_PORT,
+  allowedAuthorities, authorize, hostAllowed, hostAllowedIn, loopbackAuthorities, originAllowed,
+  originAllowedIn, portOwner, safeJsonParse, startWebServer, DEFAULT_HOST, DEFAULT_PORT,
   type WebServerHandle,
 } from '../src/dashboard/server.js';
+import { SESSION_COOKIE, issueSession, setPassword } from '../src/dashboard/auth.js';
+import { CONTROL_HEADER, CONTROL_SHUTDOWN_PATH, readWebState } from '../src/dashboard/daemon.js';
 import { loadModels, parseModelList, modelsCachePath } from '../src/dashboard/models.js';
 import { addProjectFromPath, aliasFromPath, orcaSuggestions, uniqueAlias } from '../src/dashboard/projects-api.js';
 import type { OrcaRepo, OrcaRun } from '../src/projects.js';
@@ -15,12 +18,16 @@ import { registryPath, loadRegistry } from '../src/projects.js';
 import { saveTodos, todosPath, loadTodos, type TodoQueue } from '../src/todos.js';
 import { writeRun } from '../src/dashboard/runs.js';
 
+const PASSWORD = 'intec-test-password';
+
 let home: string;
 let webRoot: string;
 let servers: WebServerHandle[] = [];
+const sessionCookies = new WeakMap<WebServerHandle, string>();
 
 beforeEach(() => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'intec-web-'));
+  setPassword(home, PASSWORD);
   webRoot = path.join(home, 'webroot');
   fs.mkdirSync(path.join(webRoot, 'assets'), { recursive: true });
   fs.writeFileSync(path.join(webRoot, 'index.html'), '<!doctype html><title>dashboard</title>');
@@ -103,7 +110,31 @@ async function start(options: Partial<Parameters<typeof startWebServer>[0]> = {}
     ...options,
   });
   servers.push(handle);
+  // A server on another home has its own (or no) password, so the caller drives its login.
+  if (!options.home) await login(handle);
   return handle;
+}
+
+/** A real form login, so every cookie the tests use came out of the server. */
+async function login(handle: WebServerHandle, password: string | undefined = PASSWORD): Promise<string> {
+  const body = new URLSearchParams({ password: password ?? PASSWORD }).toString();
+  const res = await fetch(`http://127.0.0.1:${handle.port}/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body,
+    redirect: 'manual',
+  });
+  const header = res.headers.get('set-cookie');
+  if (res.status !== 303 || !header) throw new Error(`login failed: HTTP ${res.status}`);
+  const cookie = header.split(';')[0];
+  sessionCookies.set(handle, cookie);
+  return cookie;
+}
+
+function cookieHeader(handle: WebServerHandle): string {
+  const cookie = sessionCookies.get(handle);
+  if (!cookie) throw new Error('no session cookie; call login first');
+  return cookie;
 }
 
 /** `fetch` refuses to set Host, so host-checking tests speak HTTP directly. */
@@ -133,10 +164,12 @@ function raw(
 }
 
 function get(handle: WebServerHandle, pathname: string, init: RequestInit & { host?: string } = {}): Promise<Response> {
-  const url = `http://127.0.0.1:${handle.port}${pathname}${pathname.includes('?') ? '&' : '?'}token=${handle.token}`;
-  const headers = new Headers(init.headers);
-  if (init.host) headers.set('host', init.host);
-  return fetch(url, { ...init, headers });
+  const { host, ...rest } = init;
+  const headers = new Headers(rest.headers);
+  if (host) headers.set('host', host);
+  const cookie = sessionCookies.get(handle);
+  if (cookie) headers.set('cookie', cookie);
+  return fetch(`http://127.0.0.1:${handle.port}${pathname}`, { ...rest, headers, redirect: rest.redirect ?? 'manual' });
 }
 
 describe('security checks', () => {
@@ -158,15 +191,40 @@ describe('security checks', () => {
     expect(originAllowed('null', PORT)).toBe(false);
   });
 
-  it('requires the token for every method and returns the reason', () => {
-    const base = { host: `127.0.0.1:${PORT}`, origin: undefined, expected: 'secret-token', port: PORT };
-    expect(authorize({ ...base, method: 'GET', token: 'secret-token' })).toMatchObject({ ok: true });
-    expect(authorize({ ...base, method: 'GET', token: null })).toMatchObject({ ok: false, status: 401 });
-    expect(authorize({ ...base, method: 'POST', token: 'nope' })).toMatchObject({ ok: false, status: 401 });
-    expect(authorize({ ...base, method: 'POST', token: 'secret-token', origin: 'https://evil.example' }))
+  it('requires a valid session cookie after host and origin pass', () => {
+    const secret = 'session-secret';
+    const session = issueSession(secret, Date.now());
+    const allowed = new Set(loopbackAuthorities(PORT));
+    const base = { host: `127.0.0.1:${PORT}`, origin: undefined, allowed, secret, method: 'GET' };
+    expect(authorize({ ...base, cookie: `${SESSION_COOKIE}=${session}` })).toMatchObject({ ok: true });
+    expect(authorize({ ...base, cookie: undefined })).toMatchObject({ ok: false, status: 401 });
+    expect(authorize({ ...base, cookie: `${SESSION_COOKIE}=forged` })).toMatchObject({ ok: false, status: 401 });
+    expect(authorize({ ...base, secret: null, cookie: `${SESSION_COOKIE}=${session}` })).toMatchObject({ ok: false, status: 401 });
+    expect(authorize({ ...base, method: 'POST', cookie: `${SESSION_COOKIE}=${session}`, origin: 'https://evil.example' }))
       .toMatchObject({ ok: false, status: 403 });
-    expect(authorize({ ...base, method: 'GET', token: 'secret-token', host: 'evil.example' }))
+    expect(authorize({ ...base, cookie: `${SESSION_COOKIE}=${session}`, host: 'evil.example' }))
       .toMatchObject({ ok: false, status: 403 });
+  });
+
+  it('widens the Host allowlist to the bound LAN address but never to a foreign name', () => {
+    const lan = allowedAuthorities({
+      host: '192.168.1.5', port: PORT, addresses: ['192.168.1.5'], hostname: 'box',
+    });
+    expect(hostAllowedIn(lan, `192.168.1.5:${PORT}`)).toBe(true);
+    expect(hostAllowedIn(lan, `127.0.0.1:${PORT}`)).toBe(true);
+    expect(hostAllowedIn(lan, `box:${PORT}`)).toBe(false);
+    expect(hostAllowedIn(lan, `evil.example:${PORT}`)).toBe(false);
+
+    const wildcard = allowedAuthorities({
+      host: '0.0.0.0', port: PORT, addresses: ['192.168.1.5', 'fe80::1'], hostname: 'box',
+    });
+    expect(hostAllowedIn(wildcard, `192.168.1.5:${PORT}`)).toBe(true);
+    expect(hostAllowedIn(wildcard, `[fe80::1]:${PORT}`)).toBe(true);
+    expect(hostAllowedIn(wildcard, `box.local:${PORT}`)).toBe(true);
+    expect(hostAllowedIn(wildcard, `evil.example:${PORT}`)).toBe(false);
+    expect(originAllowedIn(wildcard, `http://box:${PORT}`)).toBe(true);
+    expect(originAllowedIn(wildcard, 'http://evil.example')).toBe(false);
+    expect(allowedAuthorities({ host: DEFAULT_HOST, port: PORT, addresses: [] }).size).toBe(3);
   });
 
   it('rejects a body that is not a JSON object', () => {
@@ -181,13 +239,142 @@ describe('security checks', () => {
 });
 
 describe('http surface', () => {
-  it('refuses the page without the token and serves it with the token', async () => {
+  it('sends a browser without a session to /login and serves the app with one', async () => {
     const handle = await start();
-    const denied = await fetch(`http://127.0.0.1:${handle.port}/`);
-    expect(denied.status).toBe(401);
+    const denied = await fetch(`http://127.0.0.1:${handle.port}/`, { redirect: 'manual' });
+    expect(denied.status).toBe(303);
+    expect(denied.headers.get('location')).toBe('/login');
     const ok = await get(handle, '/');
     expect(ok.status).toBe(200);
     expect(await ok.text()).toContain('dashboard');
+  });
+
+  it('serves /healthz without a session and records itself in the state file', async () => {
+    const handle = await start();
+    const res = await fetch(`http://127.0.0.1:${handle.port}/healthz`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, pid: process.pid, port: handle.port });
+    const state = readWebState(home);
+    expect(state).toMatchObject({ pid: process.pid, port: handle.port, mode: 'foreground' });
+    expect(state?.controlKey.length).toBeGreaterThan(20);
+    expect(res.headers.get('set-cookie')).toBeNull();
+  });
+
+  it('answers 401 JSON on every API call without a session cookie', async () => {
+    const handle = await start();
+    for (const pathname of ['/api/state', '/api/state.md', '/api/models']) {
+      const res = await fetch(`http://127.0.0.1:${handle.port}${pathname}`);
+      expect(res.status).toBe(401);
+      if (pathname.startsWith('/api/')) {
+        expect(await res.json()).toMatchObject({ ok: false });
+      }
+    }
+  });
+
+  it('logs in through /login and rejects a wrong password', async () => {
+    const handle = await start();
+    const page = await fetch(`http://127.0.0.1:${handle.port}/login`);
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain('type="password"');
+
+    const wrong = await fetch(`http://127.0.0.1:${handle.port}/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ password: 'not-the-password' }).toString(),
+      redirect: 'manual',
+    });
+    expect(wrong.status).toBe(401);
+    expect(wrong.headers.get('set-cookie')).toBeNull();
+
+    const ok = await fetch(`http://127.0.0.1:${handle.port}/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ password: PASSWORD }).toString(),
+      redirect: 'manual',
+    });
+    expect(ok.status).toBe(303);
+    expect(ok.headers.get('set-cookie')).toMatch(/HttpOnly/);
+    expect(ok.headers.get('set-cookie')).toMatch(/SameSite=Strict/);
+    expect(ok.headers.get('location')).toBe('/');
+
+    // A session in the URL is no longer a thing; only the cookie counts.
+    const withQuery = await fetch(`http://127.0.0.1:${handle.port}/api/state?token=${PASSWORD}`);
+    expect(withQuery.status).toBe(401);
+  });
+
+  it('rate-limits five bad logins per minute from one address', async () => {
+    const handle = await start();
+    const attempt = (): Promise<Response> => fetch(`http://127.0.0.1:${handle.port}/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ password: 'wrong-password' }).toString(),
+      redirect: 'manual',
+    });
+    for (let i = 0; i < 5; i++) expect((await attempt()).status).toBe(401);
+    const blocked = await attempt();
+    expect(blocked.status).toBe(429);
+    expect(await blocked.text()).toContain('quá nhiều lần');
+  });
+
+  it('keeps the session across a restart on the same home', async () => {
+    const first = await start();
+    const cookie = cookieHeader(first);
+    await first.close();
+    servers = servers.filter((server) => server !== first);
+
+    const second = await start();
+    const res = await fetch(`http://127.0.0.1:${second.port}/api/state`, { headers: { cookie } });
+    expect(res.status).toBe(200);
+  });
+
+  it('revokes every session when the password changes', async () => {
+    const handle = await start();
+    const cookie = cookieHeader(handle);
+    expect((await fetch(`http://127.0.0.1:${handle.port}/api/state`, { headers: { cookie } })).status).toBe(200);
+
+    setPassword(home, 'a-brand-new-password');
+    expect((await fetch(`http://127.0.0.1:${handle.port}/api/state`, { headers: { cookie } })).status).toBe(401);
+    const fresh = await login(handle, 'a-brand-new-password');
+    expect((await fetch(`http://127.0.0.1:${handle.port}/api/state`, { headers: { cookie: fresh } })).status).toBe(200);
+  });
+
+  it('explains that no password is set instead of letting anyone in', async () => {
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), 'intec-web-nopass-'));
+    const handle = await start({ home: other });
+    const page = await fetch(`http://127.0.0.1:${handle.port}/login`);
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain('Chưa đặt mật khẩu');
+    const attempt = await fetch(`http://127.0.0.1:${handle.port}/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'password=anything',
+      redirect: 'manual',
+    });
+    expect(attempt.status).toBe(503);
+    const api = await fetch(`http://127.0.0.1:${handle.port}/api/state`);
+    expect(api.status).toBe(401);
+    expect((await api.json() as { error: string }).error).toMatch(/chưa đặt mật khẩu/);
+    await handle.close();
+    fs.rmSync(other, { recursive: true, force: true });
+  });
+
+  it('shuts down through the control endpoint and forgets its state file', async () => {
+    const handle = await start();
+    const state = readWebState(home);
+    expect(state).not.toBeNull();
+    const denied = await fetch(`http://127.0.0.1:${handle.port}${CONTROL_SHUTDOWN_PATH}`, {
+      method: 'POST',
+      headers: { [CONTROL_HEADER]: 'wrong-key' },
+    });
+    expect(denied.status).toBe(401);
+    const ok = await fetch(`http://127.0.0.1:${handle.port}${CONTROL_SHUTDOWN_PATH}`, {
+      method: 'POST',
+      headers: { [CONTROL_HEADER]: state!.controlKey },
+    });
+    expect(ok.status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(readWebState(home)).toBeNull();
+    await expect(fetch(`http://127.0.0.1:${handle.port}/healthz`)).rejects.toThrow();
   });
 
   it('serves built assets without the token but keeps them host-checked', async () => {
@@ -205,12 +392,12 @@ describe('http surface', () => {
     // WHATWG URL parsing collapses dot segments, and the root check is the second line of
     // defence; either way the response must never be a file from outside webRoot.
     for (const pathname of ['/assets/../../etc/passwd', '/assets/%2e%2e%2f%2e%2e%2fetc%2fpasswd']) {
-      const res = await raw(handle, { pathname, headers: { 'x-intec-token': handle.token } });
+      const res = await raw(handle, { pathname, headers: { cookie: cookieHeader(handle) } });
       expect([200, 403, 404]).toContain(res.status);
       expect(res.body).not.toContain('root:');
     }
     // A missing asset is a 404, never the single-page fallback.
-    const missing = await raw(handle, { pathname: '/assets/nope.js', headers: { 'x-intec-token': handle.token } });
+    const missing = await raw(handle, { pathname: '/assets/nope.js', headers: { cookie: cookieHeader(handle) } });
     expect(missing.status).toBe(404);
   });
 
@@ -315,7 +502,7 @@ describe('http surface', () => {
     expect(loadTodos(home).items[0].state).toBe('ready');
   });
 
-  it('rejects a POST without a token and an unknown action', async () => {
+  it('rejects a POST without a session cookie and an unknown action', async () => {
     seedProjects();
     seedQueue();
     const handle = await start();
@@ -393,7 +580,10 @@ describe('http surface', () => {
     seedQueue();
     const handle = await start();
     const controller = new AbortController();
-    const res = await fetch(`http://127.0.0.1:${handle.port}/api/events?token=${handle.token}`, { signal: controller.signal });
+    const res = await fetch(`http://127.0.0.1:${handle.port}/api/events`, {
+      headers: { cookie: cookieHeader(handle) },
+      signal: controller.signal,
+    });
     expect(res.headers.get('content-type')).toContain('text/event-stream');
     const reader = res.body!.getReader();
     const { value } = await reader.read();
