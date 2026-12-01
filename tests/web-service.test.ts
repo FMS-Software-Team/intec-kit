@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -213,6 +213,27 @@ describe('install and uninstall', () => {
     expect(bytes[0]).toBe(0xff);
     expect(bytes[1]).toBe(0xfe);
     expect(bytes.toString('utf16le')).toContain('<Task version="1.3"');
+  });
+});
+
+describe('CLI dry run', () => {
+  it('renders the plan before any password exists', async () => {
+    const { web } = await import('../src/commands.js');
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((line: string) => {
+      lines.push(String(line));
+    });
+    try {
+      await web(home, { 'dry-run': true, port: '4399' }, ['service', 'install']);
+    } finally {
+      spy.mockRestore();
+    }
+    const output = lines.join('\n');
+    expect(output).toContain('intec-web.service');
+    expect(output).toContain('ExecStart=');
+    expect(output).toContain('sẽ chạy: systemctl --user daemon-reload');
+    // A dry run writes nothing.
+    expect(fs.existsSync(serviceArtifactPath(home, 'linux'))).toBe(false);
   });
 });
 

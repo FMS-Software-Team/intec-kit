@@ -783,7 +783,10 @@ async function webService(home: string, flags: Record<string, string | boolean>,
   const dryRun = flags['dry-run'] === true;
   const log: Log = (line) => console.log(line);
   if (action === 'install') {
-    if (!loadAuth(home)) throw new Error('chưa đặt mật khẩu; chạy `intec web passwd` trước khi cài service');
+    // Rendering the unit is a preview; only a real install needs the password the server will ask for.
+    if (!dryRun && !loadAuth(home)) {
+      throw new Error('chưa đặt mật khẩu; chạy `intec web passwd` trước khi cài service');
+    }
     const result = installService({ context: serviceContextFor(home, port, host), dryRun, log });
     printServicePlan(result.plan, dryRun);
     if (!dryRun) {
