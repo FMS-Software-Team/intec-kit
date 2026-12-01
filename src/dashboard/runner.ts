@@ -20,6 +20,29 @@ export type TodoSpawn = (
   options: { cwd: string; env: NodeJS.ProcessEnv },
 ) => TodoChild;
 
+/** The `intec todo send` child: same spawn seam, plus stdin for the request text. */
+export interface TodoSendChild {
+  stdout: NodeJS.ReadableStream | null;
+  stderr: NodeJS.ReadableStream | null;
+  stdin: { end(text: string): void } | null;
+  on(event: 'close', listener: (code: number | null) => void): void;
+  on(event: 'error', listener: (error: Error) => void): void;
+}
+
+export type TodoSendSpawn = (
+  node: string,
+  args: string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv },
+) => TodoSendChild;
+
+export interface TodoSendSettings {
+  /** Test seam: replace the child process. */
+  spawn?: TodoSendSpawn;
+  node?: string;
+  cli?: string;
+  cwd?: string;
+}
+
 export interface TodoRunnerSettings {
   intervalMs?: number;
   /** Run one pass at startup too, so a queued todo does not wait a full interval. */
@@ -58,6 +81,19 @@ function defaultSpawn(node: string, args: string[], options: { cwd: string; env:
   });
 }
 
+function defaultSendSpawn(
+  node: string,
+  args: string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv },
+): TodoSendChild {
+  return spawn(node, args, {
+    cwd: options.cwd,
+    env: options.env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+}
+
 function commandArgs(home: string, cli: string): string[] {
   const args = [cli, 'todo', 'run'];
   // The queue is per-machine, so a service for another home must name it explicitly.
@@ -79,6 +115,54 @@ function pipeLines(stream: NodeJS.ReadableStream | null, prefix: string, log: (l
   stream.on('end', () => {
     if (pending.trim()) log(prefix + pending);
     pending = '';
+  });
+}
+
+export interface TodoSendResult {
+  code: number;
+  output: string;
+}
+
+/**
+ * Sends a follow-up in a child `intec todo send`, not here: an Orca launch or a
+ * `--wait-submit` terminal send would block the dashboard's event loop.
+ * The request goes through stdin so quoting never has to survive a shell.
+ */
+export function runTodoSend(
+  home: string,
+  id: number,
+  text: string,
+  settings: TodoSendSettings = {},
+): Promise<TodoSendResult> {
+  const node = settings.node ?? process.execPath;
+  const cli = settings.cli ?? defaultCliPath();
+  const spawnChild = settings.spawn ?? defaultSendSpawn;
+  const cwd = settings.cwd ?? process.cwd();
+  const args = [cli, 'todo', 'send', String(id), '--text-file', '-'];
+  // The queue is per-machine, so a service for another home must name it explicitly.
+  if (path.resolve(home) !== path.resolve(os.homedir())) args.push('--home', home);
+  const orca = resolveOrcaExecutable();
+  const env: NodeJS.ProcessEnv = { ...process.env, ...(orca ? { ORCA_CLI_COMMAND: orca } : {}) };
+
+  return new Promise((resolve) => {
+    let child: TodoSendChild;
+    try {
+      child = spawnChild(node, args, { cwd, env });
+    } catch (e) {
+      resolve({ code: -1, output: e instanceof Error ? e.message : String(e) });
+      return;
+    }
+    let output = '';
+    child.stdout?.on('data', (chunk: string | Buffer) => { output += chunk.toString(); });
+    child.stderr?.on('data', (chunk: string | Buffer) => { output += chunk.toString(); });
+    child.on('error', (e: Error) => resolve({ code: -1, output: output + e.message }));
+    // `close` fires after both pipes drained, so the error text is never cut off.
+    child.on('close', (code: number | null) => resolve({ code: code ?? -1, output }));
+    try {
+      child.stdin?.end(text);
+    } catch (e) {
+      resolve({ code: -1, output: output + (e instanceof Error ? e.message : String(e)) });
+    }
   });
 }
 

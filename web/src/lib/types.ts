@@ -53,6 +53,12 @@ export interface RunState {
   violations: RunViolation[];
 }
 
+export interface TodoFollowUp {
+  at: string;
+  text: string;
+  via: 'terminal' | 'launch';
+}
+
 export interface TodoView {
   id: number;
   projects: string[];
@@ -69,6 +75,7 @@ export interface TodoView {
   orcaSessionId: string | null;
   branch: string | null;
   error: string | null;
+  followUps?: TodoFollowUp[];
   run: RunState | null;
   stale: boolean;
   staleMinutes: number | null;

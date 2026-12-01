@@ -73,12 +73,12 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 | `intec remove <name>` | gỡ khỏi manifest + xoá bản cài trên **mọi** agent detect được (chỉ khi hash khớp lockfile); match theo `installAs`/basename hoặc `path` — một `installAs` dùng chung nhiều variant (khác `targets`) gỡ hết các entry khớp; `--delete-source` xoá luôn thư mục trong kit |
 | `intec new <name>` | scaffold skill mới (SKILL.md + frontmatter) và đăng ký vào manifest |
 | `intec project list\|add\|remove\|resolve` | quản lý registry dự án per-máy `~/.config/intec/projects.yaml` (chạy được từ mọi thư mục); `resolve <a,b> --json` trả `cwd` tuyệt đối + Orca repo id cho skill `advise-dispatch` |
-| `intec todo add\|list\|ask\|reply\|run\|wait\|approve\|retry\|cancel\|unblock` | hàng đợi brief per-máy `~/.config/intec/todos.yaml`: xếp việc, giao qua Orca theo slot, khai báo phụ thuộc; `intec web` chạy `todo run` mỗi 90 giây |
+| `intec todo add\|list\|ask\|reply\|send\|run\|wait\|approve\|retry\|cancel\|unblock` | hàng đợi brief per-máy `~/.config/intec/todos.yaml`: xếp việc, giao qua Orca theo slot, khai báo phụ thuộc, giao thêm việc cho worker đã xong; `intec web` chạy `todo run` mỗi 90 giây |
 | `intec web` | dashboard để xem dự án, todo, task pi đang chạy; duyệt/huỷ/retry todo, đặt model/effort mặc định, và tự chạy `intec todo run` mỗi 90 giây. `passwd` đặt mật khẩu; `start`/`stop`/`status`/`restart`/`logs` chạy nền; `service install\|uninstall\|status` cài service tự khởi động |
 
 ## Flags
 
-`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove) · `--cwd <path>` / `--role <role>` (project add) · `--json` (project list/resolve, todo list) · `--brief-file <f>|-` / `--project a,b` / `--model <id>` / `--effort <level>` / `--name <name>` / `--after 1,2` / `--now` (todo add) · `--all` (todo list kèm `approved`/`cancelled`) · `--timeout <s>` / `--interval <s>` / `--ignore-input` / `--json` (todo wait) · `--json` (todo ask) · `--text-file <f>|-` (todo reply) · `--yes` / `--reconfigure` / `--project <name>=<path>` / `--password-stdin` / `--model` / `--effort` (setup) · `--port <n>` (web, mặc định 4317 và **không** tự đổi port) · `--host <addr>` (web, mặc định 127.0.0.1; `0.0.0.0` mở LAN) · `--password-stdin` (web passwd) · `--lines <n>` / `--follow` (web logs)
+`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove) · `--cwd <path>` / `--role <role>` (project add) · `--json` (project list/resolve, todo list) · `--brief-file <f>|-` / `--project a,b` / `--model <id>` / `--effort <level>` / `--name <name>` / `--after 1,2` / `--now` (todo add) · `--all` (todo list kèm `approved`/`cancelled`) · `--timeout <s>` / `--interval <s>` / `--ignore-input` / `--json` (todo wait) · `--json` (todo ask) · `--text-file <f>|-` (todo reply, todo send) · `--yes` / `--reconfigure` / `--project <name>=<path>` / `--password-stdin` / `--model` / `--effort` (setup) · `--port <n>` (web, mặc định 4317 và **không** tự đổi port) · `--host <addr>` (web, mặc định 127.0.0.1; `0.0.0.0` mở LAN) · `--password-stdin` (web passwd) · `--lines <n>` / `--follow` (web logs)
 
 ## Hàng đợi todo per-máy
 
@@ -137,7 +137,7 @@ Extension `intec-status` ghi trạng thái phiên pi vào `~/.local/state/intec/
 `workspace` (worktree chính + worktree phụ), `report`, `reportMissing`, `violations`. Schema trung
 lập runner: `runner: "pi"` là một field, không phải hình dạng riêng của pi.
 
-`maxParallel` là N toàn máy, sửa trực tiếp trong file (mặc định 2). Trạng thái: `ready → dispatching → running → done → approved`, cộng `failed`, `blocked`, `cancelled`.
+`maxParallel` là N toàn máy, sửa trực tiếp trong file (mặc định 2). Trạng thái: `ready → dispatching → running → done → approved`, cộng `failed`, `blocked`, `cancelled`. Một todo `done`, hoặc `failed` còn worktree, nhận thêm việc bằng `intec todo send` và quay lại `running`; lần gửi được ghi vào `followUps` (chỉ ghi khi có) nên YAML cũ không có field này vẫn đọc được.
 
 | lệnh | tác dụng |
 |---|---|
@@ -145,6 +145,7 @@ lập runner: `runner: "pi"` là một field, không phải hình dạng riêng 
 | `intec todo list [--json] [--all]` | xem queue; mặc định ẩn `approved`/`cancelled`. Todo có agent đang chờ người hiện `running (chờ bạn)` theo lượt đồng bộ gần nhất |
 | `intec todo ask [--json]` | đồng bộ với Orca rồi liệt kê các agent đang chờ bạn (`blocked`/`waiting` trong `orca agent list`), kèm tin nhắn cuối của agent (thường là câu hỏi) và lệnh trả lời |
 | `intec todo reply <id> <câu trả lời>` / `--text-file <f>\|-` | gõ câu trả lời vào terminal của agent trong worktree todo (`orca terminal send --enter`) như người ngồi trước bàn phím; báo lỗi nếu không có hoặc có nhiều hơn một terminal agent đang mở |
+| `intec todo send <id> <yêu cầu>` / `--text-file <f>\|-` | giao thêm việc hoặc yêu cầu chỉnh sửa cho worker của một todo `done`/`failed` đã có worktree, rồi đưa todo về `running`. Còn đúng một terminal của chính agent đó trong worktree thì gõ yêu cầu vào đó và giữ phiên cũ; không còn terminal agent thì `orca agent launch --worktree path:<worktree>` mở agent mới trong worktree đã có (cần model cấu hình). Terminal shell thường không bao giờ bị gõ vào; có từ hai terminal agent trở lên thì từ chối và báo gửi trong Orca. Không chờ slot vì worktree đã thuộc todo; `runs/<id>.json` được giữ nguyên |
 | `intec todo run` | một lượt rồi thoát: đồng bộ trạng thái từ `orca-ide agent list --json`, trả slot cho agent đã done hoặc biến mất, rồi giao theo thứ tự id tới khi đủ N |
 | `intec todo approve <id>` | đánh dấu đã review + merge (chỉ từ `done`); in các todo vừa được mở khoá |
 | `intec todo retry <id>` / `cancel <id>` / `unblock <id>` | `failed → ready`, `→ cancelled`, `blocked → ready` |
@@ -254,13 +255,14 @@ manager. Với `--home` khác home thật, lệnh chỉ ghi file và bỏ qua se
 | `POST /api/projects` | `{mode:"orca"}` hoặc `{mode:"path"}`: kiểm git repo, `orca repo add` nếu Orca chưa biết, rồi ghi `projects.yaml` |
 | `POST /api/projects/remove` | xoá alias khỏi registry (không đụng queue/worktree) |
 | `POST /api/todos/<id>/approve\|cancel\|retry` | đúng ba thao tác của queue; web **không** tạo todo |
+| `POST /api/todos/<id>/send` | `{text}`: giao thêm việc cho todo `done`/`failed`; server spawn `intec todo send <id> --text-file -` trong tiến trình con (Orca đồng bộ + `--wait-submit` không được chặn dashboard), trả `200 {ok:true}` hoặc `400` kèm output lỗi của con |
 | `POST /api/settings` | `maxParallel` + `defaults`; runner bị khoá ở `pi` |
 
 Giao diện: trang mặc định "Cần bạn xử lý" (agent chờ, todo `done` chờ duyệt, `failed`/`blocked`,
 thiếu báo cáo, nhãn "có thể treo" khi đang chạy mà hoạt động cuối quá 10 phút) và "Đang chạy" bên
 dưới; sidebar có Todos / Dự án / Cài đặt, góc trên hiện đúng host đang mở. Trạng thái luôn là icon +
 chữ + màu. Bấm một dòng mở drawer: checklist pi-todo, token/context, vi phạm guard, báo cáo markdown,
-brief.
+brief. Todo `done`/`failed` còn worktree có thêm ô "Giao thêm việc": gửi yêu cầu mới rồi theo dõi lại như một lượt chạy, kèm lịch sử các lần gửi (`followUps`).
 
 ## Hai extension pi
 
