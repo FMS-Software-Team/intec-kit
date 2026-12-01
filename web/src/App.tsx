@@ -177,19 +177,6 @@ function Dashboard() {
     };
   }, [snapshot]);
 
-  if (!api.hasToken) {
-    return (
-      <Centered>
-        <div className="rounded-lg border border-line bg-panel p-6">
-          <h1 className="text-base font-semibold text-ink">Thiếu token truy cập</h1>
-          <p className="mt-2 text-xs text-ink-dim">
-            Mở đúng URL mà lệnh <code className="rounded bg-sunken px-1.5 py-0.5 font-mono text-ink">intec web</code> in ra để xác thực phiên cục bộ.
-          </p>
-        </div>
-      </Centered>
-    );
-  }
-
   if (!snapshot) {
     if (error) {
       return (
@@ -220,7 +207,7 @@ function Dashboard() {
           {!isCompact ? (
             <div className="min-w-0">
               <div className="truncate text-[13px] font-semibold tracking-tight text-ink">intec web</div>
-              <div className="truncate text-[11px] text-ink-faint">127.0.0.1 · cục bộ</div>
+              <div className="truncate text-[11px] text-ink-faint">{window.location.host}</div>
             </div>
           ) : null}
         </div>
