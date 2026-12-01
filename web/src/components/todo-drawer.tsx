@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
-  AlertTriangle, Check, CheckCircle2, CircleDashed, Copy, Loader2, ShieldAlert, X,
+  AlertTriangle, Check, CheckCircle2, CircleDashed, Copy, Loader2, Send, ShieldAlert, X,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { contextLabel, copyText, relative } from '../lib/format';
@@ -32,6 +32,8 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
   const [confirmApprove, setConfirmApprove] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [request, setRequest] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [unlocked, setUnlocked] = useState<{ id: number; name: string }[] | null>(null);
 
@@ -41,6 +43,8 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
       setConfirmCancel(false);
       setError(null);
       setUnlocked(null);
+      setRequest('');
+      setSending(false);
     }
   }, [todo]);
 
@@ -53,6 +57,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
       ? Math.min(100, Math.round((run.tokens.used / run.tokens.contextWindow) * 100))
       : null;
   const dependents = todos.filter((item) => item.after.includes(todo.id));
+  const canSend = (todo.state === 'done' || todo.state === 'failed') && Boolean(todo.worktreePath);
   const configuredModel = run?.configuredModel ?? todo.model;
   const actualModel = run?.model ?? null;
   const modelDrift = Boolean(configuredModel && actualModel && configuredModel !== actualModel);
@@ -99,6 +104,26 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
     }
   }
 
+  async function send(): Promise<void> {
+    if (!todo) return;
+    const text = request.trim();
+    if (!text) return;
+    setSending(true);
+    setError(null);
+    try {
+      await api.send(todo.id, text);
+      setRequest('');
+      toast.push(`Đã giao việc tiếp cho #${todo.id}; worker chạy lại`, 'success');
+      onRefresh();
+    } catch (e) {
+      const msg = e instanceof ApiError ? e.message : String(e);
+      setError(msg);
+      toast.push(msg, 'error');
+    } finally {
+      setSending(false);
+    }
+  }
+
   function copySummaryMarkdown(): void {
     if (!todo) return;
     const lines = [
@@ -123,6 +148,13 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
         : []),
     ];
     void copy('tóm tắt Markdown', lines.join('\n'));
+  }
+
+  function modelBadge() {
+    if (!configuredModel) return <Badge tone="danger">Chưa cấu hình</Badge>;
+    if (modelDrift) return <Badge tone="attention">Lệch model</Badge>;
+    if (actualModel) return <Badge tone="accent">Khớp cấu hình</Badge>;
+    return <Badge tone="neutral">Đã gán</Badge>;
   }
 
   const completedChecks = run ? run.checklist.filter((item) => item.status === 'completed').length : 0;
@@ -187,15 +219,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
               <span className="text-[11px] font-medium uppercase tracking-wider text-ink-faint">
                 Chính sách Model
               </span>
-              {!configuredModel ? (
-                <Badge tone="danger">Chưa cấu hình</Badge>
-              ) : modelDrift ? (
-                <Badge tone="attention">Lệch model</Badge>
-              ) : actualModel ? (
-                <Badge tone="accent">Khớp cấu hình</Badge>
-              ) : (
-                <Badge tone="neutral">Đã gán</Badge>
-              )}
+              {modelBadge()}
             </div>
             <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
               <div>
@@ -232,7 +256,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
                 <span>Token / context</span>
                 <span className="font-mono text-ink-dim num">{tokens ?? 'Chưa có'}</span>
               </div>
-              {tokenPercent !== null ? (
+              {tokenPercent === null ? null : (
                 <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-sunken">
                   <div
                     className={cn(
@@ -242,7 +266,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
                     style={{ width: `${tokenPercent}%` }}
                   />
                 </div>
-              ) : null}
+              )}
             </div>
             <div className="col-span-2">
               <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-ink-faint">
@@ -309,6 +333,54 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
             <SectionTitle>Báo cáo kết thúc</SectionTitle>
             <ReportBlock run={run} />
           </section>
+
+          {canSend ? (
+            <section>
+              <SectionTitle>Giao thêm việc</SectionTitle>
+              <div className="space-y-2 rounded-lg border border-line bg-sunken p-3">
+                <textarea
+                  value={request}
+                  onChange={(event) => setRequest(event.target.value)}
+                  rows={3}
+                  placeholder="Yêu cầu chỉnh sửa hoặc việc tiếp theo cho worker…"
+                  className="w-full resize-y rounded-md border border-line bg-panel px-2.5 py-2 text-xs text-ink placeholder:text-ink-faint"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-ink-faint">
+                    Worker cũ nhận qua terminal của nó, hoặc một agent mới chạy tiếp trong worktree này.
+                  </span>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={sending || !request.trim()}
+                    onClick={() => void send()}
+                  >
+                    {sending ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />} Gửi &amp; chạy lại
+                  </Button>
+                </div>
+              </div>
+            </section>
+          ) : null}
+
+          {todo.followUps?.length ? (
+            <section>
+              <SectionTitle>Việc đã giao thêm ({todo.followUps.length})</SectionTitle>
+              <ul className="space-y-1.5">
+                {todo.followUps.map((followUp, index) => (
+                  <li
+                    key={`${followUp.at}-${index}`}
+                    className="rounded-md border border-line bg-sunken px-3 py-2 text-xs"
+                  >
+                    <div className="mb-1 flex items-center gap-2 text-[11px] text-ink-faint">
+                      <Badge tone="neutral">{followUp.via === 'terminal' ? 'terminal' : 'agent mới'}</Badge>
+                      <span className="num">{relative(followUp.at)}</span>
+                    </div>
+                    <p className="whitespace-pre-wrap text-ink-dim">{followUp.text}</p>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
 
           {run && run.violations.length > 0 ? (
             <section>

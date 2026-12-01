@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import YAML from 'yaml';
 import {
   allowedAuthorities, authorize, hostAllowed, hostAllowedIn, loopbackAuthorities, originAllowed,
@@ -18,6 +19,7 @@ import type { OrcaRepo, OrcaRun } from '../src/projects.js';
 import { registryPath, loadRegistry } from '../src/projects.js';
 import { saveTodos, todosPath, loadTodos, type TodoQueue } from '../src/todos.js';
 import { writeRun } from '../src/dashboard/runs.js';
+import type { TodoSendChild, TodoSendSpawn } from '../src/dashboard/runner.js';
 
 const PASSWORD = 'intec-test-password';
 
@@ -58,6 +60,37 @@ function fakeOrca(calls: string[][], list: OrcaRepo[] = repos(), agents: unknown
     if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents } });
     throw new Error(`unexpected orca call: ${args.join(' ')}`);
   };
+}
+
+/** A child stand-in: records the args, answers stdin, then closes with the given code. */
+function fakeSend(result: { code: number; stdout?: string; stderr?: string }): {
+  spawn: TodoSendSpawn;
+  calls: { args: string[]; env: NodeJS.ProcessEnv; text: string }[];
+} {
+  const calls: { args: string[]; env: NodeJS.ProcessEnv; text: string }[] = [];
+  const spawn: TodoSendSpawn = (_node, args, options) => {
+    const entry = { args, env: options.env, text: '' };
+    calls.push(entry);
+    const events = new EventEmitter();
+    const stdout = new EventEmitter();
+    const stderr = new EventEmitter();
+    const stdin = {
+      end: (text: string): void => {
+        entry.text = text;
+        setImmediate(() => {
+          if (result.stdout) stdout.emit('data', result.stdout);
+          if (result.stderr) stderr.emit('data', result.stderr);
+          events.emit('close', result.code);
+        });
+      },
+    };
+    return Object.assign(events, {
+      stdout: stdout as unknown as NodeJS.ReadableStream,
+      stderr: stderr as unknown as NodeJS.ReadableStream,
+      stdin,
+    }) as unknown as TodoSendChild;
+  };
+  return { spawn, calls };
 }
 
 function seedProjects(): void {
@@ -520,6 +553,55 @@ describe('http surface', () => {
     expect(res.status).toBe(200);
     expect(fs.existsSync(runFile)).toBe(false);
     expect(loadTodos(home).items[0].state).toBe('ready');
+  });
+
+  it('sends more work through a child that reads the text from stdin', async () => {
+    seedProjects();
+    seedQueue();
+    const fake = fakeSend({ code: 0 });
+    const handle = await start({ todoSend: { spawn: fake.spawn } });
+    const res = await get(handle, '/api/todos/1/send', {
+      method: 'POST',
+      headers: { origin: `http://127.0.0.1:${handle.port}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'Thêm test\ncho endpoint' }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0].args.slice(1)).toEqual(['todo', 'send', '1', '--text-file', '-', '--home', home]);
+    expect(fake.calls[0].text).toBe('Thêm test\ncho endpoint');
+    // The queue itself is written by the child, so the server never touches it here.
+    expect(loadTodos(home).items[0].state).toBe('done');
+  });
+
+  it('refuses an empty send text before spawning anything', async () => {
+    seedProjects();
+    seedQueue();
+    const fake = fakeSend({ code: 0 });
+    const handle = await start({ todoSend: { spawn: fake.spawn } });
+    const res = await get(handle, '/api/todos/1/send', {
+      method: 'POST',
+      headers: { origin: `http://127.0.0.1:${handle.port}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ text: '   ' }),
+    });
+    expect(res.status).toBe(400);
+    expect((await res.json() as { error: string }).error).toMatch(/text is required/);
+    expect(fake.calls).toEqual([]);
+  });
+
+  it('reports the child output verbatim when the send fails', async () => {
+    seedProjects();
+    seedQueue();
+    const message = 'intec: todo #1 is approved; queue the follow-up work with: intec todo add --after 1';
+    const fake = fakeSend({ code: 1, stderr: `${message}\n` });
+    const handle = await start({ todoSend: { spawn: fake.spawn } });
+    const res = await get(handle, '/api/todos/1/send', {
+      method: 'POST',
+      headers: { origin: `http://127.0.0.1:${handle.port}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'x' }),
+    });
+    expect(res.status).toBe(400);
+    expect((await res.json() as { error: string }).error).toContain(message);
   });
 
   it('rejects a POST without a session cookie and an unknown action', async () => {
