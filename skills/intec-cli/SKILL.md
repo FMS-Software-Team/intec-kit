@@ -38,7 +38,9 @@ package (`intec list` in ra nguồn). Ở chế độ package, `new`/`remove` b�
 | `intec project add <name> --cwd <path>` | Thêm dự án (`--role`, mặc định `dev`) | Từ chối `cwd` không tồn tại trừ khi `--force` |
 | `intec project remove <name>` | Gỡ dự án khỏi registry | |
 | `intec project resolve <a,b>` | Map alias → `cwd` tuyệt đối + Orca repo id + base | Exit 1 nếu alias lạ, `cwd` thiếu, repo chưa vào Orca; `--json` |
-| `intec todo wait <id[,id]>` | Chờ todo kết thúc để điều phối bước tiếp; tự đồng bộ trạng thái từ Orca, không giao việc | Exit `0` done/approved · `2` failed/cancelled/blocked · `3` hết `--timeout <s>`; `--interval <s>` (mặc định 15), `--json` |
+| `intec todo wait <id[,id]>` | Chờ todo kết thúc để điều phối bước tiếp; tự đồng bộ trạng thái từ Orca, không giao việc | Exit `0` done/approved · `2` failed/cancelled/blocked · `3` hết `--timeout <s>` · `4` agent chờ người trả lời (`--ignore-input` để chờ tiếp); `--interval <s>` (mặc định 15), `--json` |
+| `intec todo ask` | Liệt kê agent todo đang chờ người (Orca `blocked`/`waiting`) kèm câu hỏi cuối | `--json`; đồng bộ với Orca trước khi in |
+| `intec todo reply <id> <câu trả lời>` | Gõ câu trả lời vào terminal agent của todo và submit | `--text-file <f>\|-` cho câu trả lời dài; chỉ với todo `running` |
 
 Flags: `--agent pi,omp,codex,claude` · `--skill a,b` · `--dry-run` · `--force` ·
 `--no-pull` · `--home <dir>` (test với HOME giả) · `--cwd`/`--role`/`--json` (project).

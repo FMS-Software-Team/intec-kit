@@ -8,6 +8,7 @@ import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
   findAgent, isEligible, listAgents, loadTodos, MISSING_MODEL_ERROR, parseWorktreeCreate,
   reconcileQueue, retryLaunchId, retryTodo, runQueue, saveTodos, todosPath, unblockTodo,
+  findAgentTerminal, replyTodo, todosNeedingInput, UNATTENDED_NOTE,
   updateQueueSettings, waitForTodos, type AgentRow, type TodoDefaults, type TodoItem, type TodoQueue,
 } from '../src/todos.js';
 import { todo as todoCommand } from '../src/commands.js';
@@ -653,7 +654,9 @@ describe('wait', () => {
       expect(process.exitCode).toBe(0);
       expect(JSON.parse(out.join('\n'))).toEqual({
         outcome: 'done',
-        items: [{ id: 1, name: 'job-1', state: 'done', error: null, worktreePath: '/w/1', branch: 'b1' }],
+        items: [{
+          id: 1, name: 'job-1', state: 'done', error: null, worktreePath: '/w/1', branch: 'b1', needsInput: false, question: null,
+        }],
       });
       out.length = 0;
       await todoCommand(home, {}, ['wait', '1,2']);
@@ -664,6 +667,122 @@ describe('wait', () => {
     } finally {
       console.log = original;
       process.exitCode = 0;
+    }
+  });
+});
+
+describe('agents waiting for a person', () => {
+  const wt = () => worktreeFor('job-1');
+  const running = (overrides: Partial<TodoItem> = {}) => baseItem(1, { state: 'running', worktreePath: wt(), ...overrides });
+
+  function orcaWith(agents: AgentRow[], terminals: unknown[] = [], sends: string[][] = []): OrcaRun {
+    return (_cmd, args) => {
+      if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents } });
+      if (args[0] === 'terminal' && args[1] === 'list') return JSON.stringify({ ok: true, result: { terminals } });
+      if (args[0] === 'terminal' && args[1] === 'send') {
+        sends.push(args);
+        return JSON.stringify({ ok: true, result: {} });
+      }
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+  }
+
+  it('flags a blocked or waiting agent with its last message, and clears the flag when it works again', () => {
+    for (const state of ['blocked', 'waiting']) {
+      seed([running()]);
+      const agents: AgentRow[] = [{ worktreeId: `repo-be::${wt()}`, state, lastAssistantMessage: 'Dùng Postgres hay SQLite?' }];
+      const items = todosNeedingInput(home, { run: orcaWith(agents), cmd: 'orca-ide' });
+      expect(items.map((i) => [i.id, i.question])).toEqual([[1, 'Dùng Postgres hay SQLite?']]);
+      expect(fs.readFileSync(todosPath(home), 'utf-8')).toContain('needsInput: true');
+
+      agents[0].state = 'working';
+      expect(todosNeedingInput(home, { run: orcaWith(agents), cmd: 'orca-ide' })).toEqual([]);
+      const item = loadTodos(home).items[0];
+      expect(item.state).toBe('running');
+      expect(item.needsInput).toBeUndefined();
+      expect(fs.readFileSync(todosPath(home), 'utf-8')).not.toContain('needsInput');
+    }
+  });
+
+  it('wait returns needs-input unless told to ignore it, and the CLI exits 4', async () => {
+    const agents: AgentRow[] = [{ worktreeId: `repo-be::${wt()}`, state: 'waiting', lastAssistantMessage: 'Q?' }];
+    seed([running()]);
+    const result = await waitForTodos(home, [1], { run: orcaWith(agents), cmd: 'orca-ide' });
+    expect(result.outcome).toBe('needs-input');
+    expect(result.items[0].question).toBe('Q?');
+
+    let t = 0;
+    const ignored = await waitForTodos(home, [1], {
+      run: orcaWith(agents), cmd: 'orca-ide', ignoreInput: true, timeoutMs: 1_000,
+      now: () => t, sleep: async (ms) => { t += ms; },
+    });
+    expect(ignored.outcome).toBe('timeout');
+
+    process.env.ORCA_CLI_COMMAND = 'orca-missing-for-test';
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    const originalError = console.error;
+    console.error = () => {};
+    try {
+      // Orca cannot be reached here, so the wait reads the flag the earlier pass saved.
+      await todoCommand(home, {}, ['wait', '1']);
+      expect(process.exitCode).toBe(4);
+      expect(out.at(-1)).toMatch(/waiting for you: #1/);
+    } finally {
+      console.log = original;
+      console.error = originalError;
+      process.exitCode = 0;
+    }
+  });
+
+  it('reply types the answer into the agent terminal and clears the flag', () => {
+    seed([running({ needsInput: true, question: 'Q?' })]);
+    const sends: string[][] = [];
+    const terminals = [
+      { handle: 'term_shell', connected: true, writable: true, agentIdentity: null },
+      { handle: 'term_pi', connected: true, writable: true, agentIdentity: 'pi' },
+    ];
+    const result = replyTodo(home, 1, '  Dùng Postgres  ', { run: orcaWith([], terminals, sends), cmd: 'orca-ide' });
+    expect(result.terminal).toBe('term_pi');
+    expect(sends).toEqual([[
+      'terminal', 'send', '--terminal', 'term_pi', '--text', 'Dùng Postgres', '--enter', '--wait-submit', '10', '--json',
+    ]]);
+    expect(loadTodos(home).items[0].needsInput).toBeUndefined();
+  });
+
+  it('reply refuses a todo that is not running, an empty answer, and an ambiguous terminal', () => {
+    seed([baseItem(1, { state: 'done', worktreePath: wt() })]);
+    expect(() => replyTodo(home, 1, 'x', { run: orcaWith([]), cmd: 'orca-ide' })).toThrow(/only a running todo/);
+    seed([running()]);
+    expect(() => replyTodo(home, 1, '   ', { run: orcaWith([]), cmd: 'orca-ide' })).toThrow(/empty/);
+    expect(() => findAgentTerminal(running(), 'orca-ide', orcaWith([], []))).toThrow(/no live terminal/);
+    const two = [{ handle: 'a', agentIdentity: 'pi' }, { handle: 'b', agentIdentity: 'pi' }];
+    expect(() => findAgentTerminal(running(), 'orca-ide', orcaWith([], two))).toThrow(/2 terminals/);
+    const closed = [{ handle: 'a', agentIdentity: 'pi', connected: false }, { handle: 'b' }];
+    expect(findAgentTerminal(running(), 'orca-ide', orcaWith([], closed))).toBe('b');
+  });
+
+  it('intec todo ask prints the question and the reply command', () => {
+    process.env.ORCA_CLI_COMMAND = 'orca-missing-for-test';
+    seed([running({ needsInput: true, question: 'Dòng 1\nDòng 2', orcaSessionId: 's-1' }), baseItem(2)]);
+    const out: string[] = [];
+    const original = console.log;
+    const originalError = console.error;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    console.error = () => {};
+    try {
+      todoCommand(home, {}, ['ask']);
+      const text = out.join('\n');
+      expect(text).toContain('#1 job-1');
+      expect(text).toContain('  Dòng 1\n  Dòng 2');
+      expect(text).toContain('intec todo reply 1');
+      out.length = 0;
+      todoCommand(home, { json: true }, ['ask']);
+      expect(JSON.parse(out.join('\n')).items.map((i: { id: number }) => i.id)).toEqual([1]);
+    } finally {
+      console.log = original;
+      console.error = originalError;
     }
   });
 });
@@ -764,14 +883,15 @@ describe('orca output', () => {
 });
 
 describe('start prompt', () => {
-  it('puts /ak-cook first and appends extra worktrees', () => {
+  it('puts /ak-cook first, then the unattended note, and appends extra worktrees', () => {
     const prompt = buildStartPrompt('Objective: x\n', [{ name: 'web', path: '/w/web' }]);
-    expect(prompt.startsWith('/ak-cook\n\nObjective: x')).toBe(true);
+    expect(prompt.startsWith(`/ak-cook\n\n${UNATTENDED_NOTE}\n\nObjective: x`)).toBe(true);
     expect(prompt).toContain('- web: /w/web');
   });
 
-  it('keeps the brief alone when there is no extra repo', () => {
-    expect(buildStartPrompt('Objective: x', [])).toBe('/ak-cook\n\nObjective: x');
+  it('keeps the brief after the note when there is no extra repo', () => {
+    expect(buildStartPrompt('Objective: x', [])).toBe(`/ak-cook\n\n${UNATTENDED_NOTE}\n\nObjective: x`);
+    expect(UNATTENDED_NOTE).toMatch(/không có người trông/);
   });
 
   it('creates extra repos without an agent and passes their paths to the main launch', () => {
