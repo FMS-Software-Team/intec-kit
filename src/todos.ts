@@ -42,6 +42,10 @@ export interface TodoItem {
   operationId: string | null;
   branch: string | null;
   error: string | null;
+  /** The agent stopped for a person (Orca state blocked/waiting); set by each reconcile pass. */
+  needsInput?: boolean;
+  /** The agent's last message while it waits, so the question can be read without Orca. */
+  question?: string | null;
 }
 
 /** What `intec todo add` uses when a flag is absent; edited from `intec web` Settings. */
@@ -170,6 +174,7 @@ function parseItem(raw: unknown, where: string): TodoItem {
     operationId: optionalString(o.operationId),
     branch: optionalString(o.branch),
     error: optionalString(o.error),
+    ...(o.needsInput === true ? { needsInput: true, question: optionalString(o.question) } : {}),
   };
 }
 
@@ -216,6 +221,7 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     operationId: item.operationId,
     branch: item.branch,
     error: item.error,
+    ...(item.needsInput ? { needsInput: true, question: item.question ?? null } : {}),
   };
 }
 
@@ -501,6 +507,15 @@ export interface AgentRow {
   state?: string | null;
   worktreeId?: string | null;
   agent?: string | null;
+  lastAssistantMessage?: string | null;
+}
+
+/** Orca states that mean the agent stopped for a person; which one appears depends on the agent. */
+export const NEEDS_INPUT_AGENT_STATES: readonly string[] = ['blocked', 'waiting'];
+
+function clearNeedsInput(item: TodoItem): void {
+  delete item.needsInput;
+  delete item.question;
 }
 
 export function errorText(e: unknown): string {
@@ -610,9 +625,21 @@ export interface ExtraRepo {
   path: string;
 }
 
-/** `/ak-cook` first, then the brief, then the extra worktrees the agent may edit. */
+/**
+ * Todo agents run with nobody watching the terminal, so they must decide instead of asking.
+ * A question that is truly needed surfaces through `intec todo ask` and is answered with
+ * `intec todo reply`.
+ */
+export const UNATTENDED_NOTE = [
+  'Chế độ chạy: bạn là worker chạy không có người trông terminal.',
+  'Không dừng lại để hỏi xác nhận hay nhờ chọn phương án: tự chọn phương án an toàn và hợp lý nhất, ghi rõ giả định vào báo cáo cuối, rồi làm tiếp.',
+  'Chỉ dừng để hỏi khi thật sự bị chặn: thiếu quyền hoặc thông tin không thể tự suy ra, hoặc sắp làm thao tác phá huỷ/không đảo ngược được.',
+  'Khi phải hỏi, viết một câu hỏi ngắn kèm đủ ngữ cảnh và các lựa chọn để người đọc trả lời được mà không cần xem lại phiên.',
+].join('\n');
+
+/** `/ak-cook` first, the unattended-run note, then the brief and the extra worktrees the agent may edit. */
 export function buildStartPrompt(brief: string, extras: ExtraRepo[]): string {
-  const parts = ['/ak-cook', '', brief.trim()];
+  const parts = ['/ak-cook', '', UNATTENDED_NOTE, '', brief.trim()];
   if (extras.length) {
     parts.push(
       '',
@@ -762,15 +789,23 @@ function reconcileRunning(queue: TodoQueue, cmd: string, run: OrcaRun, report: R
     const agent = findAgent(agents, item.worktreePath);
     if (!agent) {
       item.state = 'done';
+      clearNeedsInput(item);
       report.completed.push(item.id);
       continue;
     }
     if (!item.orcaSessionId && agent.orcaSessionId) item.orcaSessionId = agent.orcaSessionId;
     if (agent.state === 'done') {
       item.state = 'done';
+      clearNeedsInput(item);
       report.completed.push(item.id);
     } else {
       item.state = 'running';
+      if (agent.state && NEEDS_INPUT_AGENT_STATES.includes(agent.state)) {
+        item.needsInput = true;
+        item.question = normalizeOptional(agent.lastAssistantMessage);
+      } else {
+        clearNeedsInput(item);
+      }
     }
   }
 }
@@ -916,11 +951,13 @@ export function reconcileQueue(home: string, options: RunOptions = {}): RunRepor
   }
 }
 
-export type WaitOutcome = 'done' | 'failed' | 'timeout';
+export type WaitOutcome = 'done' | 'failed' | 'needs-input' | 'timeout';
 
 export interface WaitOptions extends RunOptions {
   /** Give up after this long; absent or 0 waits without a limit. */
   timeoutMs?: number;
+  /** Keep waiting while an agent waits for a person, instead of returning `needs-input`. */
+  ignoreInput?: boolean;
   /** Pause between checks (default 15s). */
   intervalMs?: number;
   /** Called once per todo whenever its state differs from the last check (and on the first one). */
@@ -935,8 +972,8 @@ export interface WaitResult {
 }
 
 /**
- * Blocks until every id is done/approved, any id ends failed/cancelled/blocked, or the timeout
- * passes. It never dispatches: a `ready` todo still waits for `intec web` or `intec todo run`.
+ * Blocks until every id is done/approved, any id ends failed/cancelled/blocked, an agent
+ * stops for a person (unless `ignoreInput`), or the timeout passes. It never dispatches: a `ready` todo still waits for `intec web` or `intec todo run`.
  * An Orca error during a check is logged and the wait goes on.
  */
 export async function waitForTodos(home: string, ids: number[], options: WaitOptions = {}): Promise<WaitResult> {
@@ -964,9 +1001,107 @@ export async function waitForTodos(home: string, ids: number[], options: WaitOpt
       }
     }
     if (items.some((i) => WAIT_FAILURE_STATES.includes(i.state))) return { outcome: 'failed', items };
+    if (!options.ignoreInput && items.some((i) => i.state === 'running' && i.needsInput)) {
+      return { outcome: 'needs-input', items };
+    }
     if (items.every((i) => WAIT_SUCCESS_STATES.includes(i.state))) return { outcome: 'done', items };
     if (deadline !== null && now() >= deadline) return { outcome: 'timeout', items };
     await sleep(deadline === null ? interval : Math.min(interval, Math.max(0, deadline - now())));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// answering an agent that waits for a person
+
+/** Running todos whose agent waits for a person, after a reconcile pass when the lock is free. */
+export function todosNeedingInput(home: string, options: RunOptions = {}): TodoItem[] {
+  const log = options.log ?? (() => {});
+  try {
+    reconcileQueue(home, options);
+  } catch (e) {
+    log(`could not sync with Orca: ${errorText(e)}; showing the last known state`);
+  }
+  return loadTodos(home).items.filter((i) => i.state === 'running' && i.needsInput);
+}
+
+interface TerminalRow {
+  handle?: unknown;
+  connected?: unknown;
+  writable?: unknown;
+  agentIdentity?: unknown;
+}
+
+/** The live, writable terminal of the todo's agent in its main worktree. */
+export function findAgentTerminal(item: TodoItem, cmd = orcaCommand(), run: OrcaRun = execOrca): string {
+  if (!item.worktreePath) throw new Error(`todo #${item.id} has no worktree yet`);
+  let out: string;
+  try {
+    out = run(cmd, ['terminal', 'list', '--worktree', `path:${item.worktreePath}`, '--json']);
+  } catch (e) {
+    throw new Error(`cannot list Orca terminals for todo #${item.id}: ${errorText(e)}`);
+  }
+  const parsed = asRecord(JSON.parse(out), 'orca terminal list output');
+  if (parsed.ok === false) throw new Error(errorMessageOf(parsed));
+  const rows = obj(parsed.result).terminals;
+  const live = (Array.isArray(rows) ? rows as TerminalRow[] : [])
+    .filter((t) => typeof t.handle === 'string' && t.connected !== false && t.writable !== false);
+  const own = live.filter((t) => t.agentIdentity === item.agent);
+  const pick = own.length === 1 ? own[0] : own.length === 0 && live.length === 1 ? live[0] : null;
+  if (!pick) {
+    throw new Error(live.length === 0
+      ? `todo #${item.id}: no live terminal in ${item.worktreePath}; open the workspace in Orca first`
+      : `todo #${item.id}: ${own.length || live.length} terminals in ${item.worktreePath} could be the agent; answer it in Orca`);
+  }
+  return pick.handle as string;
+}
+
+export interface ReplyResult {
+  item: TodoItem;
+  terminal: string;
+}
+
+/**
+ * Types the answer into the agent's terminal and submits it, as a person at the keyboard would.
+ * Clears the waiting flag; the next reconcile pass sets it again if the agent still waits.
+ */
+export function replyTodo(home: string, id: number, answer: string, options: RunOptions = {}): ReplyResult {
+  const text = answer.trim();
+  if (!text) throw new Error('the answer is empty');
+  const cmd = options.cmd ?? orcaCommand();
+  const run = options.run ?? execOrca;
+  const item = requireTodo(loadTodos(home), id);
+  if (item.state !== 'running') {
+    throw new Error(`todo #${id} is ${item.state}; only a running todo has an agent to answer`);
+  }
+  const terminal = findAgentTerminal(item, cmd, run);
+  let out: string;
+  try {
+    out = run(cmd, ['terminal', 'send', '--terminal', terminal, '--text', text, '--enter', '--wait-submit', '10', '--json']);
+  } catch (e) {
+    throw new Error(`could not send the answer to todo #${id}: ${errorText(e)}`);
+  }
+  if (out.trim()) {
+    const parsed = asRecord(JSON.parse(out), 'orca terminal send output');
+    if (parsed.ok === false) throw new Error(`could not send the answer to todo #${id}: ${errorMessageOf(parsed)}`);
+  }
+  let release: () => void;
+  try {
+    release = acquireLock(home);
+  } catch (e) {
+    // Another pass holds the queue; it reconciles the flag from Orca itself.
+    if (e instanceof Error && e.message.startsWith('another ')) return { item, terminal };
+    throw e;
+  }
+  try {
+    const queue = loadTodos(home);
+    const fresh = requireTodo(queue, id);
+    if (fresh.needsInput) {
+      clearNeedsInput(fresh);
+      saveTodos(home, queue);
+    }
+    return { item: fresh, terminal };
+  } finally {
+    release();
   }
 }
 

@@ -18,7 +18,7 @@ import {
 import { expandHome, globalPrefix } from './paths.js';
 import {
   addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, readBriefFile,
-  retryTodo, runQueue, todosPath, unblockTodo, updateQueueSettings, waitForTodos,
+  replyTodo, retryTodo, runQueue, todosNeedingInput, todosPath, unblockTodo, updateQueueSettings, waitForTodos,
   WAIT_SUCCESS_STATES, type TodoDefaults, type TodoItem, type WaitOutcome,
 } from './todos.js';
 import { DEFAULT_HOST, DEFAULT_PORT, modeFromEnv, startWebServer, type Log, type WebServerHandle } from './dashboard/server.js';
@@ -382,14 +382,17 @@ commands:
                         [--agent pi] [--model <id>] [--effort <level>] [--name <name>]
                         [--after 1,2] [--now]
   list                  queued work (--json, --all includes approved/cancelled)
+  ask                   running agents waiting for you, with their question (--json)
+  reply <id> <answer>   type the answer into that agent's terminal and submit it
+                        (or --text-file <f>|-)
   run                   one pass: reconcile running agents, then dispatch to fill slots
   retry <id>            requeue a failed todo
   cancel <id>           cancel a ready/failed/blocked/done todo
   approve <id>          mark a done todo reviewed+merged, unlocking its dependents
   unblock <id>          requeue a blocked todo
   wait <id[,id]>        block until the todos finish: exit 0 done/approved,
-                        2 failed/cancelled/blocked, 3 timeout
-                        [--timeout <s>] [--interval <s>] [--json]`;
+                        2 failed/cancelled/blocked, 3 timeout, 4 an agent waits for you
+                        [--timeout <s>] [--interval <s>] [--ignore-input] [--json]`;
 
 function optionalFlag(flags: Record<string, string | boolean>, key: string): string | null {
   const value = flags[key];
@@ -459,14 +462,51 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
     ['id', 'state', 'projects', 'name', 'after', 'worktree', 'note'],
     items.map((i) => [
       `#${i.id}`,
-      i.state,
+      i.state === 'running' && i.needsInput ? 'running (chờ bạn)' : i.state,
       i.projects.join(','),
       i.name,
       i.after.map((n) => `#${n}`).join(' ') || '-',
       i.worktreePath ?? '-',
-      i.error ?? '',
+      i.state === 'running' && i.needsInput ? `intec todo ask / reply ${i.id}` : i.error ?? '',
     ]),
   ));
+}
+
+function todoAsk(home: string, flags: Record<string, string | boolean>): void {
+  const json = flags.json === true;
+  const items = todosNeedingInput(home, { log: (line) => console.error(line) });
+  if (json) {
+    console.log(JSON.stringify({
+      items: items.map((i) => ({
+        id: i.id, name: i.name, question: i.question ?? null, worktreePath: i.worktreePath, orcaSessionId: i.orcaSessionId,
+      })),
+    }, null, 2));
+    return;
+  }
+  if (items.length === 0) {
+    console.log('không có agent nào đang chờ bạn');
+    return;
+  }
+  for (const i of items) {
+    console.log(`#${i.id} ${i.name} — ${i.worktreePath ?? '(no worktree)'}`);
+    const question = i.question ?? '(Orca không gửi kèm tin nhắn cuối; đọc bằng: orca agent read orca_session_id:<id>)';
+    console.log(question.split('\n').map((line) => `  ${line}`).join('\n'));
+    if (i.orcaSessionId) console.log(`  ↳ xem thêm: orca agent read orca_session_id:${i.orcaSessionId} --limit 5`);
+    console.log(`  ↳ trả lời: intec todo reply ${i.id} "<câu trả lời>"`);
+    console.log('');
+  }
+}
+
+function todoReply(home: string, flags: Record<string, string | boolean>, args: string[]): void {
+  const usage = 'usage: intec todo reply <id> <answer> | intec todo reply <id> --text-file <f>|-';
+  const id = parseTodoId(args[0], usage);
+  const file = optionalFlag(flags, 'text-file');
+  const inline = args.slice(1).join(' ');
+  if (file && inline.trim()) throw new Error(`give the answer inline or with --text-file, not both\n\n${usage}`);
+  const answer = file ? readBriefFile(home, file) : inline;
+  if (!answer.trim()) throw new Error(usage);
+  const { item, terminal } = replyTodo(home, id, answer);
+  console.log(`replied to #${item.id} (${item.name}) via ${terminal}`);
 }
 
 function todoRun(home: string): void {
@@ -504,7 +544,7 @@ function todoApprove(home: string, arg: string | undefined): void {
 }
 
 /** Exit codes `todo wait` returns, so a coordinator can branch without parsing output. */
-export const WAIT_EXIT_CODES: Record<WaitOutcome, number> = { done: 0, failed: 2, timeout: 3 };
+export const WAIT_EXIT_CODES: Record<WaitOutcome, number> = { done: 0, failed: 2, timeout: 3, 'needs-input': 4 };
 
 function secondsFlag(flags: Record<string, string | boolean>, key: string): number | undefined {
   const value = optionalFlag(flags, key);
@@ -524,6 +564,7 @@ async function todoWait(home: string, flags: Record<string, string | boolean>, a
   const result = await waitForTodos(home, ids, {
     timeoutMs,
     intervalMs,
+    ignoreInput: flags['ignore-input'] === true,
     // JSON mode prints one document at the end; progress goes to stderr so stdout stays parseable.
     log: (line) => (json ? console.error(line) : console.log(line)),
     onChange: json ? undefined : (item, previous) => {
@@ -536,6 +577,7 @@ async function todoWait(home: string, flags: Record<string, string | boolean>, a
       outcome: result.outcome,
       items: result.items.map((i) => ({
         id: i.id, name: i.name, state: i.state, error: i.error, worktreePath: i.worktreePath, branch: i.branch,
+        needsInput: i.needsInput === true, question: i.question ?? null,
       })),
     }, null, 2));
   } else if (result.outcome === 'done') {
@@ -543,6 +585,9 @@ async function todoWait(home: string, flags: Record<string, string | boolean>, a
   } else if (result.outcome === 'failed') {
     const bad = result.items.filter((i) => !WAIT_SUCCESS_STATES.includes(i.state));
     console.log(`ended without success: ${bad.map((i) => `#${i.id} ${i.state}`).join(', ')}`);
+  } else if (result.outcome === 'needs-input') {
+    const waiting = result.items.filter((i) => i.state === 'running' && i.needsInput);
+    console.log(`waiting for you: ${waiting.map((i) => `#${i.id}`).join(', ')} — read with: intec todo ask, answer with: intec todo reply <id> "<answer>"`);
   } else {
     console.log(`timed out: ${result.items.map((i) => `#${i.id} ${i.state}`).join(', ')}`);
   }
@@ -558,6 +603,12 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       return;
     case 'list':
       todoList(home, flags);
+      return;
+    case 'ask':
+      todoAsk(home, flags);
+      return;
+    case 'reply':
+      todoReply(home, flags, positional.slice(1));
       return;
     case 'run':
       todoRun(home);
