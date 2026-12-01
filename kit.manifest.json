@@ -175,6 +175,16 @@
       "targets": [
         "pi"
       ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/todo-inbox",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
     }
   ]
 }

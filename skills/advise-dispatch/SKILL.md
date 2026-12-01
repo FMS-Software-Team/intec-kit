@@ -88,7 +88,7 @@ Stop and ask only if: ...
 
 Bảng ngắn gồm: alias dự án (nếu có), id todo + state, tên worktree, agent + model + effort, `--after` nếu có, đường dẫn file brief. Kèm một dòng slot: lấy từ `intec todo list` (dòng `slots x/y`) hoặc `intec todo list --json`.
 
-Nhắc người dùng: `intec todo run` giao ngay khi muốn không chờ lượt 90 giây; `intec todo approve <id>` sau khi review và merge để mở khoá các todo phụ thuộc; `intec setup` nếu máy chưa có web service (service chạy chu kỳ 90 giây, không còn timer systemd riêng); xem tiến độ bằng `intec todo list` hoặc `ORCA agent list --json`; xoá worktree khi xong.
+Nhắc người dùng: `intec todo run` giao ngay khi muốn không chờ lượt 90 giây; `intec todo approve <id>` sau khi review và merge để mở khoá các todo phụ thuộc; `intec setup` nếu máy chưa có web service (service chạy chu kỳ 90 giây, không còn timer systemd riêng); xem tiến độ bằng `intec todo list` hoặc `ORCA agent list --json`; agent hỏi lại thì xem bằng `intec todo ask` và trả lời bằng `intec todo reply <id> "<câu trả lời>"` (skill `todo-inbox` hướng dẫn trọn quy trình); xoá worktree khi xong.
 
 ## Ràng buộc
 
