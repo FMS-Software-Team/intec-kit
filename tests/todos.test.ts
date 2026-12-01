@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
 import { registryPath, type OrcaRun } from '../src/projects.js';
+import { parseArgs } from '../src/args.js';
 import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
   findAgent, isEligible, listAgents, loadTodos, MISSING_MODEL_ERROR, parseWorktreeCreate,
@@ -1128,6 +1129,192 @@ describe('send more work', () => {
     expect(() => todoCommand(home, {}, ['send'])).toThrow(/usage: intec todo send/);
     seed([finished()]);
     expect(() => todoCommand(home, { 'text-file': 'f' }, ['send', '1', 'inline'])).toThrow(/not both/);
+  });
+});
+
+describe('report to the chat thread', () => {
+  interface Sent {
+    thread: string;
+    text: string;
+    sendId: string;
+  }
+
+  const wt = (name: string): string => worktreeFor(name);
+
+  function recorder(): { sent: Sent[]; notify: (thread: string, text: string, sendId: string) => { ok: true } } {
+    const sent: Sent[] = [];
+    return {
+      sent,
+      notify: (thread, text, sendId) => {
+        sent.push({ thread, text, sendId });
+        return { ok: true };
+      },
+    };
+  }
+
+  /** Only `agent list` is reachable: every item is running or finished, so nothing is dispatched. */
+  function noAgents(agents: AgentRow[] = []): OrcaRun {
+    return (_cmd, args) => {
+      if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents } });
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+  }
+
+  it('stores --notify-thread, shows it in list --json, and rejects a blank one', () => {
+    const briefFile = path.join(home, 'brief.md');
+    fs.writeFileSync(briefFile, 'Objective: notify the chat\n');
+    // Through the real parser, so the flag must be registered as a value flag.
+    const parsed = parseArgs(['todo', 'add', '--brief-file', briefFile, '--project', 'be', '--notify-thread', 'thread-1']);
+    todoCommand(home, parsed.flags, parsed.positional);
+    expect(loadTodos(home).items[0].notifyThread).toBe('thread-1');
+
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, { json: true }, ['list']);
+    } finally {
+      console.log = original;
+    }
+    expect(JSON.parse(out.join('\n')).items[0].notifyThread).toBe('thread-1');
+
+    expect(() => addTodo(home, { projects: ['be'], brief: 'Objective: x', notifyThread: '   ' }))
+      .toThrow(/needs a chat thread id/);
+    expect(loadTodos(home).items).toHaveLength(1);
+  });
+
+  it('sends one message when a todo finishes, with its thread, text and send id, then never again', () => {
+    seed([baseItem(1, {
+      state: 'running', worktreePath: wt('job-1'), branch: 'todo/1-x', notifyThread: 'thread-1',
+    })]);
+    const { sent, notify } = recorder();
+    const report = runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify });
+    expect(report.completed).toEqual([1]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].thread).toBe('thread-1');
+    expect(sent[0].sendId).toBe('intec-todo-1-done#0');
+    expect(sent[0].text.split('\n')[0]).toBe(`[intec todo] #1 done · be · branch todo/1-x · worktree ${wt('job-1')}`);
+    expect(sent[0].text).toContain('intec todo reply <id>');
+    expect(sent[0].text).toContain('intec todo approve <id>');
+    expect(loadTodos(home).items[0].notified).toEqual(['done#0']);
+
+    runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify });
+    expect(sent).toHaveLength(1);
+  });
+
+  it('groups a thread into one message and keeps two threads apart', () => {
+    seed([
+      baseItem(1, { state: 'running', worktreePath: wt('a'), notifyThread: 'thread-1' }),
+      baseItem(2, { state: 'failed', error: 'boom', notifyThread: 'thread-1' }),
+      baseItem(3, { state: 'running', worktreePath: wt('c'), notifyThread: 'thread-2' }),
+    ]);
+    const { sent, notify } = recorder();
+    runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify });
+    expect(sent).toHaveLength(2);
+    const first = sent.find((s) => s.thread === 'thread-1')!;
+    expect(first.text.startsWith('[intec todo] #1 done')).toBe(true);
+    expect(first.text).toContain('\n#2 failed: boom\n');
+    expect(first.sendId).toBe('intec-todo-1-done#0+2-failed#0');
+    expect(sent.find((s) => s.thread === 'thread-2')!.sendId).toBe('intec-todo-3-done#0');
+  });
+
+  it('reports a waiting agent once per question and again when the question changes', () => {
+    const agents: AgentRow[] = [
+      { worktreeId: `repo-be::${wt('job-1')}`, state: 'blocked', lastAssistantMessage: 'Postgres hay SQLite?' },
+    ];
+    seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+    const { sent, notify } = recorder();
+    runQueue(home, { run: noAgents(agents), cmd: 'orca-ide', notify });
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toContain('#1 cần trả lời: "Postgres hay SQLite?"');
+    expect(sent[0].sendId).toMatch(/^intec-todo-1-ask#0:[0-9a-f]{8}$/);
+
+    runQueue(home, { run: noAgents(agents), cmd: 'orca-ide', notify });
+    expect(sent).toHaveLength(1);
+
+    agents[0].lastAssistantMessage = 'Có cần migration mới không?';
+    runQueue(home, { run: noAgents(agents), cmd: 'orca-ide', notify });
+    expect(sent).toHaveLength(2);
+    expect(sent[1].text).toContain('Có cần migration mới không?');
+    expect(sent[1].sendId).not.toBe(sent[0].sendId);
+  });
+
+  it('sends nothing for a todo without a thread', () => {
+    seed([
+      baseItem(1, { state: 'running', worktreePath: wt('job-1') }),
+      baseItem(2, { state: 'failed', error: 'boom' }),
+    ]);
+    const { sent, notify } = recorder();
+    const report = runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify });
+    expect(report.completed).toEqual([1]);
+    expect(sent).toEqual([]);
+    expect(loadTodos(home).items.every((i) => i.notified === undefined)).toBe(true);
+  });
+
+  it('logs a failed send, finishes the pass and sends again on the next one', () => {
+    seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+    const report = runQueue(home, {
+      run: noAgents(), cmd: 'orca-ide', log: (line) => logs.push(line),
+      notify: () => ({ ok: false, error: 'openmausbot not found' }),
+    });
+    expect(report.completed).toEqual([1]);
+    expect(stateOf(1)).toBe('done');
+    expect(logs.join('\n')).toContain('could not notify thread-1: openmausbot not found');
+    expect(loadTodos(home).items[0].notified).toBeUndefined();
+
+    const { sent, notify } = recorder();
+    runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify });
+    expect(sent).toHaveLength(1);
+    expect(sent[0].sendId).toBe('intec-todo-1-done#0');
+  });
+
+  it('reports again after todo send runs the worker a second time', () => {
+    const t0 = Date.parse('2026-12-02T00:00:00.000Z');
+    seed([baseItem(1, {
+      state: 'done', worktreePath: wt('job-1'), notifyThread: 'thread-1', notified: ['done#0'],
+    })]);
+    const orca: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term_pi', agentIdentity: 'pi' }] } });
+      }
+      if (args[0] === 'terminal' && args[1] === 'send') return JSON.stringify({ ok: true, result: {} });
+      return noAgents()(_cmd, args);
+    };
+    sendTodo(home, 1, 'thêm test', { run: orca, cmd: 'orca-ide', now: () => t0 });
+    expect(loadTodos(home).items[0].followUps).toHaveLength(1);
+
+    const { sent, notify } = recorder();
+    runQueue(home, { run: orca, cmd: 'orca-ide', notify, now: () => t0 + SEND_GRACE_MS + 1 });
+    expect(sent).toHaveLength(1);
+    expect(sent[0].sendId).toBe('intec-todo-1-done#1');
+    expect(loadTodos(home).items[0].notified).toEqual(['done#0', 'done#1']);
+  });
+
+  it('reads a queue written before the two fields existed and writes them only when set', () => {
+    fs.mkdirSync(path.dirname(todosPath(home)), { recursive: true });
+    fs.writeFileSync(todosPath(home), YAML.stringify({
+      version: 1,
+      maxParallel: 2,
+      items: [{
+        id: 1, projects: ['be'], agent: 'pi', model: null, effort: null, name: 'job-1',
+        brief: 'Objective: job 1', after: [], state: 'done', createdAt: '2026-11-30T00:00:00.000Z',
+        worktreePath: null, orcaSessionId: null, operationId: null, branch: null, error: null,
+      }],
+    }));
+    const loaded = loadTodos(home);
+    expect(loaded.items[0].notifyThread).toBeUndefined();
+    expect(loaded.items[0].notified).toBeUndefined();
+    saveTodos(home, loaded);
+    const plain = fs.readFileSync(todosPath(home), 'utf-8');
+    expect(plain).not.toContain('notifyThread');
+    expect(plain).not.toContain('notified');
+
+    loaded.items[0].notifyThread = 'thread-1';
+    loaded.items[0].notified = ['done#0'];
+    saveTodos(home, loaded);
+    const text = fs.readFileSync(todosPath(home), 'utf-8');
+    expect(text).toContain('notifyThread: thread-1');
+    expect(loadTodos(home).items[0]).toMatchObject({ notifyThread: 'thread-1', notified: ['done#0'] });
   });
 });
 

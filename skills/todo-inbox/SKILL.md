@@ -21,6 +21,9 @@ trả lời vào đúng terminal, rồi xác nhận worker đã chạy tiếp.
 
 - Người dùng hỏi worker nào đang chờ, hoặc muốn trả lời một worker.
 - Đang theo dõi một hay nhiều todo tới khi xong (`--watch`), để không bỏ sót câu hỏi giữa chừng.
+- Tin `[intec todo] … cần trả lời` do queue gửi vào chat openmausbot (todo có `--notify-thread`) cũng
+  là việc của skill này: đọc câu hỏi trong tin rồi xử lý bằng `intec todo reply <id>` theo quy trình dưới,
+  không cần chạy `intec todo ask` trước.
 - Không dùng cho: chốt yêu cầu và xếp brief mới (`advise-dispatch`), review/merge kết quả, hay làm hộ
   phần việc của worker trong worktree của nó.
 

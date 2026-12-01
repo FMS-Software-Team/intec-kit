@@ -24,7 +24,8 @@ commands:
   project add <name>    register a project: --cwd <path> [--role dev]
   project remove <name> drop a project from the registry
   project resolve <a,b> map projects to absolute cwd + Orca repo id (--json)
-  todo add              queue a settled brief (--brief-file <f>|- --project a[,b] [--after 1,2] [--now])
+  todo add              queue a settled brief (--brief-file <f>|- --project a[,b] [--after 1,2]
+                        [--notify-thread <chat-thread-id>] [--now])
   todo list             queued work (--json, --all)
   todo ask              running agents waiting for you, with their question (--json)
   todo reply <id>       answer a waiting agent in its terminal (--text-file <f>|-)
@@ -53,6 +54,7 @@ options:
   --effort <level>      todo add / setup: agent reasoning effort
   --name <name>         todo add: worktree name (default: slug from the brief objective)
   --after 1,2           todo add: wait until these todos are approved
+  --notify-thread <id>  todo add: report done/failed/questions to this openmausbot chat thread
   --now                 todo add: dispatch immediately, ignoring maxParallel
   --all                 todo list: include approved and cancelled
   --timeout <s>         todo wait: give up after this many seconds (default: no limit)
