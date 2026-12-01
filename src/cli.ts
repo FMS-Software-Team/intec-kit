@@ -11,6 +11,7 @@ const USAGE = `intec — sync the intec-kit into agent harnesses
 usage: intec <command> [options]
 
 commands:
+  setup                 wizard một lần: kit, dự án, model/effort, mật khẩu web, web service
   init                  detect agent harnesses on this machine, write intec.config.json
   list                  list resources declared in kit.manifest.json
   status                show per-agent install state (applied/outdated/missing/local-modified)
@@ -27,8 +28,11 @@ commands:
   todo list             queued work (--json, --all)
   todo run              one pass: fill free slots by dispatching queued work via Orca
   todo retry|cancel|approve|unblock <id>   move one todo to another state
-  todo timer install|remove                systemd user timer running 'intec todo run' every 90s
-  web                   dashboard for projects, todos and running pi tasks (loopback only)
+  todo wait <id[,id]>   block until todos finish (exit 0 done, 2 failed/cancelled/blocked, 3 timeout)
+  web                   dashboard for projects, todos and running pi tasks
+  web start|stop|status|restart|logs   run it in the background and control that process
+  web passwd            set/change the dashboard password (TTY or --password-stdin)
+  web service install|uninstall|status cài service tự khởi động (systemd/launchd/Task Scheduler)
 
 options:
   --agent pi,omp,...    limit to these agents
@@ -41,18 +45,27 @@ options:
   --json                project list/resolve, todo list: machine-readable output
   --brief-file <f>|-    todo add: handoff brief path, or '-' for stdin
   --project a,b         todo add: project aliases; the first one hosts the agent
-  --model <id>          todo add: agent model id
-  --effort <level>      todo add: agent reasoning effort
+  --model <id>          todo add / setup: agent model id
+  --effort <level>      todo add / setup: agent reasoning effort
   --name <name>         todo add: worktree name (default: slug from the brief objective)
   --after 1,2           todo add: wait until these todos are approved
   --now                 todo add: dispatch immediately, ignoring maxParallel
   --all                 todo list: include approved and cancelled
+  --timeout <s>         todo wait: give up after this many seconds (default: no limit)
+  --interval <s>        todo wait: seconds between checks (default 15)
+  --yes                 setup: never ask; fail with the list of flags a non-interactive run needs
+  --reconfigure         setup: ask every step again, including the ones already done
+  --project <name>=<path>   setup: register a project (repeatable)
   --port <n>            web: listen port (default 4317; the command refuses to pick another)
+  --host <addr>         web: bind address (default 127.0.0.1; 0.0.0.0 opens the LAN)
+  --password-stdin      web passwd: read the password from stdin instead of the TTY
+  --lines <n>           web logs: how many trailing lines (default 50)
+  --follow              web logs: keep printing appended lines
 `;
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  const { cmd, positional, flags } = parseArgs(argv);
+  const { cmd, positional, flags, repeated } = parseArgs(argv);
   if (!cmd || cmd === 'help' || flags.help === true) {
     console.log(USAGE);
     process.exit(cmd ? 0 : 1);
@@ -62,12 +75,12 @@ async function main(): Promise<void> {
   // Per-machine registries and queues work from any dir, so they never need the kit root.
   if (cmd === 'project') return commands.project(home, flags, positional);
   if (cmd === 'todo') {
-    commands.todo(home, flags, positional);
+    await commands.todo(home, flags, positional);
     return;
   }
   // The dashboard is per-machine like `project`/`todo`; it only needs its built frontend.
   if (cmd === 'web') {
-    await commands.web(home, flags);
+    await commands.web(home, flags, positional);
     return;
   }
   const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -76,6 +89,7 @@ async function main(): Promise<void> {
 
   switch (cmd) {
     case 'init': return commands.init(ctx);
+    case 'setup': return commands.setup(ctx, flags, repeated);
     case 'list': return commands.list(ctx);
     case 'status': return commands.status(ctx, flags);
     case 'install': return commands.install(ctx, flags);

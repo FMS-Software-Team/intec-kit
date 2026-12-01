@@ -1,0 +1,283 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  LAUNCHD_LABEL, LINUX_UNIT, WINDOWS_TASK, installService, renderLaunchAgent, renderSystemdUnit,
+  renderWindowsTask, serviceArtifactPath, serviceContext, serviceInstalled, servicePlan, serviceStatus,
+  uninstallService, type ServiceCommand, type ServiceContext,
+} from '../src/dashboard/service.js';
+
+let home: string;
+let ctx: ServiceContext;
+
+beforeEach(() => {
+  home = fs.mkdtempSync(path.join(os.tmpdir(), 'intec-service-'));
+  ctx = serviceContext({
+    home,
+    node: '/usr/bin/node',
+    cli: '/opt/intec-kit/dist/cli.js',
+    port: 4317,
+    host: '127.0.0.1',
+    user: 'BOX\\vif',
+  });
+});
+
+afterEach(() => {
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+const commands = (list: ServiceCommand[]): string[] => list.map((c) => `${c.command} ${c.args.join(' ')}`);
+
+/** The home is a temp dir per test run, so snapshots keep it out of the fixture. */
+const portable = (text: string): string => text.split(home).join('<home>');
+
+describe('rendered service files', () => {
+  it('renders a systemd user unit that keeps the CLI in the foreground', () => {
+    const unit = renderSystemdUnit(ctx);
+    expect(unit).toContain('[Service]');
+    expect(unit).toContain('Type=simple');
+    expect(unit).toContain('Environment=INTEC_WEB_MODE=service');
+    expect(unit).toContain('ExecStart=/usr/bin/node /opt/intec-kit/dist/cli.js web --port 4317 --host 127.0.0.1');
+    expect(unit).toContain('Restart=on-failure');
+    expect(unit).toContain('RestartSec=5');
+    expect(unit).toContain(`StandardOutput=append:${ctx.logPath}`);
+    expect(unit).toContain('WantedBy=default.target');
+    expect(unit).not.toContain('web start');
+    expect(portable(unit)).toMatchSnapshot();
+  });
+
+  it('renders a LaunchAgent that keeps the process alive', () => {
+    const plist = renderLaunchAgent(ctx);
+    expect(plist).toContain(`<string>${LAUNCHD_LABEL}</string>`);
+    expect(plist).toContain('<key>KeepAlive</key>');
+    expect(plist).toContain('<key>RunAtLoad</key>');
+    expect(plist).toContain('<string>/usr/bin/node</string>');
+    expect(plist).toContain('<string>--port</string>');
+    expect(plist).toContain(`<string>${ctx.logPath}</string>`);
+    expect(portable(plist)).toMatchSnapshot();
+  });
+
+  it('renders a Task Scheduler XML with logon trigger and restart-on-failure', () => {
+    const xml = renderWindowsTask(ctx);
+    expect(xml).toContain('<Task version="1.3"');
+    expect(xml).toContain('<LogonTrigger>');
+    expect(xml).toContain('<RestartOnFailure>');
+    expect(xml).toContain('<Interval>PT1M</Interval>');
+    expect(xml).toContain('<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>');
+    expect(xml).toContain('<Hidden>true</Hidden>');
+    expect(xml).toContain('<Command>/usr/bin/node</Command>');
+    expect(xml).toContain('web --port 4317 --host 127.0.0.1');
+    expect(xml).toContain('BOX\\vif');
+    expect(portable(xml)).toMatchSnapshot();
+  });
+
+  it('pins ORCA_CLI_COMMAND when the installer resolved an Orca executable', () => {
+    const pinned = serviceContext({
+      home, node: '/usr/bin/node', cli: '/cli.js', port: 4317, host: '127.0.0.1', orca: '/home/me/.local/bin/orca-ide',
+    });
+    expect(renderSystemdUnit(pinned)).toContain('Environment=ORCA_CLI_COMMAND=/home/me/.local/bin/orca-ide');
+    expect(renderLaunchAgent(pinned)).toContain('<key>ORCA_CLI_COMMAND</key>');
+    // Without a resolved executable the unit stays clean and the child keeps normal PATH lookup.
+    expect(renderSystemdUnit(ctx)).not.toContain('ORCA_CLI_COMMAND');
+  });
+
+  it('adds --home only when the service runs for another home', () => {
+    const custom = serviceContext({ home, node: '/usr/bin/node', cli: '/cli.js', port: 4400, host: '0.0.0.0' });
+    if (path.resolve(home) === path.resolve(os.homedir())) return;
+    expect(renderSystemdUnit(custom)).toContain(`web --port 4400 --host 0.0.0.0 --home ${home}`);
+  });
+
+  it('maps each platform to its own artifact and commands', () => {
+    const linux = servicePlan(ctx, 'linux');
+    expect(linux.artifacts[0].path).toBe(path.join(home, '.config', 'systemd', 'user', LINUX_UNIT));
+    expect(commands(linux.install)).toEqual([
+      'systemctl --user daemon-reload',
+      `systemctl --user enable --now ${LINUX_UNIT}`,
+    ]);
+    expect(commands(linux.stop)).toEqual([`systemctl --user stop ${LINUX_UNIT}`]);
+    expect(linux.limitations.join(' ')).toMatch(/linger/);
+
+    const mac = servicePlan(ctx, 'darwin');
+    expect(mac.artifacts[0].path).toBe(path.join(home, 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`));
+    expect(mac.install[0].command).toBe('launchctl');
+    expect(mac.install[0].args[0]).toBe('bootstrap');
+    expect(commands(mac.stop)[0]).toContain(`bootout gui/${process.getuid?.() ?? 501}/${LAUNCHD_LABEL}`);
+    expect(mac.limitations.join(' ')).toMatch(/KeepAlive/);
+
+    const win = servicePlan(ctx, 'win32');
+    expect(win.artifacts[0].path).toBe(serviceArtifactPath(home, 'win32'));
+    expect(win.artifacts[0].encoding).toBe('utf16le');
+    expect(commands(win.install)[0]).toContain(`schtasks /create /tn ${WINDOWS_TASK} /xml`);
+    expect(commands(win.stop)[0]).toBe(`schtasks /end /tn ${WINDOWS_TASK}`);
+    expect(win.limitations.join(' ')).toMatch(/1 phút/);
+
+    // An unknown platform falls back to the systemd plan rather than inventing one.
+    expect(servicePlan(ctx, 'freebsd' as NodeJS.Platform).kind).toBe('systemd');
+  });
+});
+
+describe('install and uninstall', () => {
+  it('writes nothing in a dry run', () => {
+    const result = installService({ context: ctx, platform: 'linux', dryRun: true });
+    expect(result.wrote).toBe(false);
+    expect(result.artifacts).toHaveLength(1);
+    expect(fs.existsSync(result.plan.artifacts[0].path)).toBe(false);
+    expect(result.plan.artifacts[0].content).toContain('ExecStart=');
+  });
+
+  it('writes the unit but skips the manager for a test home', () => {
+    const ran: string[] = [];
+    const result = installService({
+      context: ctx,
+      platform: 'linux',
+      run: (command) => ran.push(commands([command])[0]),
+      log: () => {},
+    });
+    expect(result.wrote).toBe(true);
+    expect(result.activated).toBe(false);
+    expect(result.skipped).toMatch(/--home khác/);
+    expect(ran).toEqual([]);
+    const file = path.join(home, '.config', 'systemd', 'user', LINUX_UNIT);
+    expect(fs.readFileSync(file, 'utf-8')).toBe(renderSystemdUnit(ctx));
+    expect(serviceInstalled(home, 'linux')).toBe(true);
+  });
+
+  it('runs the activation commands when the home is the real one', () => {
+    const ran: string[] = [];
+    const result = installService({
+      context: ctx,
+      platform: 'linux',
+      realHome: home,
+      run: (command) => ran.push(commands([command])[0]),
+    });
+    expect(result.activated).toBe(true);
+    expect(ran).toEqual([
+      'systemctl --user daemon-reload',
+      `systemctl --user enable --now ${LINUX_UNIT}`,
+    ]);
+  });
+
+  it('reports which manager command failed', () => {
+    expect(() => installService({
+      context: ctx,
+      platform: 'linux',
+      realHome: home,
+      run: () => {
+        throw new Error('Failed to connect to bus');
+      },
+    })).toThrow(/systemctl --user daemon-reload thất bại: Failed to connect to bus/);
+  });
+
+  it('removes the unit and stops the manager on uninstall', () => {
+    installService({ context: ctx, platform: 'linux', realHome: home, run: () => {} });
+    const file = path.join(home, '.config', 'systemd', 'user', LINUX_UNIT);
+    expect(fs.existsSync(file)).toBe(true);
+
+    const ran: string[] = [];
+    const result = uninstallService({
+      context: ctx,
+      platform: 'linux',
+      realHome: home,
+      run: (command) => ran.push(commands([command])[0]),
+    });
+    expect(result.existed).toBe(true);
+    expect(result.deactivated).toBe(true);
+    expect(fs.existsSync(file)).toBe(false);
+    expect(ran).toEqual([
+      `systemctl --user disable --now ${LINUX_UNIT}`,
+      'systemctl --user daemon-reload',
+    ]);
+
+    // Nothing left to remove: a second uninstall is a no-op, not an error.
+    const again = uninstallService({ context: ctx, platform: 'linux', realHome: home, run: () => {} });
+    expect(again.existed).toBe(false);
+  });
+
+  it('continues uninstall when the manager already forgot the unit', () => {
+    installService({ context: ctx, platform: 'linux', realHome: home, run: () => {} });
+    const result = uninstallService({
+      context: ctx,
+      platform: 'linux',
+      realHome: home,
+      run: () => {
+        throw new Error('Unit intec-web.service not loaded');
+      },
+      log: () => {},
+    });
+    expect(result.existed).toBe(true);
+    expect(fs.existsSync(path.join(home, '.config', 'systemd', 'user', LINUX_UNIT))).toBe(false);
+  });
+
+  it('records why activation was skipped so the CLI can print it', () => {
+    const result = installService({ context: ctx, platform: 'linux', run: () => {} });
+    expect(result.activated).toBe(false);
+    expect(result.skipped).toContain('--home khác');
+    expect(result.skipped).toContain(ctx.home);
+  });
+
+  it('writes the Windows task file as UTF-16 with a BOM', () => {
+    installService({ context: ctx, platform: 'win32', run: () => {} });
+    const file = serviceArtifactPath(home, 'win32');
+    const bytes = fs.readFileSync(file);
+    expect(bytes[0]).toBe(0xff);
+    expect(bytes[1]).toBe(0xfe);
+    expect(bytes.toString('utf16le')).toContain('<Task version="1.3"');
+  });
+});
+
+describe('CLI dry run', () => {
+  it('renders the plan before any password exists', async () => {
+    const { web } = await import('../src/commands.js');
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((line: string) => {
+      lines.push(String(line));
+    });
+    try {
+      await web(home, { 'dry-run': true, port: '4399' }, ['service', 'install']);
+    } finally {
+      spy.mockRestore();
+    }
+    const output = lines.join('\n');
+    expect(output).toContain('intec-web.service');
+    expect(output).toContain('ExecStart=');
+    expect(output).toContain('sẽ chạy: systemctl --user daemon-reload');
+    // A dry run writes nothing.
+    expect(fs.existsSync(serviceArtifactPath(home, 'linux'))).toBe(false);
+  });
+});
+
+describe('service status', () => {
+  it('says the service is not installed before any artifact exists', () => {
+    const status = serviceStatus({ context: ctx, platform: 'linux' });
+    expect(status).toMatchObject({ installed: false, active: false });
+    expect(status.detail).toMatch(/chưa cài/);
+  });
+
+  it('reports the manager answer for an installed service', () => {
+    installService({ context: ctx, platform: 'linux', realHome: home, run: () => {} });
+    const active = serviceStatus({
+      context: ctx,
+      platform: 'linux',
+      realHome: home,
+      capture: (command) => ({ ok: true, output: command.args.includes('is-active') ? 'active' : '' }),
+    });
+    expect(active).toMatchObject({ installed: true, active: true, detail: 'active' });
+
+    const inactive = serviceStatus({
+      context: ctx,
+      platform: 'linux',
+      realHome: home,
+      capture: () => ({ ok: false, output: 'inactive' }),
+    });
+    expect(inactive).toMatchObject({ installed: true, active: false, detail: 'inactive' });
+  });
+
+  it('cannot read another OS manager but still reports the artifact', () => {
+    installService({ context: ctx, platform: 'darwin', run: () => {} });
+    const status = serviceStatus({ context: ctx, platform: 'darwin', capture: () => ({ ok: true, output: '' }) });
+    if (process.platform !== 'darwin') {
+      expect(status).toMatchObject({ installed: true, active: null });
+    }
+  });
+});

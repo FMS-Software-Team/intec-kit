@@ -1,10 +1,8 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
+import { acquireFileLock } from './flock.js';
 import {
   execOrca, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolveProjects,
   type OrcaRepo, type OrcaRun, type ProjectRegistry,
@@ -240,27 +238,12 @@ export function saveTodos(home: string, queue: TodoQueue): string {
   return file;
 }
 
-/** O_EXCL lock, so a timer tick and a manual run never dispatch the same item twice. */
+/** O_EXCL lock, so a scheduled web pass and a manual run never dispatch the same item twice. */
 export function acquireLock(home: string): () => void {
-  const file = todosLockPath(home);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  let fd: number;
-  try {
-    fd = fs.openSync(file, 'wx', 0o600);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error(`another intec todo command holds ${file}; retry in a moment (delete the file only if that command crashed)`);
-    }
-    throw e;
-  }
-  fs.writeSync(fd, `${process.pid}\n`);
-  fs.closeSync(fd);
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    fs.rmSync(file, { force: true });
-  };
+  return acquireFileLock(todosLockPath(home), {
+    label: 'intec todo',
+    hint: 'delete the file only if that command crashed',
+  });
 }
 
 /** Read-modify-write under the lock, so an add never loses a concurrent run's update. */
@@ -893,159 +876,98 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
 }
 
 // ---------------------------------------------------------------------------
-// systemd user timer
+// waiting for completion
 
-export const TIMER_INTERVAL = '90s';
+/** States a waiter treats as success: the agent finished, or the work is already approved. */
+export const WAIT_SUCCESS_STATES: readonly TodoState[] = ['done', 'approved'];
+/** States a waiter treats as an end without success; none of them moves on by itself. */
+export const WAIT_FAILURE_STATES: readonly TodoState[] = ['failed', 'cancelled', 'blocked'];
+export const DEFAULT_WAIT_INTERVAL_MS = 15_000;
 
-export function timerPaths(home: string): { dir: string; servicePath: string; timerPath: string } {
-  const dir = path.join(home, '.config', 'systemd', 'user');
-  return {
-    dir,
-    servicePath: path.join(dir, 'intec-todo.service'),
-    timerPath: path.join(dir, 'intec-todo.timer'),
-  };
-}
-
-function quoteUnit(value: string): string {
-  return /[\s"'\\]/.test(value) ? `"${value.replace(/(["\\])/g, '\\$1')}"` : value;
-}
-
-function findExecutable(name: string): string | null {
-  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
-    if (!dir) continue;
-    const candidate = path.join(dir, name);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch {
-      // keep looking
-    }
+/**
+ * A `run` pass without dispatching: syncs running items with `orca agent list` and blocks
+ * dependents of failed items, so a waiter sees `done` without waiting for the 90s web pass.
+ * Returns null when there is no queue file or another command holds the lock (that holder
+ * reconciles the queue itself).
+ */
+export function reconcileQueue(home: string, options: RunOptions = {}): RunReport | null {
+  if (!fs.existsSync(todosPath(home))) return null;
+  let release: () => void;
+  try {
+    release = acquireLock(home);
+  } catch (e) {
+    if (e instanceof Error && e.message.startsWith('another ')) return null;
+    throw e;
   }
-  return null;
+  try {
+    const queue = loadTodos(home);
+    const before = JSON.stringify(queue.items);
+    const report: RunReport = {
+      maxParallel: queue.maxParallel, active: 0, completed: [], interrupted: [], blocked: [], dispatched: [],
+    };
+    reconcileRunning(queue, options.cmd ?? orcaCommand(), options.run ?? execOrca, report);
+    blockDependents(queue, report);
+    report.active = countActive(queue.items);
+    // A waiter checks every few seconds; rewrite the queue only when a state actually moved.
+    if (JSON.stringify(queue.items) !== before) saveTodos(home, queue);
+    return report;
+  } finally {
+    release();
+  }
+}
+
+export type WaitOutcome = 'done' | 'failed' | 'timeout';
+
+export interface WaitOptions extends RunOptions {
+  /** Give up after this long; absent or 0 waits without a limit. */
+  timeoutMs?: number;
+  /** Pause between checks (default 15s). */
+  intervalMs?: number;
+  /** Called once per todo whenever its state differs from the last check (and on the first one). */
+  onChange?: (item: TodoItem, previous: TodoState | null) => void;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+}
+
+export interface WaitResult {
+  outcome: WaitOutcome;
+  items: TodoItem[];
 }
 
 /**
- * The timer runs in a systemd user session whose PATH often lacks ~/.local/bin, so the
- * service pins the Orca executable it can actually run.
+ * Blocks until every id is done/approved, any id ends failed/cancelled/blocked, or the timeout
+ * passes. It never dispatches: a `ready` todo still waits for `intec web` or `intec todo run`.
+ * An Orca error during a check is logged and the wait goes on.
  */
-export function resolveOrcaExecutable(explicit?: string | null): string | null {
-  const wanted = explicit ?? process.env.ORCA_CLI_COMMAND ?? 'orca-ide';
-  return path.isAbsolute(wanted) ? wanted : findExecutable(wanted);
-}
-
-export function renderTimerUnits(node: string, cli: string, orca?: string | null): { service: string; timer: string } {
-  const service = [
-    '[Unit]',
-    'Description=intec todo queue dispatcher',
-    '',
-    '[Service]',
-    'Type=oneshot',
-    ...(orca ? [`Environment=ORCA_CLI_COMMAND=${orca}`] : []),
-    `ExecStart=${quoteUnit(node)} ${quoteUnit(cli)} todo run`,
-    '',
-  ].join('\n');
-  const timer = [
-    '[Unit]',
-    'Description=intec todo queue timer',
-    '',
-    '[Timer]',
-    `OnBootSec=${TIMER_INTERVAL}`,
-    `OnUnitActiveSec=${TIMER_INTERVAL}`,
-    'Unit=intec-todo.service',
-    '',
-    '[Install]',
-    'WantedBy=timers.target',
-    '',
-  ].join('\n');
-  return { service, timer };
-}
-
-function defaultCliPath(): string {
-  return path.join(path.dirname(fileURLToPath(import.meta.url)), 'cli.js');
-}
-
-function runSystemctl(args: string[]): void {
-  try {
-    execFileSync('systemctl', ['--user', ...args], { stdio: ['ignore', 'inherit', 'inherit'] });
-  } catch (e) {
-    throw new Error(`systemctl --user ${args.join(' ')} failed: ${errorText(e)}`);
-  }
-}
-
-export interface TimerInstallOptions {
-  home: string;
-  dryRun?: boolean;
-  node?: string;
-  cli?: string;
-  /** Orca executable for the unit; null omits the variable, undefined resolves it. */
-  orca?: string | null;
-  log?: (line: string) => void;
-  systemctl?: (args: string[]) => void;
-}
-
-export interface TimerResult {
-  servicePath: string;
-  timerPath: string;
-  service: string;
-  timer: string;
-  wrote: boolean;
-  enabled: boolean;
-}
-
-/** Both timer commands render the same units, with the Orca executable resolved once. */
-function timerPlan(options: TimerInstallOptions) {
-  const orca = options.orca === null ? null : resolveOrcaExecutable(options.orca);
-  const units = renderTimerUnits(options.node ?? process.execPath, options.cli ?? defaultCliPath(), orca);
-  return { orca, units, paths: timerPaths(options.home) };
-}
-
-export function installTimer(options: TimerInstallOptions): TimerResult {
+export async function waitForTodos(home: string, ids: number[], options: WaitOptions = {}): Promise<WaitResult> {
+  const targets = [...new Set(ids)];
+  if (targets.length === 0) throw new Error('intec todo wait needs at least one todo id');
   const log = options.log ?? (() => {});
-  const { orca, units, paths } = timerPlan(options);
-  const { dir, servicePath, timerPath } = paths;
-  const base = { servicePath, timerPath, ...units };
-  if (!orca) {
-    log('warning: orca-ide was not found on PATH; the unit has no ORCA_CLI_COMMAND, so the timer may not find Orca');
-  }
-  if (options.dryRun) return { ...base, wrote: false, enabled: false };
-
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(servicePath, units.service);
-  fs.writeFileSync(timerPath, units.timer);
-
-  // A test home has no systemd user session behind it; install the files only.
-  if (path.resolve(options.home) !== path.resolve(os.homedir())) {
-    log(`--home differs from ${os.homedir()}, so systemctl was skipped; units are in ${dir}`);
-    return { ...base, wrote: true, enabled: false };
-  }
-  const systemctl = options.systemctl ?? runSystemctl;
-  systemctl(['daemon-reload']);
-  systemctl(['enable', '--now', 'intec-todo.timer']);
-  return { ...base, wrote: true, enabled: true };
-}
-
-export function removeTimer(options: TimerInstallOptions): TimerResult & { removed: boolean } {
-  const log = options.log ?? (() => {});
-  const { units, paths } = timerPlan(options);
-  const { dir, servicePath, timerPath } = paths;
-  const base = { servicePath, timerPath, ...units };
-  const existed = fs.existsSync(servicePath) || fs.existsSync(timerPath);
-  if (options.dryRun) return { ...base, wrote: false, enabled: false, removed: false };
-
-  const systemctl = options.systemctl ?? runSystemctl;
-  const realHome = path.resolve(options.home) === path.resolve(os.homedir());
-  if (realHome && fs.existsSync(timerPath)) {
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const now = options.now ?? Date.now;
+  const interval = Math.max(1, options.intervalMs ?? DEFAULT_WAIT_INTERVAL_MS);
+  const deadline = options.timeoutMs && options.timeoutMs > 0 ? now() + options.timeoutMs : null;
+  const last = new Map<number, TodoState>();
+  for (;;) {
     try {
-      systemctl(['disable', '--now', 'intec-todo.timer']);
+      reconcileQueue(home, options);
     } catch (e) {
-      log(errorText(e));
+      log(`could not sync with Orca: ${errorText(e)}; waiting`);
     }
+    const queue = loadTodos(home);
+    const items = targets.map((id) => requireTodo(queue, id));
+    for (const item of items) {
+      const previous = last.get(item.id) ?? null;
+      if (previous !== item.state) {
+        options.onChange?.(item, previous);
+        last.set(item.id, item.state);
+      }
+    }
+    if (items.some((i) => WAIT_FAILURE_STATES.includes(i.state))) return { outcome: 'failed', items };
+    if (items.every((i) => WAIT_SUCCESS_STATES.includes(i.state))) return { outcome: 'done', items };
+    if (deadline !== null && now() >= deadline) return { outcome: 'timeout', items };
+    await sleep(deadline === null ? interval : Math.min(interval, Math.max(0, deadline - now())));
   }
-  fs.rmSync(servicePath, { force: true });
-  fs.rmSync(timerPath, { force: true });
-  if (realHome) systemctl(['daemon-reload']);
-  else log(`--home differs from ${os.homedir()}, so systemctl was skipped; units removed from ${dir}`);
-  return { ...base, wrote: existed, enabled: false, removed: existed };
 }
 
 /** Expands a brief-file argument; `-` reads stdin. */

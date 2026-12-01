@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import {
   ALLOWED_RUNNERS, approveTodo, cancelTodo, findAgent, listAgents, loadTodos, normalizeOptional,
   retryTodo, updateQueueSettings, type AgentRow, type TodoItem, type TodoQueue,
@@ -16,55 +16,130 @@ import {
   addProjectFromOrca, addProjectFromPath, orcaSuggestions, projectViews, removeProject,
   type GitRun, type ProjectSuggestion, type ProjectView,
 } from './projects-api.js';
+import {
+  SESSION_COOKIE, createLoginLimiter, issueSession, loadAuth, parseCookies,
+  sessionCookie, verifyPassword, verifySession, type LoginLimiter,
+} from './auth.js';
+import {
+  CONTROL_HEADER, CONTROL_SHUTDOWN_PATH, HEALTH_PATH, clearWebState, isLoopback, probeHost,
+  webLogPath, writeWebState, type WebMode, type WebState,
+} from './daemon.js';
+import { startTodoRunner, type TodoRunnerSettings } from './runner.js';
+import { describePortInUse as describePortInUseImpl, portOwner as portOwnerImpl } from './ports.js';
 
 /**
- * `intec web`: a loopback-only dashboard over the per-machine project registry and
- * todo queue. No framework, no auth beyond a per-run token, no remote access.
+ * `intec web`: a dashboard over the per-machine project registry and todo queue.
+ * No framework and no dependency: `node:http` serves the built frontend, a password
+ * gates the session cookie, and every request is checked against the bound address.
  */
 
 export const DEFAULT_PORT = 4317;
+export const DEFAULT_HOST = '127.0.0.1';
 export const POLL_MS = 5000;
 const MAX_BODY_BYTES = 1024 * 1024;
 
+/** Back-compat re-exports; the implementations live in ports.ts. */
+export { describePortInUse, portOwner };
+
 export type Log = (line: string) => void;
 
-export function makeToken(): string {
-  return crypto.randomBytes(24).toString('base64url');
+function normalizeAuthority(authority: string): string {
+  // Lowercase, drop a trailing dot on the host (browsers may send `machine.local.:4317`).
+  return authority.trim().toLowerCase().replace(/\.(?=:\d+$)/, '');
 }
 
-function timingSafeEqual(a: string, b: string): boolean {
-  const left = Buffer.from(a);
-  const right = Buffer.from(b);
-  if (left.length !== right.length) return false;
-  return crypto.timingSafeEqual(left, right);
+function withPort(address: string, port: number): string {
+  const clean = address.replace(/^\[|\]$/g, '').replace(/%.*$/, '');
+  return clean.includes(':') ? `[${clean}]:${port}` : `${clean}:${port}`;
 }
 
-function hostPort(authority: string, port: number): boolean {
-  const value = authority.trim().toLowerCase();
-  return value === `127.0.0.1:${port}` || value === `localhost:${port}` || value === `[::1]:${port}`;
+/** `127.0.0.1:<port>`, `localhost:<port>` and `[::1]:<port>` always pass. */
+export function loopbackAuthorities(port: number): string[] {
+  return [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`];
 }
 
-/** A DNS-rebinding request carries a foreign Host, so only the loopback names pass. */
-export function hostAllowed(hostHeader: string | undefined, port: number): boolean {
+function localAddresses(): string[] {
+  const out: string[] = [];
+  for (const entries of Object.values(os.networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      if (!entry.internal) out.push(entry.address);
+    }
+  }
+  return out;
+}
+
+export interface AuthorityOptions {
+  host: string;
+  port: number;
+  /** Injected in tests so the allowlist does not depend on the machine running them. */
+  addresses?: string[];
+  hostname?: string;
+}
+
+/**
+ * The Host allowlist follows the bind address: loopback names, then the concrete LAN
+ * address, or every local address plus the machine name for a wildcard bind.
+ */
+export function allowedAuthorities(options: AuthorityOptions): Set<string> {
+  const { host, port } = options;
+  const allowed = new Set(loopbackAuthorities(port));
+  const bind = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const wildcard = bind === '0.0.0.0' || bind === '::' || bind === '*' || bind === '';
+  // Binding loopback keeps the strict list: a machine name there only invites rebinding.
+  if (isLoopback(bind)) return allowed;
+  if (!wildcard) {
+    allowed.add(normalizeAuthority(withPort(bind, port)));
+    return allowed;
+  }
+  for (const address of options.addresses ?? localAddresses()) {
+    allowed.add(normalizeAuthority(withPort(address, port)));
+  }
+  const name = (options.hostname ?? os.hostname()).trim().toLowerCase();
+  if (name) {
+    allowed.add(`${name}:${port}`);
+    allowed.add(`${name}.local:${port}`);
+  }
+  return allowed;
+}
+
+/** A DNS-rebinding request carries a foreign Host, so only authorities we own pass. */
+export function hostAllowedIn(allowed: Set<string>, hostHeader: string | undefined): boolean {
   if (!hostHeader) return false;
-  return hostPort(hostHeader, port);
+  return allowed.has(normalizeAuthority(hostHeader));
+}
+
+export function hostAllowed(hostHeader: string | undefined, port: number): boolean {
+  return hostAllowedIn(new Set(loopbackAuthorities(port)), hostHeader);
 }
 
 /** A cross-site POST carries its own Origin; a missing Origin (curl, tests) is fine. */
-export function originAllowed(originHeader: string | undefined, port: number): boolean {
+export function originAllowedIn(allowed: Set<string>, originHeader: string | undefined): boolean {
   if (!originHeader) return true;
-  const value = originHeader.trim().toLowerCase();
-  if (!value.startsWith('http://')) return false;
-  return hostPort(value.slice('http://'.length), port);
+  let parsed: URL;
+  try {
+    parsed = new URL(originHeader.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:') return false;
+  if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return false;
+  return hostAllowedIn(allowed, parsed.host);
+}
+
+export function originAllowed(originHeader: string | undefined, port: number): boolean {
+  return originAllowedIn(new Set(loopbackAuthorities(port)), originHeader);
 }
 
 export interface AuthorizeInput {
   method: string;
   host: string | undefined;
   origin: string | undefined;
-  token: string | null;
-  expected: string;
-  port: number;
+  /** Raw `Cookie` header. */
+  cookie: string | undefined;
+  /** Secret from `web.json`; null when no password was ever set. */
+  secret: string | null;
+  allowed: Set<string>;
+  now?: number;
 }
 
 export interface AuthorizeResult {
@@ -73,16 +148,21 @@ export interface AuthorizeResult {
   reason: string;
 }
 
-/** Host first, then Origin, then the per-run token; every POST needs all three to pass. */
+/** Host first, then Origin, then the signed session cookie. */
 export function authorize(input: AuthorizeInput): AuthorizeResult {
-  if (!hostAllowed(input.host, input.port)) {
-    return { ok: false, status: 403, reason: `host "${input.host ?? ''}" is not loopback:${input.port}` };
+  if (!hostAllowedIn(input.allowed, input.host)) {
+    return { ok: false, status: 403, reason: `host "${input.host ?? ''}" không phải địa chỉ intec web bind` };
   }
-  if (input.method !== 'GET' && !originAllowed(input.origin, input.port)) {
-    return { ok: false, status: 403, reason: `origin "${input.origin ?? ''}" is not this dashboard` };
+  if (input.method !== 'GET' && input.method !== 'HEAD' && !originAllowedIn(input.allowed, input.origin)) {
+    return { ok: false, status: 403, reason: `origin "${input.origin ?? ''}" không phải dashboard này` };
   }
-  if (!input.token || !timingSafeEqual(input.token, input.expected)) {
-    return { ok: false, status: 401, reason: 'missing or wrong token; open the URL intec web printed' };
+  if (!input.secret) {
+    return { ok: false, status: 401, reason: 'intec web chưa đặt mật khẩu: chạy `intec web passwd`' };
+  }
+  const session = parseCookies(input.cookie)[SESSION_COOKIE];
+  if (!session) return { ok: false, status: 401, reason: 'cần đăng nhập: mở /login' };
+  if (!verifySession(input.secret, session, input.now)) {
+    return { ok: false, status: 401, reason: 'phiên không hợp lệ hoặc đã hết hạn: đăng nhập lại ở /login' };
   }
   return { ok: true, status: 200, reason: '' };
 }
@@ -201,17 +281,33 @@ export interface ServerOptions {
   pollMs?: number;
   now?: () => number;
   log?: Log;
-  /** Bind address; tests and production both use loopback. */
+  /** Bind address; loopback by default, a LAN address with `--host`. */
   host?: string;
+  /** How this process was started; recorded in the state file for `intec web status`. */
+  mode?: WebMode;
+  /** Test seam: pin the control key instead of generating one. */
+  controlKey?: string;
+  /** Test seam for the Host allowlist. */
+  addresses?: string[];
+  hostname?: string;
+  loginLimiter?: LoginLimiter;
+  /**
+   * The queue dispatcher that runs beside the server (`intec todo run` every 90s).
+   * Absent keeps the server HTTP-only; `intec web` always passes settings.
+   */
+  todoRunner?: TodoRunnerSettings | false;
 }
 
 export interface WebServerHandle {
   port: number;
-  token: string;
+  host: string;
   url: string;
+  state: WebState;
   /** Current snapshot without asking the browser. */
   snapshot(): Snapshot;
   close(): Promise<void>;
+  /** Resolves once close() finished, whichever path asked for it. */
+  closed: Promise<void>;
 }
 
 /** A request body is always a JSON object; anything else is a client bug, not a value to inspect. */
@@ -248,27 +344,11 @@ const MISSING_WEB = `<!doctype html><meta charset="utf-8"><title>intec web</titl
 </body>`;
 
 function portOwner(port: number): string | null {
-  const attempts: { cmd: string; args: string[] }[] = [
-    { cmd: 'lsof', args: ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-F', 'pcn'] },
-    { cmd: 'ss', args: ['-lptnH', `sport = :${port}`] },
-  ];
-  for (const attempt of attempts) {
-    try {
-      const out = execFileSync(attempt.cmd, attempt.args, { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-      if (!out) continue;
-      const pid = /(?:^|\n)p(\d+)/.exec(out)?.[1] ?? /\bpid=(\d+)/.exec(out)?.[1] ?? /\(\(\"([^"]+)\"/.exec(out)?.[1] ?? null;
-      const command = /(?:^|\n)c([^\n]+)/.exec(out)?.[1] ?? /\(\("([^"]+)"/.exec(out)?.[1] ?? null;
-      if (pid) return command ? `PID ${pid} (${command})` : `PID ${pid}`;
-    } catch {
-      // try the next tool
-    }
-  }
-  return null;
+  return portOwnerImpl(port);
 }
 
-export function describePortInUse(port: number): string {
-  const owner = portOwner(port);
-  return `port ${port} is already in use${owner ? ` by ${owner}` : ''}; stop that process or pass --port <n>`;
+function describePortInUse(port: number): string {
+  return describePortInUseImpl(port);
 }
 
 export async function startWebServer(options: ServerOptions): Promise<WebServerHandle> {
@@ -281,7 +361,16 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
   const log = options.log ?? (() => {});
   const pollMs = options.pollMs ?? POLL_MS;
   const now = options.now ?? (() => Date.now());
-  const token = makeToken();
+  const mode: WebMode = options.mode ?? modeFromEnv();
+  const controlKey = options.controlKey ?? crypto.randomBytes(24).toString('base64url');
+  const limiter: LoginLimiter = options.loginLimiter ?? createLoginLimiter();
+  const startedAt = new Date().toISOString();
+  let allowed = allowedAuthorities({ host, port, addresses: options.addresses, hostname: options.hostname });
+  let closing = false;
+  let markClosed = (): void => {};
+  const closed = new Promise<void>((resolve) => {
+    markClosed = resolve;
+  });
   const clients = new Set<http.ServerResponse>();
   let cachedRepos: OrcaRepo[] = [];
   let lastSerialized = '';
@@ -411,7 +500,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     res.end(fs.readFileSync(file));
   }
 
-  function readBody(req: http.IncomingMessage): Promise<JsonBody> {
+  function readText(req: http.IncomingMessage): Promise<string> {
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
       let size = 0;
@@ -424,16 +513,16 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
         }
         chunks.push(chunk);
       });
-      req.on('end', () => {
-        const text = Buffer.concat(chunks).toString('utf-8').trim();
-        if (!text) return resolve({});
-        try {
-          resolve(safeJsonParse(text));
-        } catch (e) {
-          reject(e);
-        }
-      });
+      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
       req.on('error', reject);
+    });
+  }
+
+  function readBody(req: http.IncomingMessage): Promise<JsonBody> {
+    return readText(req).then((text) => {
+      const trimmed = text.trim();
+      if (!trimmed) return {};
+      return safeJsonParse(trimmed);
     });
   }
 
@@ -520,26 +609,128 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     },
   };
 
-  const server = http.createServer((req, res) => {
-    const url = new URL(req.url ?? '/', `http://${host}:${port}`);
-    const provided = url.searchParams.get('token') ?? (typeof req.headers['x-intec-token'] === 'string' ? req.headers['x-intec-token'] : null);
-    const auth = authorize({
-      method: req.method ?? 'GET',
-      host: req.headers.host,
-      origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
-      token: provided,
-      expected: token,
-      port,
+  const isPublicPath = (pathname: string): boolean =>
+    pathname.startsWith('/assets/') || pathname === '/favicon.ico' || pathname === '/favicon.svg';
+
+  async function handleLogin(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const ip = req.socket.remoteAddress ?? 'unknown';
+    const config = loadAuth(options.home);
+    if ((req.method ?? 'GET') === 'GET') {
+      if (config) {
+        const session = parseCookies(req.headers.cookie)[SESSION_COOKIE] ?? '';
+        if (session && verifySession(config.secret, session)) {
+          res.writeHead(303, { location: '/', 'cache-control': 'no-store' }).end();
+          return;
+        }
+      }
+      sendLoginPage(res, 200, { passwordSet: config !== null });
+      return;
+    }
+    if (req.method !== 'POST') {
+      res.writeHead(405, { allow: 'GET, POST', 'content-type': 'text/plain; charset=utf-8' }).end('method not allowed');
+      return;
+    }
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    if (!originAllowedIn(allowed, origin)) {
+      // A login POST is a state change; a foreign origin must not pick the session.
+      sendLoginPage(res, 403, { passwordSet: config !== null, error: 'origin không phải dashboard này' });
+      return;
+    }
+    if (!config) {
+      sendLoginPage(res, 503, { passwordSet: false });
+      return;
+    }
+    if (!limiter.allow(ip)) {
+      sendLoginPage(res, 429, {
+        passwordSet: true,
+        error: `quá nhiều lần đăng nhập sai; thử lại sau ${limiter.retryAfterSeconds(ip)} giây`,
+      });
+      return;
+    }
+    let password: string;
+    try {
+      const text = await readText(req);
+      const type = String(req.headers['content-type'] ?? '');
+      password = type.includes('application/json')
+        ? String((safeJsonParse(text) as { password?: unknown }).password ?? '')
+        : new URLSearchParams(text).get('password') ?? '';
+    } catch (e) {
+      sendLoginPage(res, 400, { passwordSet: true, error: e instanceof Error ? e.message : String(e) });
+      return;
+    }
+    if (!verifyPassword(config, password)) {
+      limiter.fail(ip);
+      sendLoginPage(res, 401, { passwordSet: true, error: 'mật khẩu không đúng' });
+      return;
+    }
+    limiter.succeed(ip);
+    res.writeHead(303, {
+      location: '/',
+      'set-cookie': sessionCookie(issueSession(config.secret)),
+      'cache-control': 'no-store',
     });
-    if (!auth.ok) {
-      // Static assets carry no token; they are public code, and data always goes through the API.
-      const isAsset = (req.method ?? 'GET') === 'GET'
-        && (url.pathname.startsWith('/assets/') || url.pathname === '/favicon.ico' || url.pathname === '/favicon.svg');
-      if (!isAsset || !hostAllowed(req.headers.host, port)) {
-        if (url.pathname.startsWith('/api/')) sendJson(res, auth.status, { ok: false, error: auth.reason });
-        else res.writeHead(auth.status, { 'content-type': 'text/plain; charset=utf-8' }).end(auth.reason);
+    res.end();
+  }
+
+  async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const method = req.method ?? 'GET';
+    const url = new URL(req.url ?? '/', `http://${host}:${port}`);
+
+    if (url.pathname === HEALTH_PATH) {
+      if (!hostAllowedIn(allowed, req.headers.host)) {
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' }).end('forbidden');
         return;
       }
+      sendJson(res, 200, { ok: true, pid: process.pid, port, host, mode, startedAt });
+      return;
+    }
+
+    if (url.pathname === '/login') {
+      await handleLogin(req, res);
+      return;
+    }
+
+    // The control key only reaches the same user, because the state file is 0600.
+    if (method === 'POST' && url.pathname === CONTROL_SHUTDOWN_PATH) {
+      const key = typeof req.headers[CONTROL_HEADER] === 'string' ? req.headers[CONTROL_HEADER] : '';
+      if (!hostAllowedIn(allowed, req.headers.host) || !sameControlKey(key, controlKey)) {
+        sendJson(res, 401, { ok: false, error: 'control key sai hoặc thiếu' });
+        return;
+      }
+      sendJson(res, 200, { ok: true, pid: process.pid });
+      setTimeout(() => {
+        void close();
+      }, 20);
+      return;
+    }
+
+    // Read per request so `intec web passwd` revokes every existing session immediately.
+    const config = loadAuth(options.home);
+    const auth = authorize({
+      method,
+      host: req.headers.host,
+      origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+      cookie: req.headers.cookie,
+      secret: config?.secret ?? null,
+      allowed,
+      now: now(),
+    });
+    if (!auth.ok) {
+      // Static assets carry no data; the page shell and every API still need a session.
+      if (isPublicPath(url.pathname) && hostAllowedIn(allowed, req.headers.host)) {
+        serveStatic(res, url.pathname);
+        return;
+      }
+      if (url.pathname.startsWith('/api/')) {
+        sendJson(res, auth.status, { ok: false, error: auth.reason });
+        return;
+      }
+      if (method === 'GET' && auth.status === 401) {
+        res.writeHead(303, { location: '/login', 'cache-control': 'no-store' }).end();
+        return;
+      }
+      res.writeHead(auth.status, { 'content-type': 'text/plain; charset=utf-8' }).end(auth.reason);
+      return;
     }
 
     if ((req.method ?? 'GET') === 'GET' && url.pathname === '/api/events') {
@@ -617,11 +808,21 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
       return;
     }
 
-    if ((req.method ?? 'GET') === 'GET') {
+    if (method === 'GET') {
       serveStatic(res, url.pathname);
       return;
     }
     res.writeHead(405).end('method not allowed');
+  }
+
+  const server = http.createServer((req, res) => {
+    void handleRequest(req, res).catch((e: unknown) => {
+      if (res.headersSent) {
+        res.end();
+        return;
+      }
+      sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+    });
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -640,20 +841,122 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
   });
   const address = server.address();
   if (address && typeof address === 'object') port = address.port;
+  allowed = allowedAuthorities({ host, port, addresses: options.addresses, hostname: options.hostname });
+
+  const state: WebState = {
+    version: 1,
+    pid: process.pid,
+    port,
+    host,
+    mode,
+    controlKey,
+    startedAt,
+    logPath: webLogPath(options.home),
+  };
+  writeWebState(options.home, state);
+
+  // The dashboard owns the 90s queue pass; the queue work runs in its own child process.
+  const todoRunner = options.todoRunner
+    ? startTodoRunner({ home: options.home, log, settings: options.todoRunner })
+    : null;
+
+  async function close(): Promise<void> {
+    if (closing) return;
+    closing = true;
+    todoRunner?.stop();
+    stopPolling();
+    for (const client of clients) client.end();
+    clients.clear();
+    clearWebState(options.home, process.pid);
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      (server as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
+    });
+    markClosed();
+  }
 
   return {
     port,
-    token,
-    url: `http://127.0.0.1:${port}/?token=${token}`,
+    host,
+    url: `http://${isLoopback(host) ? host : probeHost(host)}:${port}/`,
+    state,
     snapshot,
-    close: async () => {
-      stopPolling();
-      for (const client of clients) client.end();
-      clients.clear();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    },
+    close,
+    closed,
   };
 }
 
-/** Used by `intec web` to fail with the PID instead of a bare EADDRINUSE. */
-export { portOwner };
+/** `INTEC_WEB_MODE` is set by the detached launcher and by the installed service unit. */
+export function modeFromEnv(value = process.env.INTEC_WEB_MODE): WebMode {
+  if (value === 'detached') return 'detached';
+  if (value === 'service') return 'service';
+  return 'foreground';
+}
+
+/** The control key is a bearer secret, so compare without leaking its prefix. */
+export function sameControlKey(provided: string, expected: string): boolean {
+  const left = Buffer.from(provided, 'utf-8');
+  const right = Buffer.from(expected, 'utf-8');
+  if (left.length !== right.length || right.length === 0) return false;
+  return crypto.timingSafeEqual(left, right);
+}
+
+export interface LoginPageOptions {
+  error?: string;
+  passwordSet: boolean;
+}
+
+const LOGIN_STYLE = `
+  :root { color-scheme: dark }
+  * { box-sizing: border-box }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0b0b0d;
+    color:#e5e5e5; font:14px/1.5 ui-sans-serif, system-ui, sans-serif }
+  form { width:min(92vw, 22rem); padding:1.5rem; border:1px solid #2a2a2f; border-radius:.6rem; background:#141416 }
+  h1 { margin:0 0 .35rem; font-size:1rem }
+  p { margin:0 0 1rem; color:#a1a1aa; font-size:.8rem }
+  label { display:block; margin-bottom:.35rem; font-size:.75rem; color:#a1a1aa }
+  input { width:100%; padding:.55rem .7rem; border-radius:.4rem; border:1px solid #2a2a2f;
+    background:#0b0b0d; color:inherit; font:inherit }
+  button { margin-top:1rem; width:100%; padding:.55rem .7rem; border-radius:.4rem; border:0;
+    background:#e5e5e5; color:#0b0b0d; font:inherit; font-weight:600; cursor:pointer }
+  .error { margin:.85rem 0 0; color:#f87171; font-size:.8rem }
+  code { background:#0b0b0d; border:1px solid #2a2a2f; border-radius:.25rem; padding:.1rem .3rem; font-size:.78rem }
+`;
+
+/** Server-rendered so the SPA never loads before a password is accepted. */
+export function renderLoginPage(options: LoginPageOptions): string {
+  const body = options.passwordSet
+    ? `<form method="post" action="/login">
+      <h1>intec web</h1>
+      <p>Nhập mật khẩu đã đặt bằng <code>intec web passwd</code>.</p>
+      <label for="password">Mật khẩu</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" autofocus required>
+      <button type="submit">Đăng nhập</button>
+      ${options.error ? `<p class="error">${escapeHtml(options.error)}</p>` : ''}
+    </form>`
+    : `<form method="post" action="/login">
+      <h1>Chưa đặt mật khẩu</h1>
+      <p>Chạy <code>intec web passwd</code> trong terminal để đặt mật khẩu, rồi tải lại trang này.</p>
+      ${options.error ? `<p class="error">${escapeHtml(options.error)}</p>` : ''}
+    </form>`;
+  return `<!doctype html>
+<html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>intec web — đăng nhập</title><style>${LOGIN_STYLE}</style></head>
+<body>${body}</body></html>`;
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function sendLoginPage(res: http.ServerResponse, status: number, options: LoginPageOptions): void {
+  res.writeHead(status, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-robots-tag': 'noindex',
+    'x-frame-options': 'DENY',
+    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'",
+  });
+  res.end(renderLoginPage(options));
+}

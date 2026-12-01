@@ -46,3 +46,46 @@ jobs:
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/prefix/bin/intec" list
           "$RUNNER_TEMP/prefix/bin/intec" status --home "$RUNNER_TEMP/home"
+
+  # The detached lifecycle and service files differ per OS; run them for real.
+  web-background:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - run: npm ci
+      - run: npm --prefix web ci
+      - run: npm run build
+      - name: Service file renders on this OS
+        shell: bash
+        run: >
+          node dist/cli.js web service install
+          --home "$RUNNER_TEMP/intec-home" --port 4399 --dry-run
+      - name: Start, probe, log and stop the background server
+        shell: bash
+        run: |
+          home="$RUNNER_TEMP/intec-home"
+          base="http://127.0.0.1:4399"
+          printf '%s\n' "intec-ci-password-0123456789" \
+            | node dist/cli.js web passwd --home "$home" --password-stdin
+          node dist/cli.js web start --home "$home" --port 4399
+          node dist/cli.js web status --home "$home"
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$base/healthz")
+          test "$code" = 200 && echo "healthz ok"
+          node dist/cli.js web logs --home "$home" --lines 10
+          node dist/cli.js web stop --home "$home"
+          if curl -s -o /dev/null "$base/healthz"; then
+            echo "still listening after stop" >&2
+            exit 1
+          fi
+          echo "port free"

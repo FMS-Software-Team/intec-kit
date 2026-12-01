@@ -15,6 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import net from 'node:net';
+import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -27,6 +28,7 @@ const HOME = os.homedir();
 const CONFIG_DIR = path.join(HOME, '.config', 'intec');
 const QUEUE_FILE = path.join(CONFIG_DIR, 'todos.yaml');
 const PROJECTS_FILE = path.join(CONFIG_DIR, 'projects.yaml');
+const WEB_CONFIG = path.join(CONFIG_DIR, 'web.json');
 const EXTENSIONS = ['intec-status', 'intec-guard'];
 
 const args = process.argv.slice(2);
@@ -52,7 +54,8 @@ let workdir = null;
 let backup = null;
 let lockHeld = false;
 let webProcess = null;
-let token = null;
+let webCookie = null;
+let webPassword = null;
 let fixtureRepo = null;
 let fixtureRepoId = null;
 let todoId = null;
@@ -97,11 +100,9 @@ function sleep(ms) {
 function api(pathname, init = {}) {
   return new Promise((resolve, reject) => {
     const url = new URL(pathname, `http://127.0.0.1:${PORT}`);
-    url.searchParams.set('token', token);
-    const req = http.request(url, {
-      method: init.method ?? 'GET',
-      headers: { origin: `http://127.0.0.1:${PORT}`, 'content-type': 'application/json' },
-    }, (res) => {
+    const headers = { origin: `http://127.0.0.1:${PORT}`, 'content-type': 'application/json' };
+    if (webCookie) headers.cookie = webCookie;
+    const req = http.request(url, { method: init.method ?? 'GET', headers }, (res) => {
       const chunks = [];
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => {
@@ -183,7 +184,8 @@ function snapshotConfig() {
   }
   const projectsText = fs.existsSync(PROJECTS_FILE) ? fs.readFileSync(PROJECTS_FILE) : null;
   const ids = queueText ? [...queueText.toString('utf-8').matchAll(/^ {2}- id: (\d+)$/gm)].map((m) => Number(m[1])) : [];
-  return { queueText, projectsText, nextId: ids.length ? Math.max(...ids) + 1 : 1 };
+  const webConfig = fs.existsSync(WEB_CONFIG) ? fs.readFileSync(WEB_CONFIG) : null;
+  return { queueText, projectsText, webConfig, nextId: ids.length ? Math.max(...ids) + 1 : 1 };
 }
 
 function restoreConfig() {
@@ -192,6 +194,7 @@ function restoreConfig() {
     if (text === null) fs.rmSync(file, { force: true });
     else fs.writeFileSync(file, text);
   }
+  restoreWebPassword();
 }
 
 /** One eval at a time; a second run would fight over the real queue. */
@@ -239,6 +242,68 @@ function ensureOrcaRepo(repoPath) {
   return added?.result?.repo?.id ?? added?.result?.id ?? null;
 }
 
+/** The eval owns the real home, so the dashboard password is set and put back here. */
+function setWebPassword(password) {
+  webPassword = password;
+  execFileSync(process.execPath, [CLI, 'web', 'passwd', '--password-stdin'], {
+    input: `${password}\n`,
+    stdio: ['pipe', 'ignore', 'pipe'],
+  });
+}
+
+function restoreWebPassword() {
+  if (backup && backup.webConfig !== null && backup.webConfig !== undefined) {
+    fs.mkdirSync(CONFIG_DIR, { recursive: true });
+    fs.writeFileSync(WEB_CONFIG, backup.webConfig, { mode: 0o600 });
+    return;
+  }
+  fs.rmSync(WEB_CONFIG, { force: true });
+}
+
+function waitHealth() {
+  return new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port: PORT, path: '/healthz', method: 'GET', timeout: 1000 }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode === 200));
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.on('error', () => resolve(false));
+    req.end();
+  });
+}
+
+/** Logs in once and keeps the session cookie for every later call. */
+function login() {
+  return new Promise((resolve, reject) => {
+    const body = new URLSearchParams({ password: webPassword }).toString();
+    const req = http.request({
+      host: '127.0.0.1',
+      port: PORT,
+      path: '/login',
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', 'content-length': Buffer.byteLength(body) },
+    }, (res) => {
+      res.resume();
+      res.on('end', () => {
+        const header = res.headers['set-cookie'];
+        const cookie = Array.isArray(header) ? header[0] : header;
+        if (res.statusCode !== 303 || !cookie) {
+          reject(new Error(`login thất bại: HTTP ${res.statusCode}`));
+          return;
+        }
+        webCookie = cookie.split(';')[0];
+        resolve();
+      });
+    });
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
+}
+
 async function startWeb() {
   const log = path.join(workdir, 'web.log');
   const out = fs.openSync(log, 'w');
@@ -249,17 +314,12 @@ async function startWeb() {
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
     await sleep(250);
-    const text = fs.existsSync(log) ? fs.readFileSync(log, 'utf-8') : '';
-    const match = /token=([A-Za-z0-9_-]+)/.exec(text);
-    if (match) {
-      token = match[1];
-      try {
-        await api('/api/state');
-        return;
-      } catch {
-        // server printed the URL but is not ready yet
-      }
+    if (await waitHealth()) {
+      await login();
+      await api('/api/state');
+      return;
     }
+    const text = fs.existsSync(log) ? fs.readFileSync(log, 'utf-8') : '';
     if (text.includes('already in use')) throw new Error(text.trim().split('\n').pop());
   }
   const tail = fs.existsSync(log) ? fs.readFileSync(log, 'utf-8').trim().split('\n').slice(-6).join(' | ') : 'no log';
@@ -379,6 +439,7 @@ async function run() {
 
   // Take the real queue and registry aside before anything writes to them.
   backup = snapshotConfig();
+  setWebPassword(crypto.randomBytes(18).toString('base64url'));
   // nextId is max(id)+1, so no queued todo can own this file: it is orphaned state from an
   // older run (a killed eval, a deleted todo) and safe to drop instead of blocking the run.
   const orphan = path.join(STATE_DIR, `${backup.nextId}.json`);

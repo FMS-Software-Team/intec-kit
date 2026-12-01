@@ -51,4 +51,4 @@ Loopback agent control room for local Orca worktrees, queued briefs, and strict 
 - Vietnamese with full diacritics, verb-first action labels (`Lưu cài đặt`, `Thêm dự án`, `Xoá bộ lọc`).
 - Zero em-dashes (`—`) in visible UI copy; use `·`, `:`, or plain sentences.
 - Every state change gives immediate feedback (toast, inline banner, or loading spinner).
-- Filters, view, search query, and open drawer live in URL query params (always preserving `token`).
+- Filters, view, search query, and open drawer live in URL query params.

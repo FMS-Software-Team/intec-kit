@@ -1,0 +1,99 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`rendered service files > renders a LaunchAgent that keeps the process alive 1`] = `
+"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.intec.web</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/node</string>
+    <string>/opt/intec-kit/dist/cli.js</string>
+    <string>web</string>
+    <string>--port</string>
+    <string>4317</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--home</string>
+    <string><home></string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>INTEC_WEB_MODE</key>
+    <string>service</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string><home>/.local/state/intec/web.log</string>
+  <key>StandardErrorPath</key>
+  <string><home>/.local/state/intec/web.log</string>
+</dict>
+</plist>
+"
+`;
+
+exports[`rendered service files > renders a Task Scheduler XML with logon trigger and restart-on-failure 1`] = `
+"<?xml version="1.0" encoding="UTF-8"?>
+<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>intec web dashboard</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>BOX\\vif</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>BOX\\vif</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Hidden>true</Hidden>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>/usr/bin/node</Command>
+      <Arguments>/opt/intec-kit/dist/cli.js web --port 4317 --host 127.0.0.1 --home <home></Arguments>
+      <WorkingDirectory><home></WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"
+`;
+
+exports[`rendered service files > renders a systemd user unit that keeps the CLI in the foreground 1`] = `
+"[Unit]
+Description=intec web dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=INTEC_WEB_MODE=service
+ExecStart=/usr/bin/node /opt/intec-kit/dist/cli.js web --port 4317 --host 127.0.0.1 --home <home>
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:<home>/.local/state/intec/web.log
+StandardError=append:<home>/.local/state/intec/web.log
+
+[Install]
+WantedBy=default.target
+"
+`;

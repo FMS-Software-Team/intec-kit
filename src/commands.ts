@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -11,16 +12,31 @@ import { planAgent, applyPlan, type ApplyOptions, type Planned } from './sync.js
 import { renderTable } from './table.js';
 import { LOCKFILE_NAME } from './lockfile.js';
 import {
-  listOrcaRepos, loadRegistry, registryPath, resolveProjects, saveRegistry, validateName,
-  type ProjectRegistry,
+  findOnPath, listOrcaRepos, loadRegistry, registryPath, resolveOrcaExecutable, resolveProjects,
+  saveRegistry, validateName, type ProjectRegistry,
 } from './projects.js';
 import { expandHome, globalPrefix } from './paths.js';
 import {
-  addTodo, approveTodo, cancelTodo, dispatchNow, installTimer, loadTodos, readBriefFile, removeTimer,
-  retryTodo, runQueue, todosPath, unblockTodo,
-  type TimerResult, type TodoItem,
+  addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, readBriefFile,
+  retryTodo, runQueue, todosPath, unblockTodo, updateQueueSettings, waitForTodos,
+  WAIT_SUCCESS_STATES, type TodoDefaults, type TodoItem, type WaitOutcome,
 } from './todos.js';
-import { DEFAULT_PORT, startWebServer } from './dashboard/server.js';
+import { DEFAULT_HOST, DEFAULT_PORT, modeFromEnv, startWebServer, type Log, type WebServerHandle } from './dashboard/server.js';
+import { loadAuth, promptNewPassword, setPassword, webConfigPath } from './dashboard/auth.js';
+import {
+  START_TIMEOUT_MS, STOP_TIMEOUT_MS, clearWebState, daemonStatus, displayHost, fetchHealth, followLog,
+  isLoopback, pidAlive, readLog, readWebState, startDetached, stopDetached, waitForStopped, webLockPath,
+  webLogPath, webStatePath, type WebState,
+} from './dashboard/daemon.js';
+import {
+  installService, runServiceCommand, serviceContext, serviceInstalled, servicePlan, serviceStatus,
+  uninstallService, type ServicePlan,
+} from './dashboard/service.js';
+import { acquireFileLock } from './flock.js';
+import { loadModels } from './dashboard/models.js';
+import {
+  parseSetupOptions, probeTools, runSetup, type SetupActions,
+} from './setup.js';
 
 export interface Ctx {
   kitRoot: string;
@@ -371,7 +387,9 @@ commands:
   cancel <id>           cancel a ready/failed/blocked/done todo
   approve <id>          mark a done todo reviewed+merged, unlocking its dependents
   unblock <id>          requeue a blocked todo
-  timer install|remove  systemd user timer that runs 'intec todo run' every 90s`;
+  wait <id[,id]>        block until the todos finish: exit 0 done/approved,
+                        2 failed/cancelled/blocked, 3 timeout
+                        [--timeout <s>] [--interval <s>] [--json]`;
 
 function optionalFlag(flags: Record<string, string | boolean>, key: string): string | null {
   const value = flags[key];
@@ -392,13 +410,6 @@ function parseAfter(value: string | boolean | undefined): number[] {
     if (!Number.isInteger(id) || id <= 0) throw new Error(`--after expects todo ids, got "${part.trim()}"`);
     return id;
   });
-}
-
-function printTimerUnits(units: TimerResult): void {
-  console.log(`# ${units.servicePath}`);
-  console.log(units.service.trimEnd());
-  console.log(`# ${units.timerPath}`);
-  console.log(units.timer.trimEnd());
 }
 
 function todoAdd(home: string, flags: Record<string, string | boolean>): void {
@@ -422,7 +433,7 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
     console.log('warning: chưa cấu hình model mặc định; todo sẽ không chạy cho tới khi đặt model ở intec web (Cài đặt) hoặc truyền --model <provider/id>');
   }
   if (flags.now !== true) {
-    console.log('queued; the timer dispatches it when a slot frees (or run: intec todo run)');
+    console.log('queued; intec web dispatches it at the next 90s pass (or run: intec todo run)');
     return;
   }
   const sent = dispatchNow(home, item.id, { log: (line) => console.log(line) });
@@ -492,34 +503,54 @@ function todoApprove(home: string, arg: string | undefined): void {
   for (const next of unlocked) console.log(`  unlocked #${next.id} (${next.name}) — ready to dispatch`);
 }
 
-function todoTimer(home: string, flags: Record<string, string | boolean>, action: string | undefined): void {
-  const dryRun = flags['dry-run'] === true;
-  const log = (line: string) => console.log(line);
-  if (action === 'install') {
-    const units = installTimer({ home, dryRun, log });
-    if (dryRun) {
-      printTimerUnits(units);
-      return;
-    }
-    console.log(`wrote ${units.servicePath}`);
-    console.log(`wrote ${units.timerPath}`);
-    if (units.enabled) console.log('enabled intec-todo.timer');
-    return;
+/** Exit codes `todo wait` returns, so a coordinator can branch without parsing output. */
+export const WAIT_EXIT_CODES: Record<WaitOutcome, number> = { done: 0, failed: 2, timeout: 3 };
+
+function secondsFlag(flags: Record<string, string | boolean>, key: string): number | undefined {
+  const value = optionalFlag(flags, key);
+  if (value === null) return undefined;
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds < 0) throw new Error(`--${key} expects seconds (>= 0), got "${value}"`);
+  return seconds * 1000;
+}
+
+async function todoWait(home: string, flags: Record<string, string | boolean>, args: string[]): Promise<void> {
+  const usage = 'usage: intec todo wait <id[,id]> [--timeout <s>] [--interval <s>] [--json]';
+  const ids = args.flatMap((a) => a.split(',')).map((s) => s.trim()).filter(Boolean).map((s) => parseTodoId(s, usage));
+  if (ids.length === 0) throw new Error(usage);
+  const json = flags.json === true;
+  const timeoutMs = secondsFlag(flags, 'timeout');
+  const intervalMs = secondsFlag(flags, 'interval');
+  const result = await waitForTodos(home, ids, {
+    timeoutMs,
+    intervalMs,
+    // JSON mode prints one document at the end; progress goes to stderr so stdout stays parseable.
+    log: (line) => (json ? console.error(line) : console.log(line)),
+    onChange: json ? undefined : (item, previous) => {
+      const note = item.error ? ` — ${item.error}` : '';
+      console.log(`#${item.id} ${item.name}: ${previous ? `${previous} → ` : ''}${item.state}${note}`);
+    },
+  });
+  if (json) {
+    console.log(JSON.stringify({
+      outcome: result.outcome,
+      items: result.items.map((i) => ({
+        id: i.id, name: i.name, state: i.state, error: i.error, worktreePath: i.worktreePath, branch: i.branch,
+      })),
+    }, null, 2));
+  } else if (result.outcome === 'done') {
+    console.log(`done: ${result.items.map((i) => `#${i.id}`).join(', ')}`);
+  } else if (result.outcome === 'failed') {
+    const bad = result.items.filter((i) => !WAIT_SUCCESS_STATES.includes(i.state));
+    console.log(`ended without success: ${bad.map((i) => `#${i.id} ${i.state}`).join(', ')}`);
+  } else {
+    console.log(`timed out: ${result.items.map((i) => `#${i.id} ${i.state}`).join(', ')}`);
   }
-  if (action === 'remove') {
-    const units = removeTimer({ home, dryRun, log });
-    if (dryRun) {
-      printTimerUnits(units);
-      return;
-    }
-    console.log(units.removed ? `removed ${units.servicePath} and ${units.timerPath}` : `no units at ${units.timerPath}`);
-    return;
-  }
-  throw new Error(TODO_USAGE);
+  process.exitCode = WAIT_EXIT_CODES[result.outcome];
 }
 
 /** Queue commands are per-machine and work from any directory, like `project`. */
-export function todo(home: string, flags: Record<string, string | boolean>, positional: string[]): void {
+export function todo(home: string, flags: Record<string, string | boolean>, positional: string[]): void | Promise<void> {
   const [sub, arg] = positional;
   switch (sub) {
     case 'add':
@@ -539,41 +570,406 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
     case 'approve':
       todoApprove(home, arg);
       return;
-    case 'timer':
-      todoTimer(home, flags, arg);
-      return;
+    case 'wait':
+      return todoWait(home, flags, positional.slice(1));
     default:
       throw new Error(TODO_USAGE);
   }
 }
 
-const WEB_USAGE = 'usage: intec web [--port <n>]';
+const WEB_USAGE = `usage: intec web [command] [options]
 
-/**
- * Serves the dashboard on loopback only. The frontend ships in dist/web, so the
- * command never needs a dev server; Ctrl+C is the only way out.
- */
-export async function web(home: string, flags: Record<string, string | boolean>): Promise<void> {
+commands:
+  (không có)            chạy foreground trên 127.0.0.1:4317
+  start                 chạy nền; trả về khi /healthz đã trả 200
+  stop                  dừng tiến trình nền (control endpoint, fallback SIGTERM)
+  status                xem tiến trình nền còn sống và /healthz
+  restart               stop rồi start
+  logs                  in log nền (--lines <n>, --follow)
+  passwd                đặt/đổi mật khẩu (TTY không echo, hoặc --password-stdin)
+  service install       cài service tự khởi động (systemd/launchd/Task Scheduler)
+  service uninstall     gỡ service
+  service status        trạng thái service đã cài
+
+options:
+  --port <n>        cổng (mặc định 4317; không tự đổi khi bận)
+  --host <addr>     địa chỉ bind (mặc định 127.0.0.1; 0.0.0.0 để mở LAN)
+  --password-stdin  passwd: đọc mật khẩu từ stdin thay vì TTY
+  --lines <n>       logs: số dòng cuối (mặc định 50)
+  --follow          logs: theo dõi tiếp sau khi in
+  --dry-run         service: chỉ in file và lệnh, không ghi, không gọi service manager`;
+
+function webPort(flags: Record<string, string | boolean>): number {
   const raw = typeof flags.port === 'string' ? flags.port.trim() : '';
-  const port = raw === '' ? DEFAULT_PORT : Number(raw);
+  if (raw === '') return DEFAULT_PORT;
+  const port = Number(raw);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`${WEB_USAGE}\n--port must be an integer between 1 and 65535, got "${raw}"`);
+    throw new Error(`${WEB_USAGE}\n--port phải là số nguyên 1..65535, nhận "${raw}"`);
+  }
+  return port;
+}
+
+function webHost(flags: Record<string, string | boolean>): string {
+  const raw = typeof flags.host === 'string' ? flags.host.trim() : '';
+  return raw === '' ? DEFAULT_HOST : raw;
+}
+
+function cliEntryPath(): string {
+  return path.join(path.dirname(fileURLToPath(import.meta.url)), 'cli.js');
+}
+
+/** A LAN bind is plain HTTP; say so before someone types a password into it. */
+function warnCleartext(host: string): void {
+  if (isLoopback(host)) return;
+  console.warn(`cảnh báo: ${host} không phải loopback — dashboard chạy HTTP không mã hoá, người trong mạng có thể đọc traffic và trang đăng nhập. Chỉ dùng khi mạng tin cậy.`);
+}
+
+function printWebBanner(home: string, state: { port: number; host: string }, mode: string): void {
+  console.log(`intec web — ${home}`);
+  console.log(`  listening on http://${displayHost(state.host)}:${state.port}/ (${mode})`);
+  console.log('  mật khẩu: đã đặt (`intec web passwd` để đổi, thu hồi mọi phiên cũ)');
+  warnCleartext(state.host);
+}
+
+/** Both a terminal Ctrl+C and the control endpoint funnel into the same close(). */
+function wireStopSignals(server: WebServerHandle): void {
+  const stop = (): void => {
+    console.log('\nstopping intec web');
+    void server.close();
+  };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+}
+
+/** The foreground mode every launcher (terminal, detached child, service unit) ends up in. */
+async function webForeground(home: string, port: number, host: string): Promise<void> {
+  if (!loadAuth(home)) {
+    throw new Error('intec web cần mật khẩu kể cả trên loopback; chạy `intec web passwd` trước');
   }
   const webRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), 'web');
-  const server = await startWebServer({ home, port, webRoot, log: (line) => console.log(line) });
-  console.log(`intec web — ${home}`);
-  console.log(`  listening on 127.0.0.1:${server.port} only (no other host can reach it)`);
-  console.log(`  open: ${server.url}`);
-  console.log('  the URL carries this run\'s token; POST requests also need the page\'s Origin');
-  console.log('  Ctrl+C stops the server');
-  await new Promise<void>((resolve) => {
-    const stop = (): void => {
-      process.off('SIGINT', stop);
-      process.off('SIGTERM', stop);
-      console.log('\nstopping intec web');
-      void server.close().then(() => resolve());
-    };
-    process.on('SIGINT', stop);
-    process.on('SIGTERM', stop);
+  const release = acquireFileLock(webLockPath(home), {
+    stealIfDead: true,
+    label: 'intec web',
+    hint: 'nếu service đang bật, dùng `intec web stop` hoặc `intec web service uninstall`',
   });
+  try {
+    const server = await startWebServer({
+      home, port, host, webRoot, mode: modeFromEnv(), log: (line) => console.log(line), todoRunner: {},
+    });
+    printWebBanner(home, server.state, server.state.mode);
+    if (serviceInstalled(home)) {
+      console.log('  service đã cài: start/stop/status đi qua service manager');
+    }
+    console.log('  Ctrl+C để dừng');
+    wireStopSignals(server);
+    // The control endpoint closes the server too, so wait on the close, not on a signal.
+    await server.closed;
+  } finally {
+    release();
+  }
+}
+
+function serviceContextFor(home: string, port: number, host: string) {
+  // The service environment often lacks ~/.local/bin, so pin the Orca CLI when we can find it.
+  return serviceContext({ home, cli: cliEntryPath(), port, host, orca: resolveOrcaExecutable() });
+}
+
+function printServicePlan(plan: ServicePlan, dryRun: boolean, removed = false): void {
+  for (const artifact of plan.artifacts) {
+    console.log(`# ${artifact.path}${removed ? ' (sẽ xoá)' : ''}`);
+    if (!removed) console.log(artifact.content.trimEnd());
+  }
+  const commands = removed ? plan.uninstall : plan.install;
+  for (const command of commands) {
+    console.log(`# ${dryRun ? 'sẽ chạy' : 'chạy'}: ${command.command} ${command.args.join(' ')}`);
+  }
+  for (const line of plan.limitations) console.log(`# lưu ý: ${line}`);
+}
+
+/** Installed service becomes the only way to start or stop the server. */
+async function startViaService(home: string, port: number, host: string, log: Log): Promise<void> {
+  const plan = servicePlan(serviceContextFor(home, port, host));
+  runServiceCommand(plan.start[0]);
+  const waited = await waitForState(home, START_TIMEOUT_MS, port, host);
+  if (!waited.healthy) {
+    throw new Error(`service đã start nhưng /healthz chưa trả 200 sau ${START_TIMEOUT_MS}ms; xem \`intec web logs\`${plan.platform === 'linux' ? ' hoặc journalctl --user -u intec-web' : ''}`);
+  }
+  const where = waited.state ? `${displayHost(waited.state.host)}:${waited.state.port}` : `${displayHost(host)}:${port}`;
+  log(`intec web đã chạy qua ${plan.kind}: ${waited.state ? `pid ${waited.state.pid} — ` : ''}http://${where}/`);
+}
+
+interface ServiceWait {
+  /** Set when the health reply came from the recorded pid. */
+  state: WebState | null;
+  healthy: boolean;
+}
+
+async function waitForState(home: string, timeoutMs: number, port: number, host: string): Promise<ServiceWait> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const state = readWebState(home);
+    if (state && pidAlive(state.pid) && (await fetchHealth(state.port, state.host)).ok) {
+      return { state, healthy: true };
+    }
+    if ((await fetchHealth(port, host)).ok) return { state: readWebState(home), healthy: true };
+    if (Date.now() >= deadline) return { state, healthy: false };
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+}
+
+function stopViaService(home: string, port: number, host: string, log: Log): void {
+  const plan = servicePlan(serviceContextFor(home, port, host));
+  for (const command of plan.stop) runServiceCommand(command);
+  log(`đã gửi lệnh stop tới ${plan.kind}`);
+}
+
+async function webStart(home: string, port: number, host: string, log: Log): Promise<void> {
+  if (serviceInstalled(home)) {
+    await startViaService(home, port, host, log);
+    return;
+  }
+  const result = await startDetached({ home, port, host, log });
+  log(`intec web đã chạy nền: pid ${result.state.pid} — ${result.url}`);
+  log(`  log: ${result.state.logPath}`);
+  log('  dừng: intec web stop');
+  warnCleartext(result.state.host);
+}
+
+async function webStop(home: string, port: number, host: string, log: Log): Promise<void> {
+  if (serviceInstalled(home)) {
+    stopViaService(home, port, host, log);
+    const state = readWebState(home);
+    if (state) {
+      const stopped = await waitForStopped(state, STOP_TIMEOUT_MS);
+      if (!stopped) throw new Error(`service đã stop nhưng pid ${state.pid} vẫn còn; xem \`intec web status\``);
+      clearWebState(home, state.pid);
+    }
+    log('intec web đã dừng (qua service manager)');
+    return;
+  }
+  const result = await stopDetached({ home, log });
+  if (result.method === 'none' && !result.state) {
+    log(`không có intec web nào đang chạy (không có ${webStatePath(home)})`);
+    return;
+  }
+  if (!result.stopped) {
+    throw new Error(`không dừng được pid ${result.state?.pid ?? '?'} — kiểm tra bằng \`intec web status\``);
+  }
+  log(result.method === 'control'
+    ? `intec web đã dừng (pid ${result.state?.pid ?? '?'}, control endpoint)`
+    : `intec web đã dừng (pid ${result.state?.pid ?? '?'}, tín hiệu)`);
+}
+
+async function webStatus(home: string, port: number, host: string): Promise<void> {
+  if (serviceInstalled(home)) {
+    const status = serviceStatus({ context: serviceContextFor(home, port, host) });
+    console.log(`service: ${status.plan.kind} — ${status.detail}`);
+    console.log(`  file: ${status.plan.artifacts.map((artifact) => artifact.path).join(', ')}`);
+  }
+  const daemon = await daemonStatus(home);
+  if (!daemon.state) {
+    console.log(`intec web: ${daemon.detail}`);
+    return;
+  }
+  console.log(`intec web: ${daemon.detail}`);
+  console.log(`  pid ${daemon.state.pid}, http://${displayHost(daemon.state.host)}:${daemon.state.port}/ (${daemon.state.mode})`);
+  console.log(`  log: ${daemon.state.logPath}`);
+}
+
+function webLogs(home: string, flags: Record<string, string | boolean>): void {
+  const raw = typeof flags.lines === 'string' ? flags.lines.trim() : '';
+  const lines = raw === '' ? 50 : Number(raw);
+  if (!Number.isInteger(lines) || lines <= 0) throw new Error(`--lines phải là số nguyên dương, nhận "${raw}"`);
+  const file = webLogPath(home);
+  console.log(readLog(home, lines, file));
+  if (flags.follow !== true) return;
+  const stop = followLog(file, (chunk) => process.stdout.write(chunk));
+  process.once('SIGINT', () => {
+    stop();
+    process.exit(0);
+  });
+}
+
+async function webPasswd(home: string, flags: Record<string, string | boolean>): Promise<void> {
+  const password = await promptNewPassword(flags['password-stdin'] === true);
+  setPassword(home, password);
+  console.log(`đã đặt mật khẩu trong ${webConfigPath(home)} (chỉ user đọc được)`);
+  console.log('mọi phiên đăng nhập cũ đã bị thu hồi; server đang chạy áp dụng ngay');
+}
+
+async function webService(home: string, flags: Record<string, string | boolean>, action: string | undefined): Promise<void> {
+  const port = webPort(flags);
+  const host = webHost(flags);
+  const dryRun = flags['dry-run'] === true;
+  const log: Log = (line) => console.log(line);
+  if (action === 'install') {
+    // Rendering the unit is a preview; only a real install needs the password the server will ask for.
+    if (!dryRun && !loadAuth(home)) {
+      throw new Error('chưa đặt mật khẩu; chạy `intec web passwd` trước khi cài service');
+    }
+    const result = installService({ context: serviceContextFor(home, port, host), dryRun, log });
+    printServicePlan(result.plan, dryRun);
+    if (!dryRun) {
+      console.log(`đã ghi ${result.artifacts.map((artifact) => artifact.path).join(', ')}`);
+      if (result.activated) console.log(`đã bật service ${result.plan.kind} (${result.plan.label})`);
+      else console.log(`chưa bật service: ${result.skipped ?? 'không rõ lý do'}`);
+    }
+    return;
+  }
+  if (action === 'uninstall') {
+    const result = uninstallService({ context: serviceContextFor(home, port, host), dryRun, log });
+    printServicePlan(result.plan, dryRun, true);
+    if (!dryRun) {
+      console.log(result.existed ? 'đã gỡ service và xoá file cấu hình' : 'service chưa được cài');
+    }
+    return;
+  }
+  if (action === 'status') {
+    const status = serviceStatus({ context: serviceContextFor(home, port, host) });
+    console.log(`${status.plan.kind} (${status.plan.label}): ${status.detail}`);
+    console.log(status.installed ? `  file: ${status.plan.artifacts.map((artifact) => artifact.path).join(', ')}` : '  (chưa cài)');
+    for (const line of status.plan.limitations) console.log(`  lưu ý: ${line}`);
+    return;
+  }
+  throw new Error(WEB_USAGE);
+}
+
+/**
+ * `intec web` in the foreground, plus the per-machine lifecycle commands around it.
+ * Every command works from any directory and only touches `--home`.
+ */
+export async function web(home: string, flags: Record<string, string | boolean>, positional: string[] = []): Promise<void> {
+  const [sub, action] = positional;
+  const log: Log = (line) => console.log(line);
+  switch (sub) {
+    case undefined:
+      await webForeground(home, webPort(flags), webHost(flags));
+      return;
+    case 'start':
+      await webStart(home, webPort(flags), webHost(flags), log);
+      return;
+    case 'stop':
+      await webStop(home, webPort(flags), webHost(flags), log);
+      return;
+    case 'status':
+      await webStatus(home, webPort(flags), webHost(flags));
+      return;
+    case 'restart':
+      await webStop(home, webPort(flags), webHost(flags), log);
+      await webStart(home, webPort(flags), webHost(flags), log);
+      return;
+    case 'logs':
+      webLogs(home, flags);
+      return;
+    case 'passwd':
+      await webPasswd(home, flags);
+      return;
+    case 'service':
+      await webService(home, flags, action);
+      return;
+    default:
+      throw new Error(WEB_USAGE);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// setup
+
+/** Units left behind by the removed `intec todo timer` command. */
+export const LEGACY_TIMER_UNITS = ['intec-todo.service', 'intec-todo.timer'];
+
+function legacyTimerUnitPaths(home: string): string[] {
+  const dir = path.join(home, '.config', 'systemd', 'user');
+  return LEGACY_TIMER_UNITS.map((name) => path.join(dir, name));
+}
+
+/** Every action here calls the plain command it belongs to; setup owns no logic of its own. */
+function setupActions(ctx: Ctx): SetupActions {
+  const detected = () => selectedAdapters(ctx, undefined);
+  const serviceContextForHome = () => serviceContextFor(ctx.home, DEFAULT_PORT, DEFAULT_HOST);
+  return {
+    harnesses: () => detected().map((adapter) => adapter.id),
+    kitState: () => {
+      const opts = baseOpts(ctx, {});
+      let pending = 0;
+      for (const adapter of detected()) {
+        const { plan } = planAgent({ ...opts, adapter });
+        pending += plan.filter((entry) => entry.action !== 'skip').length;
+      }
+      return { agents: detected().map((adapter) => adapter.id), pending };
+    },
+    initKit: (dryRun) => {
+      if (dryRun) {
+        console.log(`dry run — would detect harnesses and write ${cfgFile(ctx)}`);
+        return;
+      }
+      init(ctx);
+    },
+    installKit: (dryRun) => install(ctx, dryRun ? { 'dry-run': true } : {}),
+    projects: () => (loadRegistry(ctx.home)?.sessions ?? []).map((session) => ({ name: session.name, cwd: session.cwd })),
+    addProject: (name, cwd) => project(ctx.home, { cwd }, ['add', name]),
+    defaultsState: () => {
+      const defaults: TodoDefaults = loadTodos(ctx.home).defaults ?? { agent: 'pi', model: null, effort: null };
+      return { model: defaults.model, effort: defaults.effort };
+    },
+    setDefaults: (defaults) => {
+      updateQueueSettings(ctx.home, { defaults: { model: defaults.model, effort: defaults.effort } });
+    },
+    webPasswordSet: () => loadAuth(ctx.home) !== null,
+    setWebPassword: (password) => {
+      setPassword(ctx.home, password);
+    },
+    webServiceInstalled: () => serviceInstalled(ctx.home),
+    installWebService: (dryRun) => {
+      const result = installService({ context: serviceContextForHome(), dryRun, log: (line) => console.log(line) });
+      return {
+        activated: result.activated,
+        skipped: result.skipped,
+        artifacts: result.plan.artifacts.map((artifact) => artifact.path),
+      };
+    },
+    legacyTimerUnits: () => legacyTimerUnitPaths(ctx.home).filter((file) => fs.existsSync(file)),
+    removeLegacyTimer: (dryRun) => {
+      const files = legacyTimerUnitPaths(ctx.home).filter((file) => fs.existsSync(file));
+      if (files.length === 0) return;
+      if (dryRun) {
+        for (const file of files) console.log(`dry run — would remove ${file}`);
+        return;
+      }
+      // A test home has no systemd user session behind it, so only the real one is disabled.
+      const realHome = process.platform === 'linux' && path.resolve(ctx.home) === path.resolve(os.homedir());
+      if (realHome && files.some((file) => file.endsWith('.timer'))) {
+        try {
+          execFileSync('systemctl', ['--user', 'disable', '--now', 'intec-todo.timer'], { stdio: 'ignore' });
+        } catch {
+          // The timer may already be gone; removing the files is what matters.
+        }
+      }
+      for (const file of files) fs.rmSync(file, { force: true });
+      if (realHome) {
+        try {
+          execFileSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' });
+        } catch {
+          // No user manager in this session; the files are deleted either way.
+        }
+      }
+    },
+    listModels: () => {
+      const cache = loadModels({ home: ctx.home, refresh: true });
+      return { refs: cache.models.map((model) => model.ref), error: cache.error };
+    },
+  };
+}
+
+/** One pass that leaves a machine ready: kit, projects, defaults, password, web service. */
+export async function setup(ctx: Ctx, flags: Record<string, string | boolean>, repeated: Record<string, string[]>): Promise<void> {
+  const options = parseSetupOptions(flags, repeated, {
+    home: ctx.home,
+    cwd: process.cwd(),
+    isTTY: process.stdin.isTTY === true,
+  });
+  const actions = setupActions(ctx);
+  const tools = probeTools(actions, { find: findOnPath });
+  const result = await runSetup(options, { actions, tools, log: (line) => console.log(line) });
+  if (!result.ok) process.exitCode = 1;
 }

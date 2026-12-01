@@ -4,8 +4,16 @@ import { parseArgs } from '../src/args.js';
 describe('explicit harness home routing', () => {
   it('consumes a split home without treating it as a positional argument', () => {
     expect(parseArgs(['install', '--home', '/tmp/isolated-home', '--agent', 'pi,omp'])).toEqual({
-      cmd: 'install', positional: [], flags: { home: '/tmp/isolated-home', agent: 'pi,omp' },
+      cmd: 'install',
+      positional: [],
+      flags: { home: '/tmp/isolated-home', agent: 'pi,omp' },
+      repeated: { home: ['/tmp/isolated-home'], agent: ['pi,omp'] },
     });
+  });
+  it('keeps every value of a repeatable flag', () => {
+    const parsed = parseArgs(['setup', '--project', 'a=/one', '--project=b=/two']);
+    expect(parsed.repeated.project).toEqual(['a=/one', 'b=/two']);
+    expect(parsed.flags.project).toBe('b=/two');
   });
   it('preserves an equals-form home', () => {
     expect(parseArgs(['status', '--home=/tmp/isolated-home']).flags.home).toBe('/tmp/isolated-home');
