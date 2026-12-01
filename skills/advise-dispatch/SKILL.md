@@ -9,7 +9,7 @@ metadata:
 
 # Advise Dispatch
 
-Chốt yêu cầu với người dùng tới khi rõ ràng, rồi bàn giao trọn việc cho hàng đợi todo per-máy: brief đã chốt nằm trong `~/.config/intec/todos.yaml`, và `intec todo run` (systemd user timer) tự tạo worktree Orca + giao brief khi còn slot. Skill này dừng ngay khi brief đã vào queue hoặc đã tới agent; người dùng tự theo dõi và điều khiển tiếp.
+Chốt yêu cầu với người dùng tới khi rõ ràng, rồi bàn giao trọn việc cho hàng đợi todo per-máy: brief đã chốt nằm trong `~/.config/intec/todos.yaml`, và `intec web` tự chạy `intec todo run` mỗi 90 giây để tạo worktree Orca + giao brief khi còn slot. Skill này dừng ngay khi brief đã vào queue hoặc đã tới agent; người dùng tự theo dõi và điều khiển tiếp.
 
 ## Tham số
 
@@ -88,7 +88,7 @@ Stop and ask only if: ...
 
 Bảng ngắn gồm: alias dự án (nếu có), id todo + state, tên worktree, agent + model + effort, `--after` nếu có, đường dẫn file brief. Kèm một dòng slot: lấy từ `intec todo list` (dòng `slots x/y`) hoặc `intec todo list --json`.
 
-Nhắc người dùng: `intec todo run` giao ngay khi muốn không chờ timer; `intec todo approve <id>` sau khi review và merge để mở khoá các todo phụ thuộc; `intec todo timer install` nếu máy chưa có timer; xem tiến độ bằng `intec todo list` hoặc `ORCA agent list --json`; xoá worktree khi xong.
+Nhắc người dùng: `intec todo run` giao ngay khi muốn không chờ lượt 90 giây; `intec todo approve <id>` sau khi review và merge để mở khoá các todo phụ thuộc; `intec setup` nếu máy chưa có web service (service chạy chu kỳ 90 giây, không còn timer systemd riêng); xem tiến độ bằng `intec todo list` hoặc `ORCA agent list --json`; xoá worktree khi xong.
 
 ## Ràng buộc
 

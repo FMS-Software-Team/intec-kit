@@ -11,6 +11,7 @@ import type {
 import { contentHash } from './hashing.js';
 import { destName } from './manifest.js';
 import { readLock, writeLock } from './lockfile.js';
+import type { Lockfile } from './types.js';
 
 export interface Planned {
   agent: string;
@@ -131,6 +132,7 @@ export function applyPlan(opts: ApplyOptions, plan: Planned[], keepLock: LockEnt
   applied: number; pruned: number; skipped: number;
 } {
   const { kitRoot, manifest, adapter, home, dryRun } = opts;
+  const existing = readLock(adapter.lockDir(home));
   const newEntries: LockEntry[] = [...keepLock];
   let applied = 0, pruned = 0, skipped = 0;
 
@@ -141,10 +143,16 @@ export function applyPlan(opts: ApplyOptions, plan: Planned[], keepLock: LockEnt
     if (p.action === 'copy' || p.status === 'applied') {
       const hash = contentHash(path.join(kitRoot, p.source));
       if (hash) {
+        const previous = existing.entries.find((e) => e.dest === p.dest && e.type === p.type);
+        // Re-installing an unchanged resource must not rewrite the lockfile, so the
+        // original timestamp survives and a repeated `intec setup` touches nothing.
+        const installedAt = previous && previous.hash === hash && previous.source === p.source
+          ? previous.installedAt
+          : new Date().toISOString();
         const entry: LockEntry = {
           dest: p.dest, source: p.source, type: p.type,
           hash,
-          installedAt: new Date().toISOString(),
+          installedAt,
         };
         const i = newEntries.findIndex((e) => e.dest === p.dest && e.type === p.type);
         if (i >= 0) newEntries[i] = entry; else newEntries.push(entry);
@@ -169,11 +177,22 @@ export function applyPlan(opts: ApplyOptions, plan: Planned[], keepLock: LockEnt
   }
 
   if (!dryRun) {
-    writeLock(adapter.lockDir(home), {
-      kit: manifest.name,
-      kitVersion: manifest.version,
-      entries: newEntries,
-    });
+    const next: Lockfile = { kit: manifest.name, kitVersion: manifest.version, entries: newEntries };
+    if (!sameLock(existing, next)) writeLock(adapter.lockDir(home), next);
   }
   return { applied, pruned, skipped };
+}
+
+/** Field-wise compare, so an unchanged install never rewrites the lockfile. */
+function sameLock(a: Lockfile, b: Lockfile): boolean {
+  if (a.kit !== b.kit || a.kitVersion !== b.kitVersion) return false;
+  if (a.entries.length !== b.entries.length) return false;
+  const byKey = new Map(b.entries.map((entry) => [`${entry.type}:${entry.dest}`, entry]));
+  return a.entries.every((entry) => {
+    const other = byKey.get(`${entry.type}:${entry.dest}`);
+    return other !== undefined
+      && entry.source === other.source
+      && entry.hash === other.hash
+      && entry.installedAt === other.installedAt;
+  });
 }

@@ -6,8 +6,8 @@ import YAML from 'yaml';
 import { registryPath, type OrcaRun } from '../src/projects.js';
 import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
-  findAgent, installTimer, isEligible, listAgents, loadTodos, MISSING_MODEL_ERROR, parseWorktreeCreate,
-  removeTimer, renderTimerUnits, retryLaunchId, retryTodo, runQueue, saveTodos, todosPath, unblockTodo,
+  findAgent, isEligible, listAgents, loadTodos, MISSING_MODEL_ERROR, parseWorktreeCreate,
+  retryLaunchId, retryTodo, runQueue, saveTodos, todosPath, unblockTodo,
   updateQueueSettings, type AgentRow, type TodoDefaults, type TodoItem, type TodoQueue,
 } from '../src/todos.js';
 import { todo as todoCommand } from '../src/commands.js';
@@ -699,50 +699,6 @@ describe('start prompt', () => {
     expect(creates[1]).toContain('--agent');
     const prompt = creates[1][creates[1].indexOf('--prompt') + 1];
     expect(prompt).toContain(`- web: ${worktreeFor('job-1')}`);
-  });
-});
-
-describe('systemd timer', () => {
-  it('renders both units with absolute paths and a 90s interval', () => {
-    const units = renderTimerUnits('/usr/bin/node', '/opt/intec/dist/cli.js');
-    expect(units.service).toContain('ExecStart=/usr/bin/node /opt/intec/dist/cli.js todo run');
-    expect(units.service).toContain('Type=oneshot');
-    expect(units.timer).toContain('OnUnitActiveSec=90s');
-    expect(units.timer).toContain('Unit=intec-todo.service');
-    expect(units.timer).toContain('WantedBy=timers.target');
-  });
-
-  it('quotes paths that contain spaces', () => {
-    const units = renderTimerUnits('/opt/my node/node', '/opt/intec kit/dist/cli.js');
-    expect(units.service).toContain('ExecStart="/opt/my node/node" "/opt/intec kit/dist/cli.js" todo run');
-  });
-
-  it('pins the Orca executable because the systemd user PATH may lack ~/.local/bin', () => {
-    const units = renderTimerUnits('/usr/bin/node', '/opt/intec/dist/cli.js', '/home/me/.local/bin/orca-ide');
-    expect(units.service).toContain('Environment=ORCA_CLI_COMMAND=/home/me/.local/bin/orca-ide');
-    expect(renderTimerUnits('/usr/bin/node', '/opt/intec/dist/cli.js', null).service)
-      .not.toContain('ORCA_CLI_COMMAND');
-  });
-
-  it('writes the units into a custom home without touching systemd', () => {
-    const orca = '/home/me/.local/bin/orca-ide';
-    const result = installTimer({ home, node: '/usr/bin/node', cli: '/opt/intec/dist/cli.js', orca, log: (l) => logs.push(l) });
-    expect(result.wrote).toBe(true);
-    expect(result.enabled).toBe(false);
-    expect(fs.readFileSync(result.servicePath, 'utf-8')).toContain('todo run');
-    expect(fs.readFileSync(result.servicePath, 'utf-8')).toContain(`Environment=ORCA_CLI_COMMAND=${orca}`);
-    expect(fs.readFileSync(result.timerPath, 'utf-8')).toContain('OnUnitActiveSec=90s');
-    expect(logs.join('\n')).toContain('systemctl was skipped');
-    expect(removeTimer({ home, node: '/usr/bin/node', cli: '/opt/intec/dist/cli.js', log: (l) => logs.push(l) }).removed)
-      .toBe(true);
-    expect(fs.existsSync(result.timerPath)).toBe(false);
-  });
-
-  it('writes nothing on --dry-run', () => {
-    const result = installTimer({ home, dryRun: true, node: '/usr/bin/node', cli: '/x/cli.js', orca: '/opt/orca-ide' });
-    expect(result.wrote).toBe(false);
-    expect(fs.existsSync(result.servicePath)).toBe(false);
-    expect(fs.existsSync(result.timerPath)).toBe(false);
   });
 });
 

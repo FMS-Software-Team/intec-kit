@@ -19,6 +19,8 @@ export interface ServiceContext {
   port: number;
   host: string;
   logPath: string;
+  /** Absolute Orca CLI, pinned because a service PATH often lacks ~/.local/bin. */
+  orca?: string | null;
   /** Windows account the task runs as; ignored by systemd and launchd. */
   user?: string;
 }
@@ -66,6 +68,7 @@ export function serviceContext(options: {
   port: number;
   host: string;
   user?: string;
+  orca?: string | null;
 }): ServiceContext {
   return {
     home: options.home,
@@ -74,6 +77,7 @@ export function serviceContext(options: {
     port: options.port,
     host: options.host,
     logPath: webLogPath(options.home),
+    orca: options.orca ?? null,
     user: options.user ?? windowsUser(),
   };
 }
@@ -134,6 +138,7 @@ export function renderSystemdUnit(ctx: ServiceContext): string {
     '[Service]',
     'Type=simple',
     'Environment=INTEC_WEB_MODE=service',
+    ...(ctx.orca ? [`Environment=${quoteSystemd(`ORCA_CLI_COMMAND=${ctx.orca}`)}`] : []),
     `ExecStart=${exec}`,
     'Restart=on-failure',
     'RestartSec=5',
@@ -165,6 +170,9 @@ export function renderLaunchAgent(ctx: ServiceContext): string {
     '  <dict>',
     '    <key>INTEC_WEB_MODE</key>',
     '    <string>service</string>',
+    ...(ctx.orca
+      ? ['    <key>ORCA_CLI_COMMAND</key>', `    <string>${xmlEscape(ctx.orca)}</string>`]
+      : []),
     '  </dict>',
     '  <key>RunAtLoad</key>',
     '  <true/>',
@@ -269,6 +277,7 @@ export function servicePlan(ctx: ServiceContext, platform: NodeJS.Platform = pro
       limitations: [
         'RestartOnFailure của Task Scheduler tối thiểu 1 phút, nên kill tay có thể mất tới ~1 phút mới chạy lại.',
         'Task chạy với LogonType InteractiveToken: chỉ khởi động khi user đăng nhập, và schtasks /create /xml có thể cần shell Administrator tuỳ chính sách máy.',
+        'Task Scheduler không đặt được biến môi trường, nên ORCA_CLI_COMMAND không ghi vào task; Orca CLI phải có trên PATH của user.',
       ],
     };
   }

@@ -72,6 +72,16 @@ describe('rendered service files', () => {
     expect(portable(xml)).toMatchSnapshot();
   });
 
+  it('pins ORCA_CLI_COMMAND when the installer resolved an Orca executable', () => {
+    const pinned = serviceContext({
+      home, node: '/usr/bin/node', cli: '/cli.js', port: 4317, host: '127.0.0.1', orca: '/home/me/.local/bin/orca-ide',
+    });
+    expect(renderSystemdUnit(pinned)).toContain('Environment=ORCA_CLI_COMMAND=/home/me/.local/bin/orca-ide');
+    expect(renderLaunchAgent(pinned)).toContain('<key>ORCA_CLI_COMMAND</key>');
+    // Without a resolved executable the unit stays clean and the child keeps normal PATH lookup.
+    expect(renderSystemdUnit(ctx)).not.toContain('ORCA_CLI_COMMAND');
+  });
+
   it('adds --home only when the service runs for another home', () => {
     const custom = serviceContext({ home, node: '/usr/bin/node', cli: '/cli.js', port: 4400, host: '0.0.0.0' });
     if (path.resolve(home) === path.resolve(os.homedir())) return;
