@@ -535,7 +535,8 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     body: JsonBody;
   }) => void | Promise<void>;
 
-  async function handlePostTodos(id: number, action: string, res: http.ServerResponse): Promise<void> {    try {
+  async function handlePostTodos(id: number, action: string, res: http.ServerResponse): Promise<void> {
+    try {
       if (action === 'approve') {
         const { item, unlocked } = approveTodo(options.home, id);
         sendJson(res, 200, { ok: true, item, unlocked });
