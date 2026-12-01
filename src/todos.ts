@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
+import { acquireFileLock } from './flock.js';
 import {
   execOrca, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolveProjects,
   type OrcaRepo, type OrcaRun, type ProjectRegistry,
@@ -242,25 +243,10 @@ export function saveTodos(home: string, queue: TodoQueue): string {
 
 /** O_EXCL lock, so a timer tick and a manual run never dispatch the same item twice. */
 export function acquireLock(home: string): () => void {
-  const file = todosLockPath(home);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  let fd: number;
-  try {
-    fd = fs.openSync(file, 'wx', 0o600);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error(`another intec todo command holds ${file}; retry in a moment (delete the file only if that command crashed)`);
-    }
-    throw e;
-  }
-  fs.writeSync(fd, `${process.pid}\n`);
-  fs.closeSync(fd);
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    fs.rmSync(file, { force: true });
-  };
+  return acquireFileLock(todosLockPath(home), {
+    label: 'intec todo',
+    hint: 'delete the file only if that command crashed',
+  });
 }
 
 /** Read-modify-write under the lock, so an add never loses a concurrent run's update. */
