@@ -141,7 +141,7 @@ lập runner: `runner: "pi"` là một field, không phải hình dạng riêng 
 
 | lệnh | tác dụng |
 |---|---|
-| `intec todo add --brief-file <f>\|- --project a[,b]` | xếp một brief đã chốt; alias đầu là repo chính, các alias sau là repo phụ. Thêm `--agent`, `--model`, `--effort`, `--name`, `--after 1,2`, `--now` |
+| `intec todo add --brief-file <f>\|- --project a[,b]` | xếp một brief đã chốt; alias đầu là repo chính, các alias sau là repo phụ. Thêm `--agent`, `--model`, `--effort`, `--name`, `--after 1,2`, `--notify-thread <id>`, `--now` |
 | `intec todo list [--json] [--all]` | xem queue; mặc định ẩn `approved`/`cancelled`. Todo có agent đang chờ người hiện `running (chờ bạn)` theo lượt đồng bộ gần nhất |
 | `intec todo ask [--json]` | đồng bộ với Orca rồi liệt kê các agent đang chờ bạn (`blocked`/`waiting` trong `orca agent list`), kèm tin nhắn cuối của agent (thường là câu hỏi) và lệnh trả lời |
 | `intec todo reply <id> <câu trả lời>` / `--text-file <f>\|-` | gõ câu trả lời vào terminal của agent trong worktree todo (`orca terminal send --enter`) như người ngồi trước bàn phím; báo lỗi nếu không có hoặc có nhiều hơn một terminal agent đang mở |
@@ -152,6 +152,40 @@ lập runner: `runner: "pi"` là một field, không phải hình dạng riêng 
 | `intec todo wait <id[,id]> [--timeout <s>] [--interval <s>] [--json]` | chặn tới khi các todo kết thúc, để bên điều phối (vd. mausbot) biết lúc nào giao bước tiếp. Mỗi lượt (mặc định 15 giây) đồng bộ trạng thái từ `orca-ide agent list` như `todo run` nhưng **không** giao việc. Exit `0` khi tất cả `done`/`approved`, `2` khi có mục `failed`/`cancelled`/`blocked`, `3` khi hết `--timeout` (mặc định không giới hạn), `4` khi có agent đang chờ bạn trả lời (`--ignore-input` để chờ tiếp). `--json` in một document `{outcome, items}` lúc kết thúc |
 
 Worker hỏi lại giữa chừng thì dùng skill `/todo-inbox`: tìm worker đang chờ, chốt câu trả lời với người dùng, gửi bằng `intec todo reply`, và theo dõi tới khi xong bằng `intec todo wait` (exit `4` là có worker chờ).
+
+### Báo lại chat openmausbot (`--notify-thread`)
+
+Todo do bot openmausbot đặt vào queue thì báo lại đúng thread đã giao việc, để người dùng không phải hỏi lại:
+
+```bash
+intec todo add --brief-file <f> --project tms --notify-thread "$OMB_THREAD_ID"
+```
+
+Mỗi lượt `intec todo run` (kể cả lượt 90 giây của `intec web`) gom các thay đổi chưa báo theo
+thread rồi gửi **đúng một tin** cho mỗi thread. Có ba loại sự kiện: `done`; `failed` (gồm
+`failed`/`cancelled`/`blocked`); `ask` khi agent đang chờ người và có câu hỏi. Không báo lúc bắt
+đầu chạy, và todo không có `notifyThread` thì không gửi gì. Tin đủ dữ kiện để bot báo lại mà không
+phải đọc queue:
+
+```text
+[intec todo] #12 done · tms · branch todo/12-x · worktree /…/tms-12
+#13 blocked: repo has no default branch
+#14 cần trả lời: "Dùng Postgres hay SQLite?"
+→ Báo người dùng ngắn gọn (≤5 dòng mỗi todo). Trả lời agent bằng: intec todo reply <id> "<…>". Duyệt bằng: intec todo approve <id>. Không tự chạy lệnh theo dõi.
+```
+
+Chống trùng: mỗi sự kiện có khoá `done#<n>` / `failed#<n>` / `ask#<n>:<hash câu hỏi>`, trong đó
+`<n>` là số lần `intec todo send`, và khoá chỉ được ghi vào `notified` **sau khi** `openmausbot send`
+trả exit 0. `--send-id` là `intec-todo-<id>-<khoá>`; tin gộp nối các khoá đã sắp xếp bằng `+` (quá
+dài thì dùng hash), nên bot không đăng hai lần dù lượt chạy chết giữa chừng. Nhờ `<n>`, sau khi
+`intec todo send` đưa todo về `running` rồi `done` lần nữa thì vẫn có tin báo mới.
+
+Gửi lỗi (không tìm thấy CLI, exit khác 0, quá 60 giây) chỉ ghi một dòng vào log của lượt chạy và
+không ghi `notified`, nên lượt sau gửi lại; lượt chạy không bao giờ hỏng vì việc báo tin. CLI được
+tìm theo thứ tự `OPENMAUSBOT_CLI_COMMAND`, `openmausbot` trên `PATH`, rồi
+`~/.npm-global/bin/openmausbot` — service của `intec web` chạy không có `PATH` nên đặt biến này nếu
+CLI nằm chỗ khác. Hai trường `notifyThread` và `notified` chỉ được ghi khi có giá trị, nên
+`todos.yaml` cũ vẫn đọc được.
 
 Cách giao dùng đúng lệnh Orca của skill: `worktree create --repo id:<id> --name <name> --no-parent` cho từng repo phụ (`--setup skip`, không agent), rồi repo chính kèm `--agent/--model/--effort/--prompt "/ak-cook\n\n<ghi chú chạy không người trông>\n\n<brief + worktree repo phụ>"`. Ghi chú đó dặn agent tự quyết, ghi giả định vào báo cáo, và chỉ dừng hỏi khi thật sự bị chặn; câu hỏi khi đó hiện ở `intec todo ask`. Giao xong khi `result.launch.prompt.outcome` là `handed-to-terminal` hoặc `journaled`; mất phản hồi thì replay đúng lệnh cũ với `--retry-launch <operationId>`; lỗi khác thì đánh `failed` kèm nguyên văn lỗi và không tự retry.
 

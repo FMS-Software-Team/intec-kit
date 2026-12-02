@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
 import { acquireFileLock } from './flock.js';
 import {
-  execOrca, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolveProjects,
+  execOrca, findOnPath, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolveProjects,
   type OrcaRepo, type OrcaRun, type ProjectRegistry,
 } from './projects.js';
 
@@ -55,6 +57,10 @@ export interface TodoItem {
   question?: string | null;
   /** Work handed to the same worktree after the first run, oldest first. */
   followUps?: TodoFollowUp[];
+  /** openmausbot chat thread to report done/failed/questions to; absent means report nowhere. */
+  notifyThread?: string;
+  /** Event keys already reported to `notifyThread`, so a pass never sends the same news twice. */
+  notified?: string[];
 }
 
 /** What `intec todo add` uses when a flag is absent; edited from `intec web` Settings. */
@@ -150,6 +156,12 @@ function optionalStringList(value: unknown, where: string): string[] {
   return value.map((v, i) => requiredString(v, `${where}[${i}]`));
 }
 
+function parseNotified(value: unknown, where: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new Error(`${where} must be a list of event keys`);
+  return value.map((v, i) => requiredString(v, `${where}[${i}]`));
+}
+
 function parseFollowUps(value: unknown, where: string): TodoFollowUp[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new Error(`${where} must be a list of follow-ups`);
@@ -185,6 +197,7 @@ function parseItem(raw: unknown, where: string): TodoItem {
   if (!TODO_STATES.includes(state)) {
     throw new Error(`${where}.state "${state}" is unknown (expected: ${TODO_STATES.join(', ')})`);
   }
+  const notifyThread = optionalString(o.notifyThread);
   return {
     id,
     projects: stringList(o.projects, `${where}.projects`),
@@ -204,6 +217,8 @@ function parseItem(raw: unknown, where: string): TodoItem {
     error: optionalString(o.error),
     ...(o.needsInput === true ? { needsInput: true, question: optionalString(o.question) } : {}),
     ...(o.followUps === undefined ? {} : { followUps: parseFollowUps(o.followUps, `${where}.followUps`) }),
+    ...(notifyThread ? { notifyThread } : {}),
+    ...(o.notified === undefined ? {} : { notified: parseNotified(o.notified, `${where}.notified`) }),
   };
 }
 
@@ -252,6 +267,8 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     error: item.error,
     ...(item.needsInput ? { needsInput: true, question: item.question ?? null } : {}),
     ...(item.followUps?.length ? { followUps: item.followUps } : {}),
+    ...(item.notifyThread ? { notifyThread: item.notifyThread } : {}),
+    ...(item.notified?.length ? { notified: item.notified } : {}),
   };
 }
 
@@ -372,6 +389,8 @@ export interface AddTodoInput {
   effort?: string | null;
   name?: string | null;
   after?: number[];
+  /** Chat thread to report this todo to; empty text is rejected instead of silently dropped. */
+  notifyThread?: string | null;
 }
 
 /** Settings the web UI edits; every field is optional so a partial update keeps the rest. */
@@ -411,10 +430,19 @@ export function updateQueueSettings(home: string, patch: QueueSettings): TodoQue
   });
 }
 
+/** Absent stays absent; a blank value is a mistake worth reporting, not a silent no-op. */
+function requireNotifyThread(value: string | null | undefined): string | null {
+  if (value === undefined || value === null) return null;
+  const trimmed = value.trim();
+  if (!trimmed) throw new Error('--notify-thread needs a chat thread id');
+  return trimmed;
+}
+
 export function addTodo(home: string, input: AddTodoInput): TodoItem {
   return withLock(home, () => {
     const brief = input.brief.trim();
     if (!brief) throw new Error('--brief-file is empty');
+    const notifyThread = requireNotifyThread(input.notifyThread);
     const projects = [...new Set(input.projects.map((p) => p.trim()).filter(Boolean))];
     if (projects.length === 0) throw new Error('at least one --project alias is required');
     const reg = loadRegistry(home);
@@ -456,6 +484,7 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
       operationId: null,
       branch: null,
       error: null,
+      ...(notifyThread ? { notifyThread } : {}),
     };
     const items = [...queue.items, item];
     assertDependencies(items);
@@ -697,6 +726,8 @@ export interface RunOptions {
   run?: OrcaRun;
   log?: (line: string) => void;
   now?: () => number;
+  /** Test seam: replace the chat CLI that reports todo changes to openmausbot. */
+  notify?: Notify;
 }
 
 function makeContext(home: string, options: RunOptions): DispatchContext {
@@ -911,7 +942,8 @@ function fillSlots(
 
 /**
  * One pass: reconcile running items with `orca agent list`, free their slots, then
- * dispatch eligible items in id order until `maxParallel` is reached.
+ * dispatch eligible items in id order until `maxParallel` is reached. The chat message
+ * about what changed goes out after the lock is released.
  */
 export function runQueue(home: string, options: RunOptions = {}): RunReport {
   const log = options.log ?? (() => {});
@@ -921,8 +953,7 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
       maxParallel: DEFAULT_MAX_PARALLEL, active: 0, completed: [], interrupted: [], blocked: [], dispatched: [],
     };
   }
-  const release = acquireLock(home);
-  try {
+  const pass = withLock(home, () => {
     const queue = loadTodos(home);
     const report: RunReport = {
       maxParallel: queue.maxParallel, active: 0, completed: [], interrupted: [], blocked: [], dispatched: [],
@@ -933,10 +964,10 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
     fillSlots(home, queue, options, report, log);
     report.active = countActive(queue.items);
     saveTodos(home, queue);
-    return report;
-  } finally {
-    release();
-  }
+    return { report, pending: pendingNotifications(queue) };
+  });
+  notifyThreads(home, pass.pending, options, log);
+  return pass.report;
 }
 
 /** `--now`: dispatch one item and ignore the slot count. */
@@ -963,6 +994,195 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
     return item;
   } finally {
     release();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// telling the chat that queued a todo what happened
+
+/** What one `openmausbot send` reported; a failure is logged, never fatal. */
+export type NotifyResult = { ok: true } | { ok: false; error: string };
+
+/** Test seam: the pass calls this instead of spawning the chat CLI. */
+export type Notify = (thread: string, text: string, sendId: string) => NotifyResult;
+
+export const NOTIFY_TIMEOUT_MS = 60_000;
+/** Longest readable `--send-id`; past this the joined keys are hashed instead. */
+const SEND_ID_MAX = 120;
+const NOTIFY_ERROR_MAX = 200;
+const NOTIFY_QUESTION_MAX = 500;
+const NOTIFY_FOOTER = '→ Báo người dùng ngắn gọn (≤5 dòng mỗi todo).'
+  + ' Trả lời agent bằng: intec todo reply <id> "<…>".'
+  + ' Duyệt bằng: intec todo approve <id>. Không tự chạy lệnh theo dõi.';
+/** Ends that mean the work did not succeed; a person has to look at them. */
+const NOTIFY_FAILED_STATES: readonly TodoState[] = ['failed', 'cancelled', 'blocked'];
+
+/** One reportable change, rendered but not yet sent. */
+export interface TodoNotification {
+  item: TodoItem;
+  thread: string;
+  /** Stable event key, so a later pass never reports the same change again. */
+  key: string;
+  line: string;
+}
+
+function shorten(value: string, max: number): string {
+  const text = value.replace(/\s+/g, ' ').trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function shortHash(value: string): string {
+  return createHash('sha1').update(value).digest('hex').slice(0, 8);
+}
+
+/**
+ * `done#<n>` / `failed#<n>` / `ask#<n>:<hash>`; `<n>` counts follow-ups, so work handed
+ * to a finished worker by `todo send` reports its next ending too.
+ */
+function eventKey(item: TodoItem, kind: 'done' | 'failed' | 'ask', question: string | null): string {
+  const round = item.followUps?.length ?? 0;
+  return kind === 'ask' ? `ask#${round}:${shortHash(question ?? '')}` : `${kind}#${round}`;
+}
+
+function doneLine(item: TodoItem): string {
+  const branch = item.branch ? ` · branch ${item.branch}` : '';
+  const worktree = item.worktreePath ? ` · worktree ${item.worktreePath}` : '';
+  return `#${item.id} done · ${item.projects.join(',')}${branch}${worktree}`;
+}
+
+function failedLine(item: TodoItem): string {
+  const why = item.error ? `: ${shorten(item.error, NOTIFY_ERROR_MAX)}` : '';
+  return `#${item.id} ${item.state}${why}`;
+}
+
+function askLine(item: TodoItem): string {
+  return `#${item.id} cần trả lời: "${shorten(item.question ?? '', NOTIFY_QUESTION_MAX)}"`;
+}
+
+/** Events this pass would report; nothing is remembered until a send succeeds. */
+export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
+  const out: TodoNotification[] = [];
+  for (const item of queue.items) {
+    const thread = normalizeOptional(item.notifyThread);
+    if (!thread) continue;
+    const reported = new Set(item.notified ?? []);
+    const add = (kind: 'done' | 'failed' | 'ask', line: string): void => {
+      const key = eventKey(item, kind, kind === 'ask' ? item.question ?? null : null);
+      if (reported.has(key)) return;
+      out.push({ item, thread, key, line });
+    };
+    if (item.state === 'done') add('done', doneLine(item));
+    else if (NOTIFY_FAILED_STATES.includes(item.state)) add('failed', failedLine(item));
+    else if (item.state === 'running' && item.needsInput && item.question) add('ask', askLine(item));
+  }
+  return out;
+}
+
+/** One message per thread: the first line carries the header, the rest are plain events. */
+export function buildNotificationText(events: TodoNotification[]): string {
+  return [
+    `[intec todo] ${events[0].line}`,
+    ...events.slice(1).map((e) => e.line),
+    NOTIFY_FOOTER,
+  ].join('\n');
+}
+
+/** One id for the whole message, built from its keys, so a retry never posts twice. */
+export function notificationSendId(events: TodoNotification[]): string {
+  const keys = events.map((e) => `${e.item.id}-${e.key}`).sort();
+  const joined = keys.join('+');
+  return `intec-todo-${joined.length > SEND_ID_MAX ? shortHash(joined) : joined}`;
+}
+
+function isExecutableFile(file: string): boolean {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The chat CLI is a `#!/usr/bin/env node` script and `intec web` runs without a PATH, so
+ * the env var wins, then PATH, then the default global install under this home.
+ */
+export function resolveNotifyExecutable(home: string): string | null {
+  const explicit = normalizeOptional(process.env.OPENMAUSBOT_CLI_COMMAND);
+  if (explicit) {
+    const found = path.isAbsolute(explicit) ? explicit : findOnPath(explicit);
+    if (found) return found;
+  }
+  const onPath = findOnPath('openmausbot');
+  if (onPath) return onPath;
+  const global = path.join(home, '.npm-global', 'bin', 'openmausbot');
+  return isExecutableFile(global) ? global : null;
+}
+
+/** One chat message; a missing CLI or a failed send comes back as a result, never as a throw. */
+export function sendChatMessage(home: string, thread: string, text: string, sendId: string): NotifyResult {
+  const cmd = resolveNotifyExecutable(home);
+  if (!cmd) {
+    return { ok: false, error: 'openmausbot not found (set OPENMAUSBOT_CLI_COMMAND or put it on PATH)' };
+  }
+  try {
+    execFileSync(cmd, ['send', '--thread', thread, '--text', text, '--send-id', sendId], {
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: NOTIFY_TIMEOUT_MS,
+      // The CLI needs node; a service PATH does not always carry the running one.
+      env: { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH ?? ''].join(path.delimiter) },
+    });
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: shorten(errorText(e), 300) };
+  }
+}
+
+/** Marks the reported events as sent; one short lock after the message already left. */
+function recordNotified(home: string, events: TodoNotification[]): void {
+  withLock(home, () => {
+    const queue = loadTodos(home);
+    let changed = false;
+    for (const event of events) {
+      const item = queue.items.find((i) => i.id === event.item.id);
+      if (!item) continue;
+      const keys = new Set(item.notified ?? []);
+      if (keys.has(event.key)) continue;
+      keys.add(event.key);
+      item.notified = [...keys];
+      changed = true;
+    }
+    if (changed) saveTodos(home, queue);
+  });
+}
+
+/** One message per thread, then one short lock to remember what went out. */
+function notifyThreads(
+  home: string,
+  pending: TodoNotification[],
+  options: RunOptions,
+  log: (line: string) => void,
+): void {
+  if (pending.length === 0) return;
+  const notify = options.notify ?? ((thread, text, sendId) => sendChatMessage(home, thread, text, sendId));
+  const threads = new Map<string, TodoNotification[]>();
+  for (const event of pending) threads.set(event.thread, [...(threads.get(event.thread) ?? []), event]);
+  const sent: TodoNotification[] = [];
+  for (const [thread, events] of threads) {
+    const result = notify(thread, buildNotificationText(events), notificationSendId(events));
+    if (!result.ok) {
+      log(`could not notify ${thread}: ${result.error} — the next pass sends it again`);
+      continue;
+    }
+    sent.push(...events);
+  }
+  if (sent.length === 0) return;
+  try {
+    recordNotified(home, sent);
+  } catch (e) {
+    // Another pass holds the queue; the same send id keeps the bot from posting twice.
+    log(`notified ${sent.map((s) => `#${s.item.id}`).join(', ')} but could not record it: ${errorText(e)}`);
   }
 }
 

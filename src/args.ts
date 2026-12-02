@@ -9,7 +9,7 @@ export interface ParsedArgs {
 const VALUE_FLAGS: Record<string, true> = {
   agent: true, skill: true, home: true, type: true, cwd: true, role: true,
   'brief-file': true, project: true, model: true, effort: true, name: true, after: true, port: true,
-  host: true, lines: true, timeout: true, interval: true, 'text-file': true,
+  host: true, lines: true, timeout: true, interval: true, 'text-file': true, 'notify-thread': true,
 };
 
 function pushRepeated(into: Record<string, string[]>, key: string, value: string): void {
