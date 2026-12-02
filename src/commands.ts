@@ -18,7 +18,7 @@ import {
 import { expandHome, globalPrefix } from './paths.js';
 import {
   addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, readBriefFile,
-  replyTodo, retryTodo, runQueue, todosNeedingInput, todosPath, unblockTodo, updateQueueSettings, waitForTodos,
+  replyTodo, retryTodo, runQueue, sendTodo, todosNeedingInput, todosPath, unblockTodo, updateQueueSettings, waitForTodos,
   WAIT_SUCCESS_STATES, type TodoDefaults, type TodoItem, type WaitOutcome,
 } from './todos.js';
 import { DEFAULT_HOST, DEFAULT_PORT, modeFromEnv, startWebServer, type Log, type WebServerHandle } from './dashboard/server.js';
@@ -380,12 +380,17 @@ const TODO_USAGE = `usage: intec todo <command>
 commands:
   add                   queue a settled brief: --brief-file <f>|- --project a[,b]
                         [--agent pi] [--model <id>] [--effort <level>] [--name <name>]
-                        [--after 1,2] [--now]
+                        [--after 1,2] [--notify-thread <id>] [--now]
   list                  queued work (--json, --all includes approved/cancelled)
   ask                   running agents waiting for you, with their question (--json)
   reply <id> <answer>   type the answer into that agent's terminal and submit it
                         (or --text-file <f>|-)
-  run                   one pass: reconcile running agents, then dispatch to fill slots
+  send <id> <request>   hand more work to a done/failed worker and run it again: types
+                        into its live agent terminal, or launches an agent in its worktree
+                        (or --text-file <f>|-)
+  run                   one pass: reconcile running agents, then dispatch to fill slots;
+                        reports done/failed/questions to each --notify-thread, one
+                        message per thread
   retry <id>            requeue a failed todo
   cancel <id>           cancel a ready/failed/blocked/done todo
   approve <id>          mark a done todo reviewed+merged, unlocking its dependents
@@ -427,11 +432,14 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
     effort: optionalFlag(flags, 'effort') ?? undefined,
     name: optionalFlag(flags, 'name'),
     after: parseAfter(flags.after),
+    // Kept raw so a blank value is rejected instead of silently dropping the thread.
+    notifyThread: typeof flags['notify-thread'] === 'string' ? flags['notify-thread'] : undefined,
   });
   const modelNote = item.model
     ? ` (${item.model}${item.effort ? `, effort ${item.effort}` : ''})`
     : '';
   console.log(`todo #${item.id} added: ${item.name} [${item.projects.join(',')}]${modelNote} — ${item.state}`);
+  if (item.notifyThread) console.log(`  reports to chat thread ${item.notifyThread} when it ends or asks`);
   if (!item.model) {
     console.log('warning: chưa cấu hình model mặc định; todo sẽ không chạy cho tới khi đặt model ở intec web (Cài đặt) hoặc truyền --model <provider/id>');
   }
@@ -507,6 +515,23 @@ function todoReply(home: string, flags: Record<string, string | boolean>, args: 
   if (!answer.trim()) throw new Error(usage);
   const { item, terminal } = replyTodo(home, id, answer);
   console.log(`replied to #${item.id} (${item.name}) via ${terminal}`);
+}
+
+function todoSend(home: string, flags: Record<string, string | boolean>, args: string[]): void {
+  const usage = 'usage: intec todo send <id> <request> | intec todo send <id> --text-file <f>|-';
+  const id = parseTodoId(args[0], usage);
+  const file = optionalFlag(flags, 'text-file');
+  const inline = args.slice(1).join(' ');
+  if (file && inline.trim()) throw new Error(`give the request inline or with --text-file, not both\n\n${usage}`);
+  const request = file ? readBriefFile(home, file) : inline;
+  if (!request.trim()) throw new Error(usage);
+  const result = sendTodo(home, id, request);
+  const where = result.via === 'terminal'
+    ? `typed into its agent (${result.terminal})`
+    : `started a new ${result.item.agent} agent in ${result.item.worktreePath ?? '(no worktree)'}`;
+  console.log(`sent to #${result.item.id} (${result.item.name}) — ${where}`);
+  console.log(`  state → ${result.item.state}`);
+  console.log(`  follow it with: intec todo wait ${result.item.id}`);
 }
 
 function todoRun(home: string): void {
@@ -609,6 +634,9 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       return;
     case 'reply':
       todoReply(home, flags, positional.slice(1));
+      return;
+    case 'send':
+      todoSend(home, flags, positional.slice(1));
       return;
     case 'run':
       todoRun(home);

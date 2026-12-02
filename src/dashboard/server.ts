@@ -24,7 +24,7 @@ import {
   CONTROL_HEADER, CONTROL_SHUTDOWN_PATH, HEALTH_PATH, clearWebState, isLoopback, probeHost,
   webLogPath, writeWebState, type WebMode, type WebState,
 } from './daemon.js';
-import { startTodoRunner, type TodoRunnerSettings } from './runner.js';
+import { startTodoRunner, runTodoSend, type TodoRunnerSettings, type TodoSendSettings } from './runner.js';
 import { describePortInUse as describePortInUseImpl, portOwner as portOwnerImpl } from './ports.js';
 
 /**
@@ -296,6 +296,8 @@ export interface ServerOptions {
    * Absent keeps the server HTTP-only; `intec web` always passes settings.
    */
   todoRunner?: TodoRunnerSettings | false;
+  /** Test seam for the `intec todo send` child; absent spawns the real CLI. */
+  todoSend?: TodoSendSettings;
 }
 
 export interface WebServerHandle {
@@ -554,6 +556,28 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     }
   }
 
+  /**
+   * The queue write, the Orca lookup and the terminal send all happen in a child process;
+   * this handler only forwards the request text and reports the child's own error output.
+   */
+  async function handleSendTodo(id: number, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    try {
+      const body = await readBody(req);
+      const text = typeof body.text === 'string' ? body.text.trim() : '';
+      if (!text) throw new Error('text is required');
+      const result = await runTodoSend(options.home, id, text, options.todoSend);
+      if (result.code !== 0) {
+        const failure = result.output.trim() || `intec todo send exited with code ${result.code}`;
+        sendJson(res, 400, { ok: false, error: failure });
+        return;
+      }
+      sendJson(res, 200, { ok: true });
+      broadcast(true);
+    } catch (e) {
+      sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
   const posts: Record<string, Route> = {
     '/api/projects': async ({ res, body }) => {
       try {
@@ -790,9 +814,11 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
       return;
     }
 
-    const todoAction = /^\/api\/todos\/(\d+)\/(approve|cancel|retry)$/.exec(url.pathname);
+    const todoAction = /^\/api\/todos\/(\d+)\/(approve|cancel|retry|send)$/.exec(url.pathname);
     if (req.method === 'POST' && todoAction) {
-      void handlePostTodos(Number(todoAction[1]), todoAction[2], res);
+      const id = Number(todoAction[1]);
+      if (todoAction[2] === 'send') void handleSendTodo(id, req, res);
+      else void handlePostTodos(id, todoAction[2], res);
       return;
     }
 

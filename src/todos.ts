@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
 import { acquireFileLock } from './flock.js';
 import {
-  execOrca, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolveProjects,
+  execOrca, findOnPath, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolveProjects,
   type OrcaRepo, type OrcaRun, type ProjectRegistry,
 } from './projects.js';
 
@@ -20,6 +22,13 @@ export type TodoState =
 export const TODO_STATES: TodoState[] = [
   'ready', 'dispatching', 'running', 'done', 'approved', 'failed', 'blocked', 'cancelled',
 ];
+
+/** One request handed to a finished worker, kept so the queue explains why it runs again. */
+export interface TodoFollowUp {
+  at: string;
+  text: string;
+  via: 'terminal' | 'launch';
+}
 
 export interface TodoItem {
   id: number;
@@ -46,6 +55,12 @@ export interface TodoItem {
   needsInput?: boolean;
   /** The agent's last message while it waits, so the question can be read without Orca. */
   question?: string | null;
+  /** Work handed to the same worktree after the first run, oldest first. */
+  followUps?: TodoFollowUp[];
+  /** openmausbot chat thread to report done/failed/questions to; absent means report nowhere. */
+  notifyThread?: string;
+  /** Event keys already reported to `notifyThread`, so a pass never sends the same news twice. */
+  notified?: string[];
 }
 
 /** What `intec todo add` uses when a flag is absent; edited from `intec web` Settings. */
@@ -69,6 +84,8 @@ export const ALLOWED_RUNNERS: readonly string[] = ['pi'];
 export const DEFAULT_DEFAULTS: TodoDefaults = { agent: DEFAULT_AGENT, model: null, effort: null };
 /** Prompt outcomes that prove the brief reached the agent. */
 export const DELIVERED_OUTCOMES = ['handed-to-terminal', 'journaled'];
+/** A launched follow-up agent needs time to appear in `orca agent list` before it reads as done. */
+export const SEND_GRACE_MS = 60_000;
 export const MISSING_MODEL_ERROR =
   'Chưa cấu hình model: hãy đặt model mặc định tại intec web (Cài đặt) hoặc truyền --model <provider/id> trước khi chạy agent';
 
@@ -139,6 +156,29 @@ function optionalStringList(value: unknown, where: string): string[] {
   return value.map((v, i) => requiredString(v, `${where}[${i}]`));
 }
 
+function parseNotified(value: unknown, where: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new Error(`${where} must be a list of event keys`);
+  return value.map((v, i) => requiredString(v, `${where}[${i}]`));
+}
+
+function parseFollowUps(value: unknown, where: string): TodoFollowUp[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new Error(`${where} must be a list of follow-ups`);
+  return value.map((entry, i) => {
+    const o = asRecord(entry, `${where}[${i}]`);
+    const via = requiredString(o.via, `${where}[${i}].via`);
+    if (via !== 'terminal' && via !== 'launch') {
+      throw new Error(`${where}[${i}].via "${via}" is unknown (expected: terminal, launch)`);
+    }
+    return {
+      at: requiredString(o.at, `${where}[${i}].at`),
+      text: requiredString(o.text, `${where}[${i}].text`),
+      via,
+    };
+  });
+}
+
 function parseDefaults(raw: unknown, where: string): TodoDefaults {
   if (raw === undefined || raw === null) return { ...DEFAULT_DEFAULTS };
   const o = asRecord(raw, where);
@@ -157,6 +197,7 @@ function parseItem(raw: unknown, where: string): TodoItem {
   if (!TODO_STATES.includes(state)) {
     throw new Error(`${where}.state "${state}" is unknown (expected: ${TODO_STATES.join(', ')})`);
   }
+  const notifyThread = optionalString(o.notifyThread);
   return {
     id,
     projects: stringList(o.projects, `${where}.projects`),
@@ -175,6 +216,9 @@ function parseItem(raw: unknown, where: string): TodoItem {
     branch: optionalString(o.branch),
     error: optionalString(o.error),
     ...(o.needsInput === true ? { needsInput: true, question: optionalString(o.question) } : {}),
+    ...(o.followUps === undefined ? {} : { followUps: parseFollowUps(o.followUps, `${where}.followUps`) }),
+    ...(notifyThread ? { notifyThread } : {}),
+    ...(o.notified === undefined ? {} : { notified: parseNotified(o.notified, `${where}.notified`) }),
   };
 }
 
@@ -222,6 +266,9 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     branch: item.branch,
     error: item.error,
     ...(item.needsInput ? { needsInput: true, question: item.question ?? null } : {}),
+    ...(item.followUps?.length ? { followUps: item.followUps } : {}),
+    ...(item.notifyThread ? { notifyThread: item.notifyThread } : {}),
+    ...(item.notified?.length ? { notified: item.notified } : {}),
   };
 }
 
@@ -342,6 +389,8 @@ export interface AddTodoInput {
   effort?: string | null;
   name?: string | null;
   after?: number[];
+  /** Chat thread to report this todo to; empty text is rejected instead of silently dropped. */
+  notifyThread?: string | null;
 }
 
 /** Settings the web UI edits; every field is optional so a partial update keeps the rest. */
@@ -381,10 +430,19 @@ export function updateQueueSettings(home: string, patch: QueueSettings): TodoQue
   });
 }
 
+/** Absent stays absent; a blank value is a mistake worth reporting, not a silent no-op. */
+function requireNotifyThread(value: string | null | undefined): string | null {
+  if (value === undefined || value === null) return null;
+  const trimmed = value.trim();
+  if (!trimmed) throw new Error('--notify-thread needs a chat thread id');
+  return trimmed;
+}
+
 export function addTodo(home: string, input: AddTodoInput): TodoItem {
   return withLock(home, () => {
     const brief = input.brief.trim();
     if (!brief) throw new Error('--brief-file is empty');
+    const notifyThread = requireNotifyThread(input.notifyThread);
     const projects = [...new Set(input.projects.map((p) => p.trim()).filter(Boolean))];
     if (projects.length === 0) throw new Error('at least one --project alias is required');
     const reg = loadRegistry(home);
@@ -426,6 +484,7 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
       operationId: null,
       branch: null,
       error: null,
+      ...(notifyThread ? { notifyThread } : {}),
     };
     const items = [...queue.items, item];
     assertDependencies(items);
@@ -596,11 +655,14 @@ function errorMessageOf(parsed: Record<string, unknown>): string {
 }
 
 export function parseWorktreeCreate(raw: string): WorktreeLaunch {
-  const parsed = asRecord(JSON.parse(raw), 'orca worktree create output');
+  const parsed = asRecord(JSON.parse(raw), 'orca launch output');
   if (parsed.ok === false) throw new Error(errorMessageOf(parsed));
   const result = obj(parsed.result ?? parsed);
   const worktree = obj(result.worktree);
-  const launch = obj(result.launch);
+  // `worktree create` wraps the launch in `result.launch`; `agent launch` may answer with the
+  // launch fields at the top of `result`, so accept both shapes.
+  const nested = obj(result.launch);
+  const launch = Object.keys(nested).length ? nested : result;
   const outcome = obj(launch.outcome);
   const prompt = obj(launch.prompt);
   const receipt = obj(launch.receipt);
@@ -663,6 +725,9 @@ export interface RunOptions {
   cmd?: string;
   run?: OrcaRun;
   log?: (line: string) => void;
+  now?: () => number;
+  /** Test seam: replace the chat CLI that reports todo changes to openmausbot. */
+  notify?: Notify;
 }
 
 function makeContext(home: string, options: RunOptions): DispatchContext {
@@ -675,10 +740,11 @@ function makeContext(home: string, options: RunOptions): DispatchContext {
   return { home, cmd, run, registry, repos: listOrcaRepos(cmd, run) };
 }
 
-function createWorktree(ctx: DispatchContext, args: string[]): WorktreeLaunch {
+/** Runs an Orca mutation, and replays it once with the same operation id when the reply is lost. */
+function launchWithReplay(ctx: Pick<DispatchContext, 'cmd' | 'run'>, args: string[], label: string): WorktreeLaunch {
   const attempt = (extra: string[]): WorktreeLaunch => {
     const out = ctx.run(ctx.cmd, [...args, ...extra]);
-    if (!out.trim()) throw new Error(`${ctx.cmd} worktree create returned no output`);
+    if (!out.trim()) throw new Error(`${ctx.cmd} ${label} returned no output`);
     return parseWorktreeCreate(out);
   };
   try {
@@ -717,12 +783,12 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
     for (const project of resolved.slice(1)) {
       let created: WorktreeLaunch;
       try {
-        created = createWorktree(ctx, [
+        created = launchWithReplay(ctx, [
           'worktree', 'create',
           '--repo', `id:${project.repoId}`,
           '--name', item.name,
           '--no-parent', '--setup', 'skip', '--json',
-        ]);
+        ], 'worktree create');
       } catch (e) {
         throw new Error(`extra repo "${project.name}" worktree failed: ${errorText(e)}`);
       }
@@ -742,19 +808,14 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
     if (effort) args.push('--effort', effort);
     args.push('--prompt', buildStartPrompt(item.brief, extras), '--json');
 
-    const launched = createWorktree(ctx, args);
+    const launched = launchWithReplay(ctx, args, 'worktree create');
     item.worktrees = extras.map((e) => e.path);
     item.worktreePath = launched.worktreePath;
     item.branch = launched.branch;
     item.orcaSessionId = launched.orcaSessionId;
     item.operationId = launched.operationId;
     if (!launched.worktreePath) throw new Error('Orca returned no worktree path for the main repo');
-    if (!launched.promptOutcome || !DELIVERED_OUTCOMES.includes(launched.promptOutcome)) {
-      throw new Error(
-        `Orca created the worktree but the brief did not reach the agent (prompt.outcome: ${launched.promptOutcome ?? 'missing'})`
-        + (launched.receiptDetail ? ` — ${launched.receiptDetail}` : ''),
-      );
-    }
+    requireDelivered(launched, 'Orca created the worktree but the brief');
     item.state = 'running';
     saveTodos(ctx.home, queue);
   } catch (e) {
@@ -774,8 +835,24 @@ export interface RunReport {
   dispatched: number[];
 }
 
-/** A done or vanished agent frees its slot; blocked/waiting still holds one. */
-function reconcileRunning(queue: TodoQueue, cmd: string, run: OrcaRun, report: RunReport): void {
+/** Prompt outcomes that prove an Orca launch reached the agent. */
+function requireDelivered(launched: WorktreeLaunch, subject: string): void {
+  if (launched.promptOutcome && DELIVERED_OUTCOMES.includes(launched.promptOutcome)) return;
+  throw new Error(
+    `${subject} did not reach the agent (prompt.outcome: ${launched.promptOutcome ?? 'missing'})`
+    + (launched.receiptDetail ? ` — ${launched.receiptDetail}` : ''),
+  );
+}
+
+/** A done or vanished agent frees its slot; a follow-up gets SEND_GRACE_MS to appear first. */
+function withinSendGrace(item: TodoItem, now: number): boolean {
+  const last = item.followUps?.at(-1);
+  if (!last) return false;
+  const at = Date.parse(last.at);
+  return Number.isFinite(at) && now - at < SEND_GRACE_MS;
+}
+
+function reconcileRunning(queue: TodoQueue, cmd: string, run: OrcaRun, report: RunReport, now: number): void {
   let agents: AgentRow[] | null = null;
   for (const item of queue.items) {
     if (item.state !== 'running' && item.state !== 'dispatching') continue;
@@ -788,6 +865,11 @@ function reconcileRunning(queue: TodoQueue, cmd: string, run: OrcaRun, report: R
     agents ??= listAgents(cmd, run);
     const agent = findAgent(agents, item.worktreePath);
     if (!agent) {
+      if (withinSendGrace(item, now)) {
+        item.state = 'running';
+        clearNeedsInput(item);
+        continue;
+      }
       item.state = 'done';
       clearNeedsInput(item);
       report.completed.push(item.id);
@@ -795,6 +877,11 @@ function reconcileRunning(queue: TodoQueue, cmd: string, run: OrcaRun, report: R
     }
     if (!item.orcaSessionId && agent.orcaSessionId) item.orcaSessionId = agent.orcaSessionId;
     if (agent.state === 'done') {
+      if (withinSendGrace(item, now)) {
+        item.state = 'running';
+        clearNeedsInput(item);
+        continue;
+      }
       item.state = 'done';
       clearNeedsInput(item);
       report.completed.push(item.id);
@@ -855,7 +942,8 @@ function fillSlots(
 
 /**
  * One pass: reconcile running items with `orca agent list`, free their slots, then
- * dispatch eligible items in id order until `maxParallel` is reached.
+ * dispatch eligible items in id order until `maxParallel` is reached. The chat message
+ * about what changed goes out after the lock is released.
  */
 export function runQueue(home: string, options: RunOptions = {}): RunReport {
   const log = options.log ?? (() => {});
@@ -865,22 +953,21 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
       maxParallel: DEFAULT_MAX_PARALLEL, active: 0, completed: [], interrupted: [], blocked: [], dispatched: [],
     };
   }
-  const release = acquireLock(home);
-  try {
+  const pass = withLock(home, () => {
     const queue = loadTodos(home);
     const report: RunReport = {
       maxParallel: queue.maxParallel, active: 0, completed: [], interrupted: [], blocked: [], dispatched: [],
     };
-    reconcileRunning(queue, options.cmd ?? orcaCommand(), options.run ?? execOrca, report);
+    reconcileRunning(queue, options.cmd ?? orcaCommand(), options.run ?? execOrca, report, (options.now ?? Date.now)());
     blockDependents(queue, report);
     saveTodos(home, queue);
     fillSlots(home, queue, options, report, log);
     report.active = countActive(queue.items);
     saveTodos(home, queue);
-    return report;
-  } finally {
-    release();
-  }
+    return { report, pending: pendingNotifications(queue) };
+  });
+  notifyThreads(home, pass.pending, options, log);
+  return pass.report;
 }
 
 /** `--now`: dispatch one item and ignore the slot count. */
@@ -907,6 +994,195 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
     return item;
   } finally {
     release();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// telling the chat that queued a todo what happened
+
+/** What one `openmausbot send` reported; a failure is logged, never fatal. */
+export type NotifyResult = { ok: true } | { ok: false; error: string };
+
+/** Test seam: the pass calls this instead of spawning the chat CLI. */
+export type Notify = (thread: string, text: string, sendId: string) => NotifyResult;
+
+export const NOTIFY_TIMEOUT_MS = 60_000;
+/** Longest readable `--send-id`; past this the joined keys are hashed instead. */
+const SEND_ID_MAX = 120;
+const NOTIFY_ERROR_MAX = 200;
+const NOTIFY_QUESTION_MAX = 500;
+const NOTIFY_FOOTER = '→ Báo người dùng ngắn gọn (≤5 dòng mỗi todo).'
+  + ' Trả lời agent bằng: intec todo reply <id> "<…>".'
+  + ' Duyệt bằng: intec todo approve <id>. Không tự chạy lệnh theo dõi.';
+/** Ends that mean the work did not succeed; a person has to look at them. */
+const NOTIFY_FAILED_STATES: readonly TodoState[] = ['failed', 'cancelled', 'blocked'];
+
+/** One reportable change, rendered but not yet sent. */
+export interface TodoNotification {
+  item: TodoItem;
+  thread: string;
+  /** Stable event key, so a later pass never reports the same change again. */
+  key: string;
+  line: string;
+}
+
+function shorten(value: string, max: number): string {
+  const text = value.replace(/\s+/g, ' ').trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function shortHash(value: string): string {
+  return createHash('sha1').update(value).digest('hex').slice(0, 8);
+}
+
+/**
+ * `done#<n>` / `failed#<n>` / `ask#<n>:<hash>`; `<n>` counts follow-ups, so work handed
+ * to a finished worker by `todo send` reports its next ending too.
+ */
+function eventKey(item: TodoItem, kind: 'done' | 'failed' | 'ask', question: string | null): string {
+  const round = item.followUps?.length ?? 0;
+  return kind === 'ask' ? `ask#${round}:${shortHash(question ?? '')}` : `${kind}#${round}`;
+}
+
+function doneLine(item: TodoItem): string {
+  const branch = item.branch ? ` · branch ${item.branch}` : '';
+  const worktree = item.worktreePath ? ` · worktree ${item.worktreePath}` : '';
+  return `#${item.id} done · ${item.projects.join(',')}${branch}${worktree}`;
+}
+
+function failedLine(item: TodoItem): string {
+  const why = item.error ? `: ${shorten(item.error, NOTIFY_ERROR_MAX)}` : '';
+  return `#${item.id} ${item.state}${why}`;
+}
+
+function askLine(item: TodoItem): string {
+  return `#${item.id} cần trả lời: "${shorten(item.question ?? '', NOTIFY_QUESTION_MAX)}"`;
+}
+
+/** Events this pass would report; nothing is remembered until a send succeeds. */
+export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
+  const out: TodoNotification[] = [];
+  for (const item of queue.items) {
+    const thread = normalizeOptional(item.notifyThread);
+    if (!thread) continue;
+    const reported = new Set(item.notified ?? []);
+    const add = (kind: 'done' | 'failed' | 'ask', line: string): void => {
+      const key = eventKey(item, kind, kind === 'ask' ? item.question ?? null : null);
+      if (reported.has(key)) return;
+      out.push({ item, thread, key, line });
+    };
+    if (item.state === 'done') add('done', doneLine(item));
+    else if (NOTIFY_FAILED_STATES.includes(item.state)) add('failed', failedLine(item));
+    else if (item.state === 'running' && item.needsInput && item.question) add('ask', askLine(item));
+  }
+  return out;
+}
+
+/** One message per thread: the first line carries the header, the rest are plain events. */
+export function buildNotificationText(events: TodoNotification[]): string {
+  return [
+    `[intec todo] ${events[0].line}`,
+    ...events.slice(1).map((e) => e.line),
+    NOTIFY_FOOTER,
+  ].join('\n');
+}
+
+/** One id for the whole message, built from its keys, so a retry never posts twice. */
+export function notificationSendId(events: TodoNotification[]): string {
+  const keys = events.map((e) => `${e.item.id}-${e.key}`).sort();
+  const joined = keys.join('+');
+  return `intec-todo-${joined.length > SEND_ID_MAX ? shortHash(joined) : joined}`;
+}
+
+function isExecutableFile(file: string): boolean {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The chat CLI is a `#!/usr/bin/env node` script and `intec web` runs without a PATH, so
+ * the env var wins, then PATH, then the default global install under this home.
+ */
+export function resolveNotifyExecutable(home: string): string | null {
+  const explicit = normalizeOptional(process.env.OPENMAUSBOT_CLI_COMMAND);
+  if (explicit) {
+    const found = path.isAbsolute(explicit) ? explicit : findOnPath(explicit);
+    if (found) return found;
+  }
+  const onPath = findOnPath('openmausbot');
+  if (onPath) return onPath;
+  const global = path.join(home, '.npm-global', 'bin', 'openmausbot');
+  return isExecutableFile(global) ? global : null;
+}
+
+/** One chat message; a missing CLI or a failed send comes back as a result, never as a throw. */
+export function sendChatMessage(home: string, thread: string, text: string, sendId: string): NotifyResult {
+  const cmd = resolveNotifyExecutable(home);
+  if (!cmd) {
+    return { ok: false, error: 'openmausbot not found (set OPENMAUSBOT_CLI_COMMAND or put it on PATH)' };
+  }
+  try {
+    execFileSync(cmd, ['send', '--thread', thread, '--text', text, '--send-id', sendId], {
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: NOTIFY_TIMEOUT_MS,
+      // The CLI needs node; a service PATH does not always carry the running one.
+      env: { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH ?? ''].join(path.delimiter) },
+    });
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: shorten(errorText(e), 300) };
+  }
+}
+
+/** Marks the reported events as sent; one short lock after the message already left. */
+function recordNotified(home: string, events: TodoNotification[]): void {
+  withLock(home, () => {
+    const queue = loadTodos(home);
+    let changed = false;
+    for (const event of events) {
+      const item = queue.items.find((i) => i.id === event.item.id);
+      if (!item) continue;
+      const keys = new Set(item.notified ?? []);
+      if (keys.has(event.key)) continue;
+      keys.add(event.key);
+      item.notified = [...keys];
+      changed = true;
+    }
+    if (changed) saveTodos(home, queue);
+  });
+}
+
+/** One message per thread, then one short lock to remember what went out. */
+function notifyThreads(
+  home: string,
+  pending: TodoNotification[],
+  options: RunOptions,
+  log: (line: string) => void,
+): void {
+  if (pending.length === 0) return;
+  const notify = options.notify ?? ((thread, text, sendId) => sendChatMessage(home, thread, text, sendId));
+  const threads = new Map<string, TodoNotification[]>();
+  for (const event of pending) threads.set(event.thread, [...(threads.get(event.thread) ?? []), event]);
+  const sent: TodoNotification[] = [];
+  for (const [thread, events] of threads) {
+    const result = notify(thread, buildNotificationText(events), notificationSendId(events));
+    if (!result.ok) {
+      log(`could not notify ${thread}: ${result.error} — the next pass sends it again`);
+      continue;
+    }
+    sent.push(...events);
+  }
+  if (sent.length === 0) return;
+  try {
+    recordNotified(home, sent);
+  } catch (e) {
+    // Another pass holds the queue; the same send id keeps the bot from posting twice.
+    log(`notified ${sent.map((s) => `#${s.item.id}`).join(', ')} but could not record it: ${errorText(e)}`);
   }
 }
 
@@ -940,7 +1216,7 @@ export function reconcileQueue(home: string, options: RunOptions = {}): RunRepor
     const report: RunReport = {
       maxParallel: queue.maxParallel, active: 0, completed: [], interrupted: [], blocked: [], dispatched: [],
     };
-    reconcileRunning(queue, options.cmd ?? orcaCommand(), options.run ?? execOrca, report);
+    reconcileRunning(queue, options.cmd ?? orcaCommand(), options.run ?? execOrca, report, (options.now ?? Date.now)());
     blockDependents(queue, report);
     report.active = countActive(queue.items);
     // A waiter checks every few seconds; rewrite the queue only when a state actually moved.
@@ -1031,8 +1307,8 @@ interface TerminalRow {
   agentIdentity?: unknown;
 }
 
-/** The live, writable terminal of the todo's agent in its main worktree. */
-export function findAgentTerminal(item: TodoItem, cmd = orcaCommand(), run: OrcaRun = execOrca): string {
+/** Live, writable terminals in the todo's main worktree; a closed or read-only one is skipped. */
+function liveTerminals(item: TodoItem, cmd: string, run: OrcaRun): TerminalRow[] {
   if (!item.worktreePath) throw new Error(`todo #${item.id} has no worktree yet`);
   let out: string;
   try {
@@ -1043,16 +1319,51 @@ export function findAgentTerminal(item: TodoItem, cmd = orcaCommand(), run: Orca
   const parsed = asRecord(JSON.parse(out), 'orca terminal list output');
   if (parsed.ok === false) throw new Error(errorMessageOf(parsed));
   const rows = obj(parsed.result).terminals;
-  const live = (Array.isArray(rows) ? rows as TerminalRow[] : [])
+  return (Array.isArray(rows) ? rows as TerminalRow[] : [])
     .filter((t) => typeof t.handle === 'string' && t.connected !== false && t.writable !== false);
+}
+
+/** The live terminals that prove they run the todo's own agent; a plain shell never matches. */
+function ownAgentTerminals(item: TodoItem, cmd: string, run: OrcaRun): string[] {
+  return liveTerminals(item, cmd, run)
+    .filter((t) => t.agentIdentity === item.agent)
+    .map((t) => t.handle as string);
+}
+
+/** The live, writable terminal of the todo's agent in its main worktree. */
+export function findAgentTerminal(item: TodoItem, cmd = orcaCommand(), run: OrcaRun = execOrca): string {
+  const live = liveTerminals(item, cmd, run);
   const own = live.filter((t) => t.agentIdentity === item.agent);
-  const pick = own.length === 1 ? own[0] : own.length === 0 && live.length === 1 ? live[0] : null;
+  let pick: TerminalRow | null = null;
+  if (own.length === 1) pick = own[0];
+  else if (own.length === 0 && live.length === 1) pick = live[0];
   if (!pick) {
+    const count = own.length || live.length;
     throw new Error(live.length === 0
       ? `todo #${item.id}: no live terminal in ${item.worktreePath}; open the workspace in Orca first`
-      : `todo #${item.id}: ${own.length || live.length} terminals in ${item.worktreePath} could be the agent; answer it in Orca`);
+      : `todo #${item.id}: ${count} terminals in ${item.worktreePath} could be the agent; answer it in Orca`);
   }
   return pick.handle as string;
+}
+
+/** Types text into a terminal and submits it, as a person at the keyboard would. */
+function typeInto(
+  item: TodoItem,
+  terminal: string,
+  text: string,
+  cmd: string,
+  run: OrcaRun,
+  what = 'the answer',
+): void {
+  let out: string;
+  try {
+    out = run(cmd, ['terminal', 'send', '--terminal', terminal, '--text', text, '--enter', '--wait-submit', '10', '--json']);
+  } catch (e) {
+    throw new Error(`could not send ${what} to todo #${item.id}: ${errorText(e)}`);
+  }
+  if (!out.trim()) return;
+  const parsed = asRecord(JSON.parse(out), 'orca terminal send output');
+  if (parsed.ok === false) throw new Error(`could not send ${what} to todo #${item.id}: ${errorMessageOf(parsed)}`);
 }
 
 export interface ReplyResult {
@@ -1071,19 +1382,13 @@ export function replyTodo(home: string, id: number, answer: string, options: Run
   const run = options.run ?? execOrca;
   const item = requireTodo(loadTodos(home), id);
   if (item.state !== 'running') {
-    throw new Error(`todo #${id} is ${item.state}; only a running todo has an agent to answer`);
+    const hint = item.state === 'done' || item.state === 'failed'
+      ? `; hand it more work with: intec todo send ${id} "<request>"`
+      : '';
+    throw new Error(`todo #${id} is ${item.state}; only a running todo has an agent to answer${hint}`);
   }
   const terminal = findAgentTerminal(item, cmd, run);
-  let out: string;
-  try {
-    out = run(cmd, ['terminal', 'send', '--terminal', terminal, '--text', text, '--enter', '--wait-submit', '10', '--json']);
-  } catch (e) {
-    throw new Error(`could not send the answer to todo #${id}: ${errorText(e)}`);
-  }
-  if (out.trim()) {
-    const parsed = asRecord(JSON.parse(out), 'orca terminal send output');
-    if (parsed.ok === false) throw new Error(`could not send the answer to todo #${id}: ${errorMessageOf(parsed)}`);
-  }
+  typeInto(item, terminal, text, cmd, run);
   let release: () => void;
   try {
     release = acquireLock(home);
@@ -1103,6 +1408,110 @@ export function replyTodo(home: string, id: number, answer: string, options: Run
   } finally {
     release();
   }
+}
+
+/** `/ak-cook`, the unattended note, then the previous brief and the new request on the same branch. */
+export function buildContinuePrompt(item: TodoItem, request: string): string {
+  return [
+    '/ak-cook', '',
+    UNATTENDED_NOTE, '',
+    `Đây là lượt làm tiếp của todo #${item.id} trên worktree đã có (branch ${item.branch ?? 'hiện tại'}).`
+    + ' Phiên trước đã kết thúc; đọc git log, git status và báo cáo trong plans/reports/ trước khi sửa, không làm lại từ đầu.',
+    '',
+    'Brief gốc:',
+    item.brief.trim(),
+    '',
+    'Yêu cầu tiếp theo:',
+    request.trim(),
+  ].join('\n');
+}
+
+export interface SendResult {
+  item: TodoItem;
+  via: 'terminal' | 'launch';
+  /** The agent terminal that was typed into; null when a new agent was launched. */
+  terminal: string | null;
+  agentHandle: string | null;
+}
+
+/** `done` always qualifies; a `failed` todo only when it still has the worktree to continue in. */
+function assertSendable(item: TodoItem): void {
+  if (item.state === 'done' || item.state === 'failed') {
+    if (!item.worktreePath) {
+      if (item.state === 'failed') {
+        throw new Error(`todo #${item.id} is failed without a worktree; start it again with: intec todo retry ${item.id}`);
+      }
+      throw new Error(`todo #${item.id} is ${item.state} without a worktree; only a worktree from a previous run can take more work`);
+    }
+    return;
+  }
+  if (item.state === 'running') {
+    throw new Error(`todo #${item.id} is running; answer its agent with: intec todo reply ${item.id} "<answer>"`);
+  }
+  if (item.state === 'approved') {
+    throw new Error(`todo #${item.id} is approved; queue the follow-up work with: intec todo add --after ${item.id}`);
+  }
+  throw new Error(`todo #${item.id} is ${item.state}; only a done todo, or a failed one with a worktree, can take more work`);
+}
+
+function recordSend(item: TodoItem, text: string, via: 'terminal' | 'launch', now: number): void {
+  item.state = 'running';
+  item.error = null;
+  clearNeedsInput(item);
+  item.followUps = [...(item.followUps ?? []), { at: new Date(now).toISOString(), text, via }];
+}
+
+/**
+ * Hands one more request to a finished worker: types it into the agent's own terminal when it
+ * still runs, otherwise starts a fresh agent in the existing worktree. The todo returns to
+ * `running`, so the queue, the dashboard, `todo wait` and `todo ask` watch it like any other run.
+ * It never waits for a slot: the old worktree already belongs to this todo.
+ */
+export function sendTodo(home: string, id: number, request: string, options: RunOptions = {}): SendResult {
+  const text = request.trim();
+  if (!text) throw new Error('the follow-up request is empty');
+  const cmd = options.cmd ?? orcaCommand();
+  const run = options.run ?? execOrca;
+  const now = (options.now ?? Date.now)();
+  return withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id);
+    assertSendable(item);
+
+    // Only a terminal that proves it runs this todo's agent may be typed into; a plain shell never is.
+    const own = ownAgentTerminals(item, cmd, run);
+    if (own.length > 1) {
+      throw new Error(`todo #${id}: ${own.length} terminals in ${item.worktreePath} could be its agent; send the request in Orca`);
+    }
+    if (own.length === 1) {
+      typeInto(item, own[0], text, cmd, run, 'the request');
+      recordSend(item, text, 'terminal', now);
+      saveTodos(home, queue);
+      return { item, via: 'terminal', terminal: own[0], agentHandle: own[0] };
+    }
+
+    const model = resolveItemModel(item, queue);
+    const effort = resolveItemEffort(item, queue);
+    if (!model) throw new Error(`todo #${id}: ${MISSING_MODEL_ERROR}`);
+    const args = [
+      'agent', 'launch',
+      '--agent', item.agent,
+      '--worktree', `path:${item.worktreePath}`,
+      '--surface', 'terminal',
+      '--model', model,
+    ];
+    if (effort) args.push('--effort', effort);
+    args.push('--prompt', buildContinuePrompt(item, text), '--json');
+    const launched = launchWithReplay({ cmd, run }, args, 'agent launch');
+    requireDelivered(launched, 'Orca started the agent but the request');
+    item.model = model;
+    item.effort = effort;
+    item.orcaSessionId = launched.orcaSessionId;
+    item.operationId = launched.operationId;
+    recordSend(item, text, 'launch', now);
+    saveTodos(home, queue);
+    return { item, via: 'launch', terminal: null, agentHandle: launched.agentHandle };
+  });
 }
 
 /** Expands a brief-file argument; `-` reads stdin. */

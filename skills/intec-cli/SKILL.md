@@ -41,6 +41,7 @@ package (`intec list` in ra nguồn). Ở chế độ package, `new`/`remove` b�
 | `intec todo wait <id[,id]>` | Chờ todo kết thúc để điều phối bước tiếp; tự đồng bộ trạng thái từ Orca, không giao việc | Exit `0` done/approved · `2` failed/cancelled/blocked · `3` hết `--timeout <s>` · `4` agent chờ người trả lời (`--ignore-input` để chờ tiếp); `--interval <s>` (mặc định 15), `--json` |
 | `intec todo ask` | Liệt kê agent todo đang chờ người (Orca `blocked`/`waiting`) kèm câu hỏi cuối | `--json`; đồng bộ với Orca trước khi in |
 | `intec todo reply <id> <câu trả lời>` | Gõ câu trả lời vào terminal agent của todo và submit | `--text-file <f>\|-` cho câu trả lời dài; chỉ với todo `running` |
+| `intec todo add --notify-thread <id>` | Báo lại chat openmausbot khi todo `done`, `failed`/`cancelled`/`blocked`, hoặc agent hỏi | Gộp đúng một tin mỗi thread mỗi lượt, chống trùng bằng `--send-id`; chạy trong bot thì **luôn** truyền `--notify-thread "$OMB_THREAD_ID"` khi biến không rỗng, và **không** tự gọi `todo wait`/`todo list` để theo dõi |
 
 Flags: `--agent pi,omp,codex,claude` · `--skill a,b` · `--dry-run` · `--force` ·
 `--no-pull` · `--home <dir>` (test với HOME giả) · `--cwd`/`--role`/`--json` (project).

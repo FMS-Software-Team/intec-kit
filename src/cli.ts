@@ -24,8 +24,12 @@ commands:
   project add <name>    register a project: --cwd <path> [--role dev]
   project remove <name> drop a project from the registry
   project resolve <a,b> map projects to absolute cwd + Orca repo id (--json)
-  todo add              queue a settled brief (--brief-file <f>|- --project a[,b] [--after 1,2] [--now])
+  todo add              queue a settled brief (--brief-file <f>|- --project a[,b] [--after 1,2]
+                        [--notify-thread <chat-thread-id>] [--now])
   todo list             queued work (--json, --all)
+  todo ask              running agents waiting for you, with their question (--json)
+  todo reply <id>       answer a waiting agent in its terminal (--text-file <f>|-)
+  todo send <id>        hand more work to a done/failed worker and run it again (--text-file <f>|-)
   todo run              one pass: fill free slots by dispatching queued work via Orca
   todo retry|cancel|approve|unblock <id>   move one todo to another state
   todo wait <id[,id]>   block until todos finish (exit 0 done, 2 failed/cancelled/blocked, 3 timeout)
@@ -44,11 +48,13 @@ options:
   --home <dir>          use a different home dir (testing)
   --json                project list/resolve, todo list: machine-readable output
   --brief-file <f>|-    todo add: handoff brief path, or '-' for stdin
+  --text-file <f>|-     todo reply/send: text path, or '-' for stdin
   --project a,b         todo add: project aliases; the first one hosts the agent
   --model <id>          todo add / setup: agent model id
   --effort <level>      todo add / setup: agent reasoning effort
   --name <name>         todo add: worktree name (default: slug from the brief objective)
   --after 1,2           todo add: wait until these todos are approved
+  --notify-thread <id>  todo add: report done/failed/questions to this openmausbot chat thread
   --now                 todo add: dispatch immediately, ignoring maxParallel
   --all                 todo list: include approved and cancelled
   --timeout <s>         todo wait: give up after this many seconds (default: no limit)

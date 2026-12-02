@@ -1,6 +1,6 @@
 ---
 name: todo-inbox
-description: "Theo dõi và trả lời các agent worker do hàng đợi `intec todo` giao qua Orca khi chúng dừng lại hỏi người: tìm worker đang chờ (`intec todo ask`), đọc câu hỏi và ngữ cảnh, quyết định câu trả lời cùng người dùng, gửi bằng `intec todo reply`, kiểm chứng worker chạy tiếp; kèm vòng điều phối với `intec todo wait` (exit 4 = có worker chờ). Dùng khi người dùng gõ /todo-inbox, hoặc nói 'worker đang hỏi', 'agent cần tôi', 'trả lời worker', 'xem todo nào đang chờ', 'theo dõi todo tới khi xong'. Không dùng để chốt yêu cầu hay xếp việc mới (đó là advise-dispatch), không tự implement code thay worker."
+description: "Theo dõi và trả lời các agent worker do hàng đợi `intec todo` giao qua Orca khi chúng dừng lại hỏi người: tìm worker đang chờ (`intec todo ask`), đọc câu hỏi và ngữ cảnh, quyết định câu trả lời cùng người dùng, gửi bằng `intec todo reply`, kiểm chứng worker chạy tiếp; giao thêm việc cho worker đã xong bằng `intec todo send`; kèm vòng điều phối với `intec todo wait` (exit 4 = có worker chờ). Dùng khi người dùng gõ /todo-inbox, hoặc nói 'worker đang hỏi', 'agent cần tôi', 'trả lời worker', 'xem todo nào đang chờ', 'giao thêm việc cho worker đã xong', 'theo dõi todo tới khi xong'. Không dùng để chốt yêu cầu hay xếp việc mới (đó là advise-dispatch), không tự implement code thay worker."
 user-invocable: true
 argument-hint: "[<id[,id]>] [--watch] [--timeout <s>]"
 metadata:
@@ -21,6 +21,9 @@ trả lời vào đúng terminal, rồi xác nhận worker đã chạy tiếp.
 
 - Người dùng hỏi worker nào đang chờ, hoặc muốn trả lời một worker.
 - Đang theo dõi một hay nhiều todo tới khi xong (`--watch`), để không bỏ sót câu hỏi giữa chừng.
+- Tin `[intec todo] … cần trả lời` do queue gửi vào chat openmausbot (todo có `--notify-thread`) cũng
+  là việc của skill này: đọc câu hỏi trong tin rồi xử lý bằng `intec todo reply <id>` theo quy trình dưới,
+  không cần chạy `intec todo ask` trước.
 - Không dùng cho: chốt yêu cầu và xếp brief mới (`advise-dispatch`), review/merge kết quả, hay làm hộ
   phần việc của worker trong worktree của nó.
 
@@ -36,10 +39,10 @@ trả lời vào đúng terminal, rồi xác nhận worker đã chạy tiếp.
 
 ```text
 intec todo add ──► ready ──(intec web 90s / todo run / --now)──► running ──► done ──(review + merge)──► approve
-                                                                   │  ▲
-                                          agent dừng hỏi (blocked/ │  │ intec todo reply <id> "<trả lời>"
-                                          waiting trong Orca)      ▼  │
-                                                          running (chờ bạn)
+                                                                   │  ▲                      │
+                                          agent dừng hỏi (blocked/ │  │ intec todo reply    │ intec todo send
+                                          waiting trong Orca)      ▼  │ <id> "<trả lời>"      ▼ <id> "<yêu cầu>"
+                                                          running (chờ bạn)              running (lượt tiếp)
 ```
 
 - Lượt đồng bộ với Orca (`intec web` mỗi 90 giây, `todo run`, `todo wait`, `todo ask`) đặt hoặc xoá
@@ -50,6 +53,16 @@ intec todo add ──► ready ──(intec web 90s / todo run / --now)──►
 - Mỗi worker nhận ghi chú "chạy không có người trông" ở đầu prompt (sau `/ak-cook`): tự quyết những gì
   quyết được, ghi giả định vào báo cáo, chỉ hỏi khi thật sự bị chặn. Câu hỏi tới tay bạn vì vậy thường
   là thứ worker không thể tự suy ra.
+
+### Giao tiếp sau khi xong
+
+Một todo đã `done`, hoặc `failed` mà còn worktree, nhận thêm việc mà không cần tạo todo mới:
+`intec todo send <id> "<yêu cầu>"` (hoặc `--text-file <f>|-`). Lệnh gõ yêu cầu vào terminal của chính
+agent đó nếu phiên còn sống, không thì mở agent mới trong worktree đã có, rồi đưa todo về `running` và
+ghi lần gửi vào `followUps`. Từ đó `intec todo wait`, `todo ask` và các bước 1–5 ở trên theo dõi tiếp
+như một lượt chạy bình thường. Yêu cầu chỉnh sửa nhỏ sau review nên đi qua đường này, không dùng `retry`
+(mất worktree) hay `todo add` (worktree mới). `send` từ chối todo đang `running` (dùng `reply`), todo
+`approved` (dùng `todo add --after`) và todo `failed` không còn worktree (dùng `retry`).
 
 ## Quy trình
 
