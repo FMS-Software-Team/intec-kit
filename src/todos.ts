@@ -61,6 +61,12 @@ export interface TodoItem {
   notifyThread?: string;
   /** Event keys already reported to `notifyThread`, so a pass never sends the same news twice. */
   notified?: string[];
+  /** Last send error, so a broken notify path is visible from `todo list` instead of the service log. */
+  notifyError?: string;
+  /** Failed sends since the last success; absent when the last send worked. */
+  notifyAttempts?: number;
+  /** When the last send was attempted, success or not. */
+  lastNotifyAt?: string;
 }
 
 /** What `intec todo add` uses when a flag is absent; edited from `intec web` Settings. */
@@ -156,6 +162,14 @@ function optionalStringList(value: unknown, where: string): string[] {
   return value.map((v, i) => requiredString(v, `${where}[${i}]`));
 }
 
+function optionalCount(value: unknown, where: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new Error(`${where} must be a non-negative integer`);
+  }
+  return value;
+}
+
 function parseNotified(value: unknown, where: string): string[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new Error(`${where} must be a list of event keys`);
@@ -198,6 +212,9 @@ function parseItem(raw: unknown, where: string): TodoItem {
     throw new Error(`${where}.state "${state}" is unknown (expected: ${TODO_STATES.join(', ')})`);
   }
   const notifyThread = optionalString(o.notifyThread);
+  const notifyError = optionalString(o.notifyError);
+  const notifyAttempts = optionalCount(o.notifyAttempts, `${where}.notifyAttempts`);
+  const lastNotifyAt = optionalString(o.lastNotifyAt);
   return {
     id,
     projects: stringList(o.projects, `${where}.projects`),
@@ -219,6 +236,9 @@ function parseItem(raw: unknown, where: string): TodoItem {
     ...(o.followUps === undefined ? {} : { followUps: parseFollowUps(o.followUps, `${where}.followUps`) }),
     ...(notifyThread ? { notifyThread } : {}),
     ...(o.notified === undefined ? {} : { notified: parseNotified(o.notified, `${where}.notified`) }),
+    ...(notifyError ? { notifyError } : {}),
+    ...(notifyAttempts === undefined ? {} : { notifyAttempts }),
+    ...(lastNotifyAt ? { lastNotifyAt } : {}),
   };
 }
 
@@ -269,6 +289,9 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.followUps?.length ? { followUps: item.followUps } : {}),
     ...(item.notifyThread ? { notifyThread: item.notifyThread } : {}),
     ...(item.notified?.length ? { notified: item.notified } : {}),
+    ...(item.notifyError ? { notifyError: item.notifyError } : {}),
+    ...(item.notifyAttempts ? { notifyAttempts: item.notifyAttempts } : {}),
+    ...(item.lastNotifyAt ? { lastNotifyAt: item.lastNotifyAt } : {}),
   };
 }
 
@@ -966,7 +989,7 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
     saveTodos(home, queue);
     return { report, pending: pendingNotifications(queue) };
   });
-  notifyThreads(home, pass.pending, options, log);
+  notifyThreads(home, pass.pending, options, log, new Date((options.now ?? Date.now)()).toISOString());
   return pass.report;
 }
 
@@ -1007,8 +1030,12 @@ export type NotifyResult = { ok: true } | { ok: false; error: string };
 export type Notify = (thread: string, text: string, sendId: string) => NotifyResult;
 
 export const NOTIFY_TIMEOUT_MS = 60_000;
-/** Longest readable `--send-id`; past this the joined keys are hashed instead. */
-const SEND_ID_MAX = 120;
+/** `openmausbot send --send-id` accepts 16-80 of these letters, digits, `-` and `_`. */
+export const SEND_ID_PATTERN = /^[A-Za-z0-9_-]{16,80}$/;
+const SEND_ID_PREFIX = 'intec-todo-';
+const SEND_ID_MAX = 80;
+const SEND_ID_JOIN = '_';
+const SEND_ID_HASH_CHARS = 16;
 const NOTIFY_ERROR_MAX = 200;
 const NOTIFY_QUESTION_MAX = 500;
 const NOTIFY_FOOTER = '→ Báo người dùng ngắn gọn (≤5 dòng mỗi todo).'
@@ -1031,8 +1058,8 @@ function shorten(value: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-function shortHash(value: string): string {
-  return createHash('sha1').update(value).digest('hex').slice(0, 8);
+function shortHash(value: string, chars = 8): string {
+  return createHash('sha1').update(value).digest('hex').slice(0, chars);
 }
 
 /**
@@ -1087,11 +1114,35 @@ export function buildNotificationText(events: TodoNotification[]): string {
   ].join('\n');
 }
 
-/** One id for the whole message, built from its keys, so a retry never posts twice. */
+/**
+ * One id for the whole message, so a retry never posts twice. It reads as
+ * `intec-todo-<id>-<kind>-r<round>` (plus `-<question hash>` for `ask`) and joins several
+ * events with `_`; past 80 characters the joined keys are hashed instead. Deterministic, and
+ * every branch stays inside the `openmausbot send --send-id` charset.
+ */
 export function notificationSendId(events: TodoNotification[]): string {
-  const keys = events.map((e) => `${e.item.id}-${e.key}`).sort();
-  const joined = keys.join('+');
-  return `intec-todo-${joined.length > SEND_ID_MAX ? shortHash(joined) : joined}`;
+  const parts = events
+    .map((event) => ({ id: event.item.id, part: eventSendIdPart(event) }))
+    .sort((a, b) => (a.id - b.id) || a.part.localeCompare(b.part))
+    .map((entry) => entry.part);
+  const joined = parts.join(SEND_ID_JOIN);
+  return joined.length + SEND_ID_PREFIX.length > SEND_ID_MAX
+    ? `${SEND_ID_PREFIX}${shortHash(joined, SEND_ID_HASH_CHARS)}`
+    : `${SEND_ID_PREFIX}${joined}`;
+}
+
+/** `22-done-r0` / `22-failed-r1` / `22-ask-r0-<hash6>`; the round is the `todo send` count. */
+function eventSendIdPart(event: TodoNotification): string {
+  const match = /^(done|failed|ask)#(\d+)(?::([0-9a-f]+))?$/.exec(event.key);
+  if (!match) return `${event.item.id}-event-${shortHash(event.key, 6)}`;
+  const [, kind, round, questionHash] = match;
+  const tail = kind === 'ask' ? `-${(questionHash ?? shortHash('')).slice(0, 6)}` : '';
+  return `${event.item.id}-${kind}-r${round}${tail}`;
+}
+
+/** A known-good id for `intec todo notify-test`; derived from the thread, never from time. */
+export function notifyTestSendId(thread: string): string {
+  return `${SEND_ID_PREFIX}notifytest-${shortHash(thread, 8)}`;
 }
 
 function isExecutableFile(file: string): boolean {
@@ -1119,6 +1170,32 @@ export function resolveNotifyExecutable(home: string): string | null {
   return isExecutableFile(global) ? global : null;
 }
 
+/** The CLI needs node; a service PATH does not always carry the running one. */
+function notifyEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH ?? ''].join(path.delimiter) };
+}
+
+/** stderr/stdout arrive as a string or a buffer depending on the spawn options. */
+function textOf(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value instanceof Uint8Array) return Buffer.from(value).toString('utf-8');
+  return '';
+}
+
+/** The CLI's own reason, without the exec wrapper's echoed command line and message text. */
+function notifyErrorText(e: unknown): string {
+  const o = (e && typeof e === 'object' ? e : {}) as { stderr?: unknown; stdout?: unknown; message?: unknown; status?: unknown };
+  for (const key of ['stderr', 'stdout'] as const) {
+    const line = textOf(o[key]).split('\n').map((l) => l.trim()).find(Boolean);
+    if (line) return line;
+  }
+  const message = typeof o.message === 'string' ? o.message : String(e);
+  // `Command failed: <cmd>` carries the message body and send id, so it says nothing repeatable.
+  const reason = message.split('\n').map((l) => l.trim()).filter(Boolean).find((l) => !l.startsWith('Command failed:'));
+  if (reason) return reason;
+  return `openmausbot send failed${typeof o.status === 'number' ? ` (exit ${o.status})` : ''}`;
+}
+
 /** One chat message; a missing CLI or a failed send comes back as a result, never as a throw. */
 export function sendChatMessage(home: string, thread: string, text: string, sendId: string): NotifyResult {
   const cmd = resolveNotifyExecutable(home);
@@ -1130,17 +1207,52 @@ export function sendChatMessage(home: string, thread: string, text: string, send
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: NOTIFY_TIMEOUT_MS,
-      // The CLI needs node; a service PATH does not always carry the running one.
-      env: { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH ?? ''].join(path.delimiter) },
+      env: notifyEnv(),
     });
     return { ok: true };
   } catch (e) {
-    return { ok: false, error: shorten(errorText(e), 300) };
+    return { ok: false, error: shorten(notifyErrorText(e), 300) };
   }
 }
 
-/** Marks the reported events as sent; one short lock after the message already left. */
-function recordNotified(home: string, events: TodoNotification[]): void {
+/** What `intec todo notify-test` found; nothing is ever sent for real. */
+export interface NotifyProbe {
+  ok: boolean;
+  cli: string | null;
+  sendId: string;
+  output: string;
+}
+
+/** Runs `openmausbot send --dry-run` with an id built the same way a real report builds it. */
+export function probeNotifyThread(home: string, thread: string): NotifyProbe {
+  const cli = resolveNotifyExecutable(home);
+  const sendId = notifyTestSendId(thread);
+  if (!cli) {
+    return {
+      ok: false,
+      cli: null,
+      sendId,
+      output: 'openmausbot not found (set OPENMAUSBOT_CLI_COMMAND or put it on PATH)',
+    };
+  }
+  const text = '[intec todo] notify test — no message is sent';
+  try {
+    const output = execFileSync(
+      cli,
+      ['send', '--thread', thread, '--text', text, '--send-id', sendId, '--dry-run'],
+      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: NOTIFY_TIMEOUT_MS, env: notifyEnv() },
+    );
+    return { ok: true, cli, sendId, output: output.trim() };
+  } catch (e) {
+    return { ok: false, cli, sendId, output: shorten(errorText(e), 500) };
+  }
+}
+
+/**
+ * Marks the reported events as sent, clears the last error, and stamps the send time.
+ * One short lock after the message already left.
+ */
+function recordNotified(home: string, events: TodoNotification[], nowIso: string): void {
   withLock(home, () => {
     const queue = loadTodos(home);
     let changed = false;
@@ -1148,38 +1260,92 @@ function recordNotified(home: string, events: TodoNotification[]): void {
       const item = queue.items.find((i) => i.id === event.item.id);
       if (!item) continue;
       const keys = new Set(item.notified ?? []);
-      if (keys.has(event.key)) continue;
-      keys.add(event.key);
-      item.notified = [...keys];
+      if (!keys.has(event.key)) {
+        keys.add(event.key);
+        item.notified = [...keys];
+        changed = true;
+      }
+      item.notifyError = undefined;
+      item.notifyAttempts = undefined;
+      item.lastNotifyAt = nowIso;
       changed = true;
     }
     if (changed) saveTodos(home, queue);
   });
 }
 
-/** One message per thread, then one short lock to remember what went out. */
+/**
+ * Remembers a failed send on every item it covered, so `todo list` and the web drawer show it.
+ * Returns whether the error text is new; the caller logs only then, so a broken notify path does
+ * not print the same line every 90-second pass.
+ */
+function recordNotifyFailure(
+  home: string,
+  events: TodoNotification[],
+  error: string,
+  nowIso: string,
+): { log: boolean; attempts: number } {
+  const text = shorten(error, NOTIFY_ERROR_MAX);
+  return withLock(home, () => {
+    const queue = loadTodos(home);
+    let log = false;
+    let attempts = 0;
+    for (const event of events) {
+      const item = queue.items.find((i) => i.id === event.item.id);
+      if (!item) continue;
+      const previous = item.notifyError ?? null;
+      const next = (item.notifyAttempts ?? 0) + 1;
+      item.notifyError = text;
+      item.notifyAttempts = next;
+      item.lastNotifyAt = nowIso;
+      attempts = Math.max(attempts, next);
+      if (previous !== text || next === 1) log = true;
+    }
+    saveTodos(home, queue);
+    return { log, attempts };
+  });
+}
+
+/** One message per thread, then one short lock to remember what went out or what broke. */
 function notifyThreads(
   home: string,
   pending: TodoNotification[],
   options: RunOptions,
   log: (line: string) => void,
+  nowIso: string,
 ): void {
   if (pending.length === 0) return;
   const notify = options.notify ?? ((thread, text, sendId) => sendChatMessage(home, thread, text, sendId));
   const threads = new Map<string, TodoNotification[]>();
   for (const event of pending) threads.set(event.thread, [...(threads.get(event.thread) ?? []), event]);
-  const sent: TodoNotification[] = [];
+  const sentByThread = new Map<string, TodoNotification[]>();
   for (const [thread, events] of threads) {
     const result = notify(thread, buildNotificationText(events), notificationSendId(events));
-    if (!result.ok) {
-      log(`could not notify ${thread}: ${result.error} — the next pass sends it again`);
+    if (result.ok) {
+      sentByThread.set(thread, events);
       continue;
     }
-    sent.push(...events);
+    let firstAttempt = true;
+    let attempts = 0;
+    try {
+      const recorded = recordNotifyFailure(home, events, result.error, nowIso);
+      firstAttempt = recorded.attempts <= 1;
+      attempts = recorded.attempts;
+      if (!recorded.log) continue;
+    } catch (e) {
+      // Another pass holds the queue; still say it failed rather than swallow the only clue.
+      log(`could not record the notify failure for ${thread}: ${errorText(e)}`);
+    }
+    const suffix = firstAttempt || attempts <= 1 ? '' : ` (attempt ${attempts})`;
+    log(`could not notify ${thread}: ${result.error}${suffix} — the next pass sends it again`);
   }
+  const sent = [...sentByThread.values()].flat();
   if (sent.length === 0) return;
   try {
-    recordNotified(home, sent);
+    recordNotified(home, sent, nowIso);
+    for (const [thread, events] of sentByThread) {
+      log(`notified ${events.map((e) => `#${e.item.id}`).join(', ')} -> ${thread}`);
+    }
   } catch (e) {
     // Another pass holds the queue; the same send id keeps the bot from posting twice.
     log(`notified ${sent.map((s) => `#${s.item.id}`).join(', ')} but could not record it: ${errorText(e)}`);

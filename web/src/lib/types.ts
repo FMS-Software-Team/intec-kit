@@ -76,6 +76,16 @@ export interface TodoView {
   branch: string | null;
   error: string | null;
   followUps?: TodoFollowUp[];
+  /** openmausbot chat thread this todo reports to; null when it reports nowhere. */
+  notifyThread?: string | null;
+  /** Event keys already reported, so the same news is never sent twice. */
+  notified?: string[];
+  /** Last failed send, shown as a warning in the drawer; null once a send works again. */
+  notifyError?: string | null;
+  /** Failed sends since the last success. */
+  notifyAttempts?: number;
+  /** When the last send was attempted. */
+  lastNotifyAt?: string | null;
   run: RunState | null;
   stale: boolean;
   staleMinutes: number | null;

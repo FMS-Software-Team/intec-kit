@@ -7,8 +7,9 @@ import { registryPath, type OrcaRun } from '../src/projects.js';
 import { parseArgs } from '../src/args.js';
 import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
-  findAgent, isEligible, listAgents, loadTodos, MISSING_MODEL_ERROR, parseWorktreeCreate,
-  reconcileQueue, retryLaunchId, retryTodo, runQueue, saveTodos, todosPath, unblockTodo,
+  findAgent, isEligible, listAgents, loadTodos, MISSING_MODEL_ERROR, notificationSendId,
+  parseWorktreeCreate, pendingNotifications, SEND_ID_PATTERN, todosPath,
+  reconcileQueue, retryLaunchId, retryTodo, runQueue, saveTodos, unblockTodo,
   findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE,
   updateQueueSettings, waitForTodos, SEND_GRACE_MS, type AgentRow, type TodoDefaults, type TodoItem, type TodoQueue,
 } from '../src/todos.js';
@@ -33,6 +34,7 @@ beforeEach(() => {
 afterEach(() => {
   fs.rmSync(home, { recursive: true, force: true });
   delete process.env.ORCA_CLI_COMMAND;
+  delete process.env.OPENMAUSBOT_CLI_COMMAND;
 });
 
 function baseItem(id: number, overrides: Partial<TodoItem> = {}): TodoItem {
@@ -1192,7 +1194,7 @@ describe('report to the chat thread', () => {
     expect(report.completed).toEqual([1]);
     expect(sent).toHaveLength(1);
     expect(sent[0].thread).toBe('thread-1');
-    expect(sent[0].sendId).toBe('intec-todo-1-done#0');
+    expect(sent[0].sendId).toBe('intec-todo-1-done-r0');
     expect(sent[0].text.split('\n')[0]).toBe(`[intec todo] #1 done · be · branch todo/1-x · worktree ${wt('job-1')}`);
     expect(sent[0].text).toContain('intec todo reply <id>');
     expect(sent[0].text).toContain('intec todo approve <id>');
@@ -1214,8 +1216,8 @@ describe('report to the chat thread', () => {
     const first = sent.find((s) => s.thread === 'thread-1')!;
     expect(first.text.startsWith('[intec todo] #1 done')).toBe(true);
     expect(first.text).toContain('\n#2 failed: boom\n');
-    expect(first.sendId).toBe('intec-todo-1-done#0+2-failed#0');
-    expect(sent.find((s) => s.thread === 'thread-2')!.sendId).toBe('intec-todo-3-done#0');
+    expect(first.sendId).toBe('intec-todo-1-done-r0_2-failed-r0');
+    expect(sent.find((s) => s.thread === 'thread-2')!.sendId).toBe('intec-todo-3-done-r0');
   });
 
   it('reports a waiting agent once per question and again when the question changes', () => {
@@ -1227,7 +1229,7 @@ describe('report to the chat thread', () => {
     runQueue(home, { run: noAgents(agents), cmd: 'orca-ide', notify });
     expect(sent).toHaveLength(1);
     expect(sent[0].text).toContain('#1 cần trả lời: "Postgres hay SQLite?"');
-    expect(sent[0].sendId).toMatch(/^intec-todo-1-ask#0:[0-9a-f]{8}$/);
+    expect(sent[0].sendId).toMatch(/^intec-todo-1-ask-r0-[0-9a-f]{6}$/);
 
     runQueue(home, { run: noAgents(agents), cmd: 'orca-ide', notify });
     expect(sent).toHaveLength(1);
@@ -1265,7 +1267,7 @@ describe('report to the chat thread', () => {
     const { sent, notify } = recorder();
     runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify });
     expect(sent).toHaveLength(1);
-    expect(sent[0].sendId).toBe('intec-todo-1-done#0');
+    expect(sent[0].sendId).toBe('intec-todo-1-done-r0');
   });
 
   it('reports again after todo send runs the worker a second time', () => {
@@ -1286,11 +1288,144 @@ describe('report to the chat thread', () => {
     const { sent, notify } = recorder();
     runQueue(home, { run: orca, cmd: 'orca-ide', notify, now: () => t0 + SEND_GRACE_MS + 1 });
     expect(sent).toHaveLength(1);
-    expect(sent[0].sendId).toBe('intec-todo-1-done#1');
+    expect(sent[0].sendId).toBe('intec-todo-1-done-r1');
     expect(loadTodos(home).items[0].notified).toEqual(['done#0', 'done#1']);
   });
 
-  it('reads a queue written before the two fields existed and writes them only when set', () => {
+  it('builds a send id openmausbot accepts for every event kind and for a grouped message', () => {
+    seed([
+      baseItem(1, { state: 'done', notifyThread: 'thread-1' }),
+      baseItem(2, { state: 'failed', error: 'boom', notifyThread: 'thread-1' }),
+      baseItem(3, { state: 'running', needsInput: true, question: 'Postgres hay SQLite?', notifyThread: 'thread-1' }),
+    ]);
+    const events = pendingNotifications(loadTodos(home));
+    expect(events).toHaveLength(3);
+    for (const event of events) {
+      const id = notificationSendId([event]);
+      expect(id).toMatch(SEND_ID_PATTERN);
+      expect(id.length).toBeGreaterThanOrEqual(16);
+      expect(id.length).toBeLessThanOrEqual(80);
+    }
+    expect(notificationSendId([events[0]])).toBe('intec-todo-1-done-r0');
+    expect(notificationSendId([events[1]])).toBe('intec-todo-2-failed-r0');
+    expect(notificationSendId([events[2]])).toMatch(/^intec-todo-3-ask-r0-[0-9a-f]{6}$/);
+
+    const grouped = notificationSendId(events);
+    expect(grouped).toMatch(/^intec-todo-1-done-r0_2-failed-r0_3-ask-r0-[0-9a-f]{6}$/);
+    expect(grouped).toMatch(SEND_ID_PATTERN);
+    // Same events, same id: a retry after a lost reply never posts twice.
+    expect(notificationSendId(pendingNotifications(loadTodos(home)))).toBe(grouped);
+    expect(notificationSendId([events[0]])).not.toBe(notificationSendId([events[1]]));
+  });
+
+  it('hashes a send id that would run past 80 characters', () => {
+    seed(Array.from({ length: 10 }, (_, n) =>
+      baseItem(100 + n * 7, { state: 'failed', error: 'boom', notifyThread: 'thread-1' })));
+    const events = pendingNotifications(loadTodos(home));
+    const id = notificationSendId(events);
+    expect(id).toMatch(/^intec-todo-[0-9a-f]{16}$/);
+    expect(id).toMatch(SEND_ID_PATTERN);
+    expect(notificationSendId(events)).toBe(id);
+  });
+
+  it('records a failed send on the item and never marks it notified', () => {
+    const t0 = Date.parse('2026-12-03T01:02:03.000Z');
+    seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+    runQueue(home, {
+      run: noAgents(), cmd: 'orca-ide', now: () => t0, log: (line) => logs.push(line),
+      notify: () => ({ ok: false, error: 'send_id must be 16-80 letters, digits, - or _' }),
+    });
+    const item = loadTodos(home).items[0];
+    expect(item.state).toBe('done');
+    expect(item.notifyError).toBe('send_id must be 16-80 letters, digits, - or _');
+    expect(item.notifyAttempts).toBe(1);
+    expect(item.lastNotifyAt).toBe('2026-12-03T01:02:03.000Z');
+    expect(item.notified).toBeUndefined();
+    expect(logs).toHaveLength(1);
+  });
+
+  it('stores the CLI reason instead of the invoked command line, and logs it once', () => {
+    const cli = path.join(home, 'fake-openmausbot');
+    fs.writeFileSync(cli, '#!/bin/sh\nprintf "%s\\n" "error: send_id must be 16-80 letters, digits, - or _" >&2\nexit 2\n');
+    fs.chmodSync(cli, 0o755);
+    process.env.OPENMAUSBOT_CLI_COMMAND = cli;
+    const t0 = Date.parse('2026-12-03T03:00:00.000Z');
+    try {
+      seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+      for (let pass = 0; pass < 2; pass++) {
+        runQueue(home, { run: noAgents(), cmd: 'orca-ide', now: () => t0, log: (line) => logs.push(line) });
+      }
+    } finally {
+      delete process.env.OPENMAUSBOT_CLI_COMMAND;
+    }
+    const item = loadTodos(home).items[0];
+    // The reason, not `Command failed: … --text … --send-id …`, which would change with every event set.
+    expect(item.notifyError).toBe('error: send_id must be 16-80 letters, digits, - or _');
+    expect(item.notifyAttempts).toBe(2);
+    expect(item.lastNotifyAt).toBe('2026-12-03T03:00:00.000Z');
+    expect(item.notified).toBeUndefined();
+    expect(logs.filter((line) => line.includes('could not notify'))).toHaveLength(1);
+  });
+
+  it('logs an unchanged failure once and logs again when the error text changes', () => {
+    const t0 = Date.parse('2026-12-03T00:00:00.000Z');
+    seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+    const pass = (error: string): void => {
+      runQueue(home, {
+        run: noAgents(), cmd: 'orca-ide', now: () => t0, log: (line) => logs.push(line),
+        notify: () => ({ ok: false, error }),
+      });
+    };
+    pass('boom');
+    pass('boom');
+    expect(logs.filter((line) => line.includes('could not notify'))).toHaveLength(1);
+    expect(loadTodos(home).items[0].notifyAttempts).toBe(2);
+
+    pass('openmausbot not found');
+    expect(logs.filter((line) => line.includes('could not notify'))).toHaveLength(2);
+    expect(loadTodos(home).items[0]).toMatchObject({ notifyAttempts: 3, notifyError: 'openmausbot not found' });
+  });
+
+  it('clears the failure and logs one line when a send works again', () => {
+    const t0 = Date.parse('2026-12-03T02:00:00.000Z');
+    seed([baseItem(1, {
+      state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1',
+      notifyError: 'boom', notifyAttempts: 3, lastNotifyAt: '2026-12-01T00:00:00.000Z',
+    })]);
+    const { sent, notify } = recorder();
+    runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify, now: () => t0, log: (line) => logs.push(line) });
+    expect(sent).toHaveLength(1);
+    const item = loadTodos(home).items[0];
+    expect(item.notifyError).toBeUndefined();
+    expect(item.notifyAttempts).toBeUndefined();
+    expect(item.lastNotifyAt).toBe('2026-12-03T02:00:00.000Z');
+    expect(item.notified).toEqual(['done#0']);
+    expect(logs).toEqual(['notified #1 -> thread-1']);
+  });
+
+  it('shows the notify state in list --json and a short marker in the table', () => {
+    seed([baseItem(1, {
+      state: 'done', notifyThread: 'thread-1', notifyError: 'boom', notifyAttempts: 2,
+      lastNotifyAt: '2026-12-01T00:00:00.000Z',
+    })]);
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, { json: true }, ['list']);
+      todoCommand(home, {}, ['list']);
+    } finally {
+      console.log = original;
+    }
+    const json = JSON.parse(out[0]);
+    expect(json.items[0]).toMatchObject({
+      notifyThread: 'thread-1', notified: [], notifyError: 'boom', notifyAttempts: 2,
+      lastNotifyAt: '2026-12-01T00:00:00.000Z',
+    });
+    expect(out.join('\n')).toContain('!2');
+  });
+
+  it('reads a queue written before the notify fields existed and writes them only when set', () => {
     fs.mkdirSync(path.dirname(todosPath(home)), { recursive: true });
     fs.writeFileSync(todosPath(home), YAML.stringify({
       version: 1,
@@ -1304,17 +1439,32 @@ describe('report to the chat thread', () => {
     const loaded = loadTodos(home);
     expect(loaded.items[0].notifyThread).toBeUndefined();
     expect(loaded.items[0].notified).toBeUndefined();
+    expect(loaded.items[0].notifyError).toBeUndefined();
+    expect(loaded.items[0].notifyAttempts).toBeUndefined();
+    expect(loaded.items[0].lastNotifyAt).toBeUndefined();
     saveTodos(home, loaded);
     const plain = fs.readFileSync(todosPath(home), 'utf-8');
     expect(plain).not.toContain('notifyThread');
     expect(plain).not.toContain('notified');
+    expect(plain).not.toContain('notifyError');
+    expect(plain).not.toContain('notifyAttempts');
+    expect(plain).not.toContain('lastNotifyAt');
 
     loaded.items[0].notifyThread = 'thread-1';
     loaded.items[0].notified = ['done#0'];
+    loaded.items[0].notifyError = 'boom';
+    loaded.items[0].notifyAttempts = 2;
+    loaded.items[0].lastNotifyAt = '2026-12-01T00:00:00.000Z';
     saveTodos(home, loaded);
     const text = fs.readFileSync(todosPath(home), 'utf-8');
     expect(text).toContain('notifyThread: thread-1');
-    expect(loadTodos(home).items[0]).toMatchObject({ notifyThread: 'thread-1', notified: ['done#0'] });
+    expect(text).toContain('notifyError: boom');
+    expect(text).toContain('notifyAttempts: 2');
+    expect(text).toContain('lastNotifyAt: 2026-12-01T00:00:00.000Z');
+    expect(loadTodos(home).items[0]).toMatchObject({
+      notifyThread: 'thread-1', notified: ['done#0'], notifyError: 'boom', notifyAttempts: 2,
+      lastNotifyAt: '2026-12-01T00:00:00.000Z',
+    });
   });
 });
 
