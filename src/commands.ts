@@ -396,7 +396,8 @@ commands:
                         (or --text-file <f>|-)
   run                   one pass: reconcile running agents, then dispatch to fill slots;
                         reports done/failed/questions to each --notify-thread, one
-                        message per thread
+                        message per thread; after defaults.notify.maxAttempts failures
+                        (1..10, default 3) the event is marked notifyGaveUp and not retried
   notify-test           check the notify setup without sending: --thread <id> runs
                         openmausbot send --dry-run and prints the CLI and send id
   retry <id>            requeue a failed todo
@@ -499,6 +500,7 @@ function withNotifyState(item: TodoItem): Record<string, unknown> {
     notifyError: item.notifyError ?? null,
     notifyAttempts: item.notifyAttempts ?? 0,
     lastNotifyAt: item.lastNotifyAt ?? null,
+    notifyGaveUp: item.notifyGaveUp ?? null,
   };
 }
 
@@ -532,10 +534,17 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
       i.worktreePath ?? '-',
       i.review?.state ?? '-',
       // A short marker only; the full error stays in the note column and in list --json.
-      i.notifyError ? `!${i.notifyAttempts ?? 1}` : '-',
+      notifyMarker(i),
       i.state === 'running' && i.needsInput ? `intec todo ask / reply ${i.id}` : i.error ?? '',
     ]),
   ));
+}
+
+/** One table cell: `bỏ` once the queue gave up, `!<attempts>` while it still retries, `-` otherwise. */
+function notifyMarker(item: TodoItem): string {
+  if (item.notifyGaveUp) return 'bỏ';
+  if (item.notifyError) return `!${item.notifyAttempts ?? 1}`;
+  return '-';
 }
 
 function todoShow(home: string, arg: string | undefined): void {

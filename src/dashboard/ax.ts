@@ -235,11 +235,12 @@ export function renderTodoMarkdown(todo: TodoView): string {
   const handoffs = handoffFiles(todo.worktreePath);
   if (handoffs.length > 0) lines.push(`- Handoff: ${handoffs.join(', ')}`);
 
-  if (todo.notifyThread || todo.notifyError) {
+  if (todo.notifyThread || todo.notifyError || todo.notifyGaveUp) {
     lines.push('', '## Notify', '');
     if (todo.notifyThread) lines.push(`- Thread: ${todo.notifyThread}`);
     if (todo.notifyError) lines.push(`- Lỗi lần cuối: ${clip(todo.notifyError)}`);
     if (todo.notifyAttempts) lines.push(`- Số lần lỗi liên tiếp: ${todo.notifyAttempts}`);
+    if (todo.notifyGaveUp) lines.push(`- Đã bỏ báo chat: ${todo.notifyGaveUp} (hết lượt thử, cần người xem)`);
     if (todo.lastNotifyAt) lines.push(`- Lần gửi cuối: ${todo.lastNotifyAt}`);
   }
 

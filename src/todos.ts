@@ -119,6 +119,16 @@ export interface TodoItem {
   notifyAttempts?: number;
   /** When the last send was attempted, success or not. */
   lastNotifyAt?: string;
+  /**
+   * Set once the send failed `defaults.notify.maxAttempts` times: the event stays unsent and a
+   * later pass stops calling the chat CLI for it, because retrying forever only floods the log.
+   */
+  notifyGaveUp?: string;
+}
+
+/** How many failed sends one event may cost before the queue stops retrying it. */
+export interface NotifyConfig {
+  maxAttempts?: number;
 }
 
 /** What `intec todo add` uses when a flag is absent; edited from `intec web` Settings. */
@@ -130,6 +140,8 @@ export interface TodoDefaults {
   notifyThread?: string | null;
   /** Absent keeps the review off, so a queue written before it exists behaves as before. */
   review?: ReviewConfig;
+  /** Absent keeps the default retry cap, so an older queue keeps its old behaviour. */
+  notify?: NotifyConfig;
 }
 
 export interface TodoQueue {
@@ -144,6 +156,13 @@ export const DEFAULT_AGENT = 'pi';
 /** Only pi runs todo work; the web UI shows this as a read-only runner badge. */
 export const ALLOWED_RUNNERS: readonly string[] = ['pi'];
 export const DEFAULT_DEFAULTS: TodoDefaults = { agent: DEFAULT_AGENT, model: null, effort: null };
+/** Failed sends allowed per event before the item stops retrying; 1..10. */
+export const NOTIFY_DEFAULT_MAX_ATTEMPTS = 3;
+export const NOTIFY_MIN_ATTEMPTS = 1;
+export const NOTIFY_MAX_ATTEMPTS = 10;
+/** How long a notify record waits for a busy queue lock before it gives up loudly. */
+export const NOTIFY_LOCK_RETRY_MS = 2000;
+export const NOTIFY_LOCK_RETRY_INTERVAL_MS = 50;
 /** Rounds a review runs by default, and the hard limits `--review-rounds` accepts. */
 export const REVIEW_DEFAULT_ROUNDS = 4;
 export const REVIEW_MIN_ROUNDS = 1;
@@ -368,7 +387,25 @@ function parseDefaults(raw: unknown, where: string): TodoDefaults {
     effort: optionalString(o.effort),
     ...(notifyThread ? { notifyThread } : {}),
     ...(o.review === undefined || o.review === null ? {} : { review: parseReviewConfig(o.review, `${where}.review`) }),
+    ...(o.notify === undefined || o.notify === null ? {} : { notify: parseNotifyConfig(o.notify, `${where}.notify`) }),
   };
+}
+
+/** Absent keeps the default cap; a value outside 1..10 is a config mistake, not a silent clamp. */
+function parseNotifyConfig(raw: unknown, where: string): NotifyConfig {
+  const o = asRecord(raw, where);
+  if (o.maxAttempts === undefined || o.maxAttempts === null) return {};
+  const maxAttempts = o.maxAttempts;
+  if (typeof maxAttempts !== 'number' || !Number.isInteger(maxAttempts)
+    || maxAttempts < NOTIFY_MIN_ATTEMPTS || maxAttempts > NOTIFY_MAX_ATTEMPTS) {
+    throw new Error(`${where}.maxAttempts must be an integer ${NOTIFY_MIN_ATTEMPTS}..${NOTIFY_MAX_ATTEMPTS}`);
+  }
+  return { maxAttempts };
+}
+
+/** `defaults.notify.maxAttempts`, or the default when the queue does not name one. */
+export function resolveNotifyMaxAttempts(queue: Pick<TodoQueue, 'defaults'>): number {
+  return queue.defaults?.notify?.maxAttempts ?? NOTIFY_DEFAULT_MAX_ATTEMPTS;
 }
 
 function parseItem(raw: unknown, where: string): TodoItem {
@@ -386,6 +423,7 @@ function parseItem(raw: unknown, where: string): TodoItem {
   const notifyError = optionalString(o.notifyError);
   const notifyAttempts = optionalCount(o.notifyAttempts, `${where}.notifyAttempts`);
   const lastNotifyAt = optionalString(o.lastNotifyAt);
+  const notifyGaveUp = optionalString(o.notifyGaveUp);
   return {
     id,
     projects: stringList(o.projects, `${where}.projects`),
@@ -410,6 +448,7 @@ function parseItem(raw: unknown, where: string): TodoItem {
     ...(notifyError ? { notifyError } : {}),
     ...(notifyAttempts === undefined ? {} : { notifyAttempts }),
     ...(lastNotifyAt ? { lastNotifyAt } : {}),
+    ...(notifyGaveUp ? { notifyGaveUp } : {}),
     ...(reviewOrcaSessionId ? { reviewOrcaSessionId } : {}),
     ...(reviewConfig && Object.keys(reviewConfig).length ? { reviewConfig } : {}),
     ...(review ? { review } : {}),
@@ -466,6 +505,7 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.notifyError ? { notifyError: item.notifyError } : {}),
     ...(item.notifyAttempts ? { notifyAttempts: item.notifyAttempts } : {}),
     ...(item.lastNotifyAt ? { lastNotifyAt: item.lastNotifyAt } : {}),
+    ...(item.notifyGaveUp ? { notifyGaveUp: item.notifyGaveUp } : {}),
     ...(item.reviewOrcaSessionId ? { reviewOrcaSessionId: item.reviewOrcaSessionId } : {}),
     ...(item.reviewConfig && Object.keys(item.reviewConfig).length ? { reviewConfig: item.reviewConfig } : {}),
     ...(item.review ? { review: serializeReview(item.review) } : {}),
@@ -508,21 +548,43 @@ export function saveTodos(home: string, queue: TodoQueue): string {
   return file;
 }
 
-/** O_EXCL lock, so a scheduled web pass and a manual run never dispatch the same item twice. */
-export function acquireLock(home: string): () => void {
+/**
+ * O_EXCL lock, so a scheduled web pass and a manual run never dispatch the same item twice.
+ * A lock left behind by a killed run is stolen, because a dead pid can never release it.
+ */
+export function acquireLock(home: string, log?: (line: string) => void): () => void {
   return acquireFileLock(todosLockPath(home), {
     label: 'intec todo',
     hint: 'delete the file only if that command crashed',
+    stealIfDead: true,
+    ...(log ? { log } : {}),
   });
 }
 
 /** Read-modify-write under the lock, so an add never loses a concurrent run's update. */
-function withLock<T>(home: string, mutate: () => T): T {
-  const release = acquireLock(home);
+function withLock<T>(home: string, mutate: () => T, log?: (line: string) => void): T {
+  const release = acquireLock(home, log);
   try {
     return mutate();
   } finally {
     release();
+  }
+}
+
+/**
+ * A notify record runs after the message already left, so it waits a moment for a busy queue
+ * instead of dropping what it learned. Only contention retries; every other error is real.
+ */
+function withLockRetry<T>(home: string, mutate: () => T, log?: (line: string) => void): T {
+  const deadline = Date.now() + NOTIFY_LOCK_RETRY_MS;
+  for (;;) {
+    try {
+      return withLock(home, mutate, log);
+    } catch (e) {
+      const busy = e instanceof Error && e.message.startsWith('another ');
+      if (!busy || Date.now() >= deadline) throw e;
+      sleepSync(NOTIFY_LOCK_RETRY_INTERVAL_MS);
+    }
   }
 }
 
@@ -819,6 +881,10 @@ export function retryTodo(home: string, id: number): TodoItem {
     item.orcaSessionId = null;
     item.operationId = null;
     item.branch = null;
+    // A new attempt gets a fresh notify budget; otherwise a gave-up item never reports again.
+    item.notifyGaveUp = undefined;
+    item.notifyAttempts = undefined;
+    item.notifyError = undefined;
     saveTodos(home, queue);
     return item;
   });
@@ -1381,6 +1447,8 @@ export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
       if (reported.has(key)) return;
       out.push({ item, thread, key, line });
     };
+    // A person has to look: the send already used its whole retry budget.
+    if (item.notifyGaveUp) continue;
     if (item.state === 'done') add('done', doneLine(item));
     else if (NOTIFY_FAILED_STATES.includes(item.state)) add('failed', failedLine(item));
     else if (item.state === 'running' && item.needsInput && item.question) add('ask', askLine(item));
@@ -1533,10 +1601,10 @@ export function probeNotifyThread(home: string, thread: string): NotifyProbe {
 
 /**
  * Marks the reported events as sent, clears the last error, and stamps the send time.
- * One short lock after the message already left.
+ * The message already left, so a busy queue is waited out instead of losing that fact.
  */
-function recordNotified(home: string, events: TodoNotification[], nowIso: string): void {
-  withLock(home, () => {
+function recordNotified(home: string, events: TodoNotification[], nowIso: string, log: (line: string) => void): void {
+  withLockRetry(home, () => {
     const queue = loadTodos(home);
     let changed = false;
     for (const event of events) {
@@ -1550,29 +1618,33 @@ function recordNotified(home: string, events: TodoNotification[], nowIso: string
       }
       item.notifyError = undefined;
       item.notifyAttempts = undefined;
+      item.notifyGaveUp = undefined;
       item.lastNotifyAt = nowIso;
       changed = true;
     }
     if (changed) saveTodos(home, queue);
-  });
+  }, log);
 }
 
 /**
  * Remembers a failed send on every item it covered, so `todo list` and the web drawer show it.
- * Returns whether the error text is new; the caller logs only then, so a broken notify path does
- * not print the same line every 90-second pass.
+ * Returns whether the error text is new, plus whether the item just reached the retry cap; the
+ * caller logs only then, so a broken notify path does not print the same line every 90s pass.
  */
 function recordNotifyFailure(
   home: string,
   events: TodoNotification[],
   error: string,
   nowIso: string,
-): { log: boolean; attempts: number } {
+  log: (line: string) => void,
+): { log: boolean; attempts: number; gaveUp: boolean } {
   const text = shorten(error, NOTIFY_ERROR_MAX);
-  return withLock(home, () => {
+  return withLockRetry(home, () => {
     const queue = loadTodos(home);
+    const maxAttempts = resolveNotifyMaxAttempts(queue);
     let log = false;
     let attempts = 0;
+    let gaveUp = false;
     for (const event of events) {
       const item = queue.items.find((i) => i.id === event.item.id);
       if (!item) continue;
@@ -1583,10 +1655,14 @@ function recordNotifyFailure(
       item.lastNotifyAt = nowIso;
       attempts = Math.max(attempts, next);
       if (previous !== text || next === 1) log = true;
+      if (next >= maxAttempts && !item.notifyGaveUp) {
+        item.notifyGaveUp = nowIso;
+        gaveUp = true;
+      }
     }
     saveTodos(home, queue);
-    return { log, attempts };
-  });
+    return { log, attempts, gaveUp };
+  }, log);
 }
 
 /** One message per thread, then one short lock to remember what went out or what broke. */
@@ -1610,28 +1686,38 @@ function notifyThreads(
     }
     let firstAttempt = true;
     let attempts = 0;
+    let gaveUp = false;
     try {
-      const recorded = recordNotifyFailure(home, events, result.error, nowIso);
+      const recorded = recordNotifyFailure(home, events, result.error, nowIso, log);
       firstAttempt = recorded.attempts <= 1;
       attempts = recorded.attempts;
-      if (!recorded.log) continue;
+      gaveUp = recorded.gaveUp;
+      if (!recorded.log && !gaveUp) continue;
     } catch (e) {
       // Another pass holds the queue; still say it failed rather than swallow the only clue.
-      log(`could not record the notify failure for ${thread}: ${errorText(e)}`);
+      log(`could not record the notify failure for ${thread}: ${errorText(e)} — the next pass tries again`);
     }
     const suffix = firstAttempt || attempts <= 1 ? '' : ` (attempt ${attempts})`;
+    if (gaveUp) {
+      // One line per event: the queue stops calling the chat CLI until a person looks.
+      log(`could not notify ${thread}${suffix}: ${result.error} — gave up after ${attempts} attempt(s);`
+        + ` the queue will not send this event again (intec todo show ${events.map((e) => `#${e.item.id}`).join(', ')})`);
+      continue;
+    }
     log(`could not notify ${thread}: ${result.error}${suffix} — the next pass sends it again`);
   }
   const sent = [...sentByThread.values()].flat();
   if (sent.length === 0) return;
   try {
-    recordNotified(home, sent, nowIso);
+    recordNotified(home, sent, nowIso, log);
     for (const [thread, events] of sentByThread) {
       log(`notified ${events.map((e) => `#${e.item.id}`).join(', ')} -> ${thread}`);
     }
   } catch (e) {
-    // Another pass holds the queue; the same send id keeps the bot from posting twice.
-    log(`notified ${sent.map((s) => `#${s.item.id}`).join(', ')} but could not record it: ${errorText(e)}`);
+    // The message left but the queue could not record it; say so, because the next pass sends it
+    // again (the same send id keeps the bot from posting twice).
+    log(`notified ${sent.map((s) => `#${s.item.id}`).join(', ')} but could not record it`
+      + ` — the next pass sends it again: ${errorText(e)}`);
   }
 }
 
@@ -2514,13 +2600,14 @@ function runReview(
   throw new Error(`review did not agree within ${config.rounds} round(s)`);
 }
 
-/** The tree `intec todo show` prints: the todo line, its worktree, then the mail. */
+/** The tree `intec todo show` prints: the todo line, its worktree, notify, then the mail. */
 export function todoShowLines(item: TodoItem, queue?: Pick<TodoQueue, 'defaults'>): string[] {
   const branch = item.branch ? `  branch ${item.branch}` : '';
   const lines = [
     `#${item.id}  ${item.name}  ${item.state}${branch}`,
     `     worktree ${item.worktreePath ?? '-'}`,
   ];
+  if (item.notifyThread) lines.push(notifyShowLine(item, queue));
   const review = item.review;
   if (!review) {
     lines.push('     review: -');
@@ -2538,4 +2625,14 @@ export function todoShowLines(item: TodoItem, queue?: Pick<TodoQueue, 'defaults'
   if (review.state === 'agreed') lines.push('        ⇒ reviewer pass + worker xác nhận');
   if (review.state === 'blocked') lines.push('        ⇒ dừng: chạm trần vòng hoặc lỗi, cần người xem');
   return lines;
+}
+
+/** One line: where the reports go, how many tries failed, and whether the queue gave up. */
+function notifyShowLine(item: TodoItem, queue?: Pick<TodoQueue, 'defaults'>): string {
+  const attempts = item.notifyAttempts ?? 0;
+  const max = queue ? resolveNotifyMaxAttempts(queue) : NOTIFY_DEFAULT_MAX_ATTEMPTS;
+  const parts = [`thread ${item.notifyThread}`, `${attempts}/${max} lần thử`];
+  if (item.notifyError) parts.push(`lỗi cuối: ${shorten(item.notifyError, 120)}`);
+  if (item.notifyGaveUp) parts.push(`đã bỏ báo chat ${item.notifyGaveUp}`);
+  return `     notify  ${parts.join(' · ')}`;
 }

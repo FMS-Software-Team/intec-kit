@@ -211,7 +211,8 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
           {todo.notifyError ? (
             <section className="rounded-lg border border-attention/40 bg-attention/10 px-3 py-2.5 text-xs">
               <div className="flex items-center gap-1.5 font-semibold text-attention">
-                <AlertTriangle size={13} className="shrink-0" /> Không báo được chat openmausbot
+                <AlertTriangle size={13} className="shrink-0" />
+                {todo.notifyGaveUp ? 'Đã bỏ báo chat openmausbot' : 'Không báo được chat openmausbot'}
               </div>
               <p className="mt-1 break-words text-ink-dim">{todo.notifyError}</p>
               <p className="mt-1 text-[11px] text-ink-faint num">
@@ -219,6 +220,13 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
                 {todo.lastNotifyAt ? ` · lần cuối ${relative(todo.lastNotifyAt)}` : ''}
                 {todo.notifyThread ? ` · thread ${todo.notifyThread}` : ''}
               </p>
+              {todo.notifyGaveUp ? (
+                <p className="mt-1 text-[11px] text-ink-faint">
+                  Hết lượt thử nên queue không gửi lại. Xử lý thread rồi xoá
+                  {' '}<code className="font-mono">notifyGaveUp</code> khỏi todo trong
+                  {' '}<code className="font-mono">~/.config/intec/todos.yaml</code> nếu muốn báo lại.
+                </p>
+              ) : null}
             </section>
           ) : null}
 
