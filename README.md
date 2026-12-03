@@ -78,7 +78,7 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 
 ## Flags
 
-`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove) · `--cwd <path>` / `--role <role>` (project add) · `--json` (project list/resolve, todo list) · `--brief-file <f>|-` / `--project a,b` / `--model <id>` / `--effort <level>` / `--name <name>` / `--after 1,2` / `--now` (todo add) · `--all` (todo list kèm `approved`/`cancelled`) · `--timeout <s>` / `--interval <s>` / `--ignore-input` / `--json` (todo wait) · `--json` (todo ask) · `--text-file <f>|-` (todo reply, todo send) · `--yes` / `--reconfigure` / `--project <name>=<path>` / `--password-stdin` / `--model` / `--effort` (setup) · `--port <n>` (web, mặc định 4317 và **không** tự đổi port) · `--host <addr>` (web, mặc định 127.0.0.1; `0.0.0.0` mở LAN) · `--password-stdin` (web passwd) · `--lines <n>` / `--follow` (web logs)
+`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove) · `--cwd <path>` / `--role <role>` (project add) · `--json` (project list/resolve, todo list) · `--brief-file <f>|-` / `--project a,b` / `--model <id>` / `--effort <level>` / `--name <name>` / `--after 1,2` / `--now` (todo add) · `--all` (todo list kèm `approved`/`cancelled`) · `--thread <id>` (todo notify-test) · `--timeout <s>` / `--interval <s>` / `--ignore-input` / `--json` (todo wait) · `--json` (todo ask) · `--text-file <f>|-` (todo reply, todo send) · `--yes` / `--reconfigure` / `--project <name>=<path>` / `--password-stdin` / `--model` / `--effort` (setup) · `--port <n>` (web, mặc định 4317 và **không** tự đổi port) · `--host <addr>` (web, mặc định 127.0.0.1; `0.0.0.0` mở LAN) · `--password-stdin` (web passwd) · `--lines <n>` / `--follow` (web logs)
 
 ## Hàng đợi todo per-máy
 
@@ -147,6 +147,7 @@ lập runner: `runner: "pi"` là một field, không phải hình dạng riêng 
 | `intec todo reply <id> <câu trả lời>` / `--text-file <f>\|-` | gõ câu trả lời vào terminal của agent trong worktree todo (`orca terminal send --enter`) như người ngồi trước bàn phím; báo lỗi nếu không có hoặc có nhiều hơn một terminal agent đang mở |
 | `intec todo send <id> <yêu cầu>` / `--text-file <f>\|-` | giao thêm việc hoặc yêu cầu chỉnh sửa cho worker của một todo `done`/`failed` đã có worktree, rồi đưa todo về `running`. Còn đúng một terminal của chính agent đó trong worktree thì gõ yêu cầu vào đó và giữ phiên cũ; không còn terminal agent thì `orca agent launch --worktree path:<worktree>` mở agent mới trong worktree đã có (cần model cấu hình). Terminal shell thường không bao giờ bị gõ vào; có từ hai terminal agent trở lên thì từ chối và báo gửi trong Orca. Không chờ slot vì worktree đã thuộc todo; `runs/<id>.json` được giữ nguyên |
 | `intec todo run` | một lượt rồi thoát: đồng bộ trạng thái từ `orca-ide agent list --json`, trả slot cho agent đã done hoặc biến mất, rồi giao theo thứ tự id tới khi đủ N |
+| `intec todo notify-test --thread <id>` | kiểm tra đường báo chat mà **không gửi tin nào**: tìm CLI như lúc gửi thật, sinh một `--send-id` hợp lệ, chạy `openmausbot send --dry-run`, in đường dẫn CLI, send-id và kết quả. Exit `0` khi dry-run ok, khác `0` khi không tìm thấy CLI hoặc dry-run lỗi |
 | `intec todo approve <id>` | đánh dấu đã review + merge (chỉ từ `done`); in các todo vừa được mở khoá |
 | `intec todo retry <id>` / `cancel <id>` / `unblock <id>` | `failed → ready`, `→ cancelled`, `blocked → ready` |
 | `intec todo wait <id[,id]> [--timeout <s>] [--interval <s>] [--json]` | chặn tới khi các todo kết thúc, để bên điều phối (vd. mausbot) biết lúc nào giao bước tiếp. Mỗi lượt (mặc định 15 giây) đồng bộ trạng thái từ `orca-ide agent list` như `todo run` nhưng **không** giao việc. Exit `0` khi tất cả `done`/`approved`, `2` khi có mục `failed`/`cancelled`/`blocked`, `3` khi hết `--timeout` (mặc định không giới hạn), `4` khi có agent đang chờ bạn trả lời (`--ignore-input` để chờ tiếp). `--json` in một document `{outcome, items}` lúc kết thúc |
@@ -176,16 +177,35 @@ phải đọc queue:
 
 Chống trùng: mỗi sự kiện có khoá `done#<n>` / `failed#<n>` / `ask#<n>:<hash câu hỏi>`, trong đó
 `<n>` là số lần `intec todo send`, và khoá chỉ được ghi vào `notified` **sau khi** `openmausbot send`
-trả exit 0. `--send-id` là `intec-todo-<id>-<khoá>`; tin gộp nối các khoá đã sắp xếp bằng `+` (quá
-dài thì dùng hash), nên bot không đăng hai lần dù lượt chạy chết giữa chừng. Nhờ `<n>`, sau khi
-`intec todo send` đưa todo về `running` rồi `done` lần nữa thì vẫn có tin báo mới.
+trả exit 0. `--send-id` là `intec-todo-<id>-done-r<n>` / `-failed-r<n>` / `-ask-r<n>-<hash6>`; tin gộp
+nối các phần đã sắp xếp bằng `_` (`intec-todo-1-done-r0_2-failed-r0`), và nếu chuỗi vượt 80 ký tự thì
+thay bằng `intec-todo-` + 16 hex của sha1. Mọi nhánh đều nằm trong `^[A-Za-z0-9_-]{16,80}$`, đúng
+charset `openmausbot send --send-id` chấp nhận, nên bot không đăng hai lần dù lượt chạy chết giữa
+chừng. Nhờ `<n>`, sau khi `intec todo send` đưa todo về `running` rồi `done` lần nữa thì vẫn có tin
+báo mới.
 
-Gửi lỗi (không tìm thấy CLI, exit khác 0, quá 60 giây) chỉ ghi một dòng vào log của lượt chạy và
-không ghi `notified`, nên lượt sau gửi lại; lượt chạy không bao giờ hỏng vì việc báo tin. CLI được
-tìm theo thứ tự `OPENMAUSBOT_CLI_COMMAND`, `openmausbot` trên `PATH`, rồi
+Gửi lỗi (không tìm thấy CLI, exit khác 0, quá 60 giây) được ghi lại trên chính todo: `notifyError`
+(lý do CLI trả về — stderr trước, stdout sau, **không** kèm command line, cắt ≤200 ký tự),
+`notifyAttempts` (số lần lỗi liên tiếp) và `lastNotifyAt` (ISO, lần thử gần nhất); `notified` **không**
+được ghi nên lượt sau gửi lại. Log của lượt chạy in một dòng `could not notify <thread>: <lý do>`
+cho mỗi thread, và **chỉ khi** nội dung lỗi khác lần ghi trước (hoặc lần thử đầu), nên một lỗi cố định
+không lặp mỗi 90 giây. Gửi thành công thì xoá `notifyError`/`notifyAttempts`, cập nhật
+`lastNotifyAt` và log một dòng `notified #<id> -> <thread>`. Lượt chạy không bao giờ hỏng vì việc báo
+tin. CLI được tìm theo thứ tự `OPENMAUSBOT_CLI_COMMAND`, `openmausbot` trên `PATH`, rồi
 `~/.npm-global/bin/openmausbot` — service của `intec web` chạy không có `PATH` nên đặt biến này nếu
-CLI nằm chỗ khác. Hai trường `notifyThread` và `notified` chỉ được ghi khi có giá trị, nên
-`todos.yaml` cũ vẫn đọc được.
+CLI nằm chỗ khác.
+
+Kiểm tra nhanh đường báo chat mà không gửi tin thật:
+
+```bash
+intec todo notify-test --thread "$OMB_THREAD_ID"
+```
+
+Trạng thái notify cũng đọc được từ máy: `intec todo list --json` trả thêm `notifyThread`,
+`notified`, `notifyError`, `notifyAttempts`, `lastNotifyAt`, còn bảng `intec todo list` hiện cột
+`notify` với `!<số lần>` khi đang lỗi, và drawer trong `intec web` hiện cảnh báo kèm nội dung lỗi.
+Năm trường này chỉ được ghi khi có giá trị, nên `todos.yaml` cũ vẫn đọc được và bản 0.9.0 vẫn đọc
+được queue do bản mới ghi.
 
 Cách giao dùng đúng lệnh Orca của skill: `worktree create --repo id:<id> --name <name> --no-parent` cho từng repo phụ (`--setup skip`, không agent), rồi repo chính kèm `--agent/--model/--effort/--prompt "/ak-cook\n\n<ghi chú chạy không người trông>\n\n<brief + worktree repo phụ>"`. Ghi chú đó dặn agent tự quyết, ghi giả định vào báo cáo, và chỉ dừng hỏi khi thật sự bị chặn; câu hỏi khi đó hiện ở `intec todo ask`. Giao xong khi `result.launch.prompt.outcome` là `handed-to-terminal` hoặc `journaled`; mất phản hồi thì replay đúng lệnh cũ với `--retry-launch <operationId>`; lỗi khác thì đánh `failed` kèm nguyên văn lỗi và không tự retry.
 

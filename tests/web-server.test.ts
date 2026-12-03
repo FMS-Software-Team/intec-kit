@@ -488,6 +488,46 @@ describe('http surface', () => {
     expect(state.suggestions.find((s: any) => s.alias === 'beta-service')).toMatchObject({ registered: false });
   });
 
+  it('exposes the notify state so the drawer can warn about a failed report', async () => {
+    seedProjects();
+    saveTodos(home, {
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', model: 'litellm/m', effort: 'high' },
+      items: [{
+        id: 1,
+        projects: ['alpha'],
+        agent: 'pi',
+        model: null,
+        effort: null,
+        name: 'job-one',
+        brief: 'Objective: x',
+        after: [],
+        state: 'done',
+        createdAt: '2026-11-30T00:00:00.000Z',
+        worktreePath: path.join(home, 'wt', 'job-one'),
+        worktrees: [],
+        orcaSessionId: null,
+        operationId: null,
+        branch: 'feat/x',
+        error: null,
+        notifyThread: 'thread-1',
+        notifyError: 'send_id must be 16-80 letters, digits, - or _',
+        notifyAttempts: 3,
+        lastNotifyAt: '2026-12-03T00:00:00.000Z',
+      }],
+    });
+    const handle = await start();
+    const res = await get(handle, '/api/state');
+    const state = await res.json() as any;
+    expect(state.todos[0]).toMatchObject({
+      notifyThread: 'thread-1',
+      notifyError: 'send_id must be 16-80 letters, digits, - or _',
+      notifyAttempts: 3,
+      lastNotifyAt: '2026-12-03T00:00:00.000Z',
+    });
+  });
+
   it('reports an Orca failure instead of failing the whole page', async () => {
     const handle = await start({
       run: () => {
