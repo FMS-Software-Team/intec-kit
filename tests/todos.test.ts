@@ -222,6 +222,23 @@ describe('add', () => {
     expect(explicit.effort).toBe('medium');
   });
 
+  it('uses the default notify thread unless the todo names its own', () => {
+    saveTodos(home, {
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', model: 'litellm/default', effort: null, notifyThread: 'thread-default' },
+      items: [],
+    });
+    expect(loadTodos(home).defaults?.notifyThread).toBe('thread-default');
+    const inherited = addTodo(home, { projects: ['be'], brief: 'Objective: x' });
+    expect(inherited.notifyThread).toBe('thread-default');
+    const explicit = addTodo(home, { projects: ['be'], brief: 'Objective: y', notifyThread: 'thread-own' });
+    expect(explicit.notifyThread).toBe('thread-own');
+    expect(() => addTodo(home, { projects: ['be'], brief: 'Objective: z', notifyThread: '  ' }))
+      .toThrow(/--notify-thread needs a chat thread id/);
+    expect(loadTodos(home).defaults?.notifyThread).toBe('thread-default');
+  });
+
   it('round-trips defaults and extra worktrees through todos.yaml', () => {
     saveTodos(home, {
       version: 1,

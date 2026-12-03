@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, Copy, FolderGit2, LayoutDashboard, ListTodo, Menu, PanelLeftClose, PanelLeftOpen,
   PlugZap, RefreshCw, Search, Settings2, WifiOff, X,
 } from 'lucide-react';
 import { api, ApiError, openEvents } from './lib/api';
 import { cn } from './lib/cn';
+import { countTodos } from './lib/dashboard';
 import { copyText, relative } from './lib/format';
 import type { Snapshot, TodoView } from './lib/types';
-import { readUrlState, writeUrlState, type TodoFilter, type ViewPage } from './lib/url-state';
+import {
+  readUrlState, writeUrlState, type SortDir, type TodoFilter, type TodoSort, type ViewPage,
+} from './lib/url-state';
 import { Badge } from './components/ui/badge';
 import { Button } from './components/ui/button';
 import { CommandPalette } from './components/ui/command-palette';
@@ -46,6 +49,8 @@ function Dashboard() {
   const [todoFilter, setTodoFilter] = useState<TodoFilter>(initialUrl.filter);
   const [todoProject, setTodoProject] = useState<string>(initialUrl.project);
   const [todoQuery, setTodoQuery] = useState<string>(initialUrl.q);
+  const [todoSort, setTodoSort] = useState<TodoSort>(initialUrl.sort);
+  const [todoDir, setTodoDir] = useState<SortDir>(initialUrl.dir);
   const [openId, setOpenId] = useState<number | null>(initialUrl.todo);
 
   const [connected, setConnected] = useState(false);
@@ -105,6 +110,8 @@ function Dashboard() {
       setTodoFilter(next.filter);
       setTodoProject(next.project);
       setTodoQuery(next.q);
+      setTodoSort(next.sort);
+      setTodoDir(next.dir);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -126,18 +133,36 @@ function Dashboard() {
   const navigate = useCallback((nextPage: ViewPage, opts?: { filter?: TodoFilter; project?: string; q?: string }) => {
     setPage(nextPage);
     setMobileNavOpen(false);
-    if (opts?.filter !== undefined) setTodoFilter(opts.filter);
-    if (opts?.project !== undefined) setTodoProject(opts.project);
-    if (opts?.q !== undefined) setTodoQuery(opts.q);
-    writeUrlState({
-      view: nextPage,
-      ...(opts?.filter !== undefined ? { filter: opts.filter } : {}),
-      ...(opts?.project !== undefined ? { project: opts.project } : {}),
-      ...(opts?.q !== undefined ? { q: opts.q } : {}),
-    });
+    const patch: Partial<{ view: ViewPage; filter: TodoFilter; project: string; q: string }> = { view: nextPage };
+    if (opts?.filter !== undefined) {
+      setTodoFilter(opts.filter);
+      patch.filter = opts.filter;
+    }
+    if (opts?.project !== undefined) {
+      setTodoProject(opts.project);
+      patch.project = opts.project;
+    }
+    if (opts?.q !== undefined) {
+      setTodoQuery(opts.q);
+      patch.q = opts.q;
+    }
+    writeUrlState(patch);
   }, []);
 
+  const rowFocusRef = useRef<HTMLElement | null>(null);
   const selectTodo = useCallback((id: number | null) => {
+    if (id === null) {
+      const row = rowFocusRef.current;
+      rowFocusRef.current = null;
+      setOpenId(null);
+      writeUrlState({ todo: null });
+      // The native <dialog> restores focus itself, but a click that opened the row may have
+      // moved it; put it back on the row so keyboard users continue where they were.
+      if (row?.isConnected) requestAnimationFrame(() => row.focus());
+      return;
+    }
+    const active = document.activeElement;
+    rowFocusRef.current = active instanceof HTMLElement && active.matches('[data-todo-row]') ? active : null;
     setOpenId(id);
     writeUrlState({ todo: id });
   }, []);
@@ -169,13 +194,7 @@ function Dashboard() {
     [openId, snapshot],
   );
 
-  const counts = useMemo(() => {
-    const todos = snapshot?.todos ?? [];
-    return {
-      attention: todos.filter((todo) => todo.state === 'done' || todo.state === 'failed' || todo.state === 'blocked').length,
-      running: todos.filter((todo) => todo.state === 'running' || todo.state === 'dispatching').length,
-    };
-  }, [snapshot]);
+  const counts = useMemo(() => countTodos(snapshot?.todos ?? []), [snapshot]);
 
   if (!snapshot) {
     if (error) {
@@ -204,12 +223,12 @@ function Dashboard() {
           <span className="flex size-7 shrink-0 items-center justify-center rounded-md border border-accent/30 bg-accent/12 text-accent">
             <PlugZap size={15} />
           </span>
-          {!isCompact ? (
+          {isCompact ? null : (
             <div className="min-w-0">
               <div className="truncate text-[13px] font-semibold tracking-tight text-ink">intec web</div>
               <div className="truncate text-[11px] text-ink-faint">{window.location.host}</div>
             </div>
-          ) : null}
+          )}
         </div>
         <button
           type="button"
@@ -233,9 +252,12 @@ function Dashboard() {
       <nav aria-label="Điều hướng chính" className="flex-1 space-y-1 p-2">
         {NAV.map((item) => {
           const active = page === item.value;
-          const badgeCount =
-            item.value === 'overview' ? counts.attention : item.value === 'todos' ? counts.running : 0;
+          // One badge only: "Cần bạn xử lý" is the number of rows the overview lists as needing a person.
+          const badgeCount = item.value === 'overview' ? counts.needsYou : 0;
           const needsModel = item.value === 'settings' && !defaultModel;
+          const showLabel = !isCompact;
+          const showBadge = showLabel && badgeCount > 0;
+          const showModelDot = showLabel && needsModel;
           return (
             <button
               key={item.value}
@@ -252,11 +274,13 @@ function Dashboard() {
               )}
             >
               <item.icon size={16} className={cn('shrink-0', active ? 'text-accent' : 'text-ink-faint')} />
-              {!isCompact ? <span className="flex-1 truncate">{item.label}</span> : null}
-              {!isCompact && badgeCount > 0 ? (
-                <Badge tone={item.value === 'overview' ? 'attention' : 'progress'}>{badgeCount}</Badge>
+              {showLabel ? <span className="flex-1 truncate">{item.label}</span> : null}
+              {showBadge ? (
+                <Badge tone={item.value === 'overview' ? 'attention' : 'progress'} title={`${badgeCount} todo cần bạn xử lý`}>
+                  {badgeCount}
+                </Badge>
               ) : null}
-              {!isCompact && needsModel ? (
+              {showModelDot ? (
                 <span
                   className="size-2 shrink-0 rounded-full bg-danger"
                   title="Chưa cấu hình model mặc định"
@@ -268,7 +292,18 @@ function Dashboard() {
       </nav>
 
       <div className="border-t border-line p-3 text-[11px] text-ink-faint">
-        {!isCompact ? (
+        {isCompact ? (
+          <div className="flex flex-col items-center gap-2">
+            <span
+              className={cn('size-2.5 rounded-full', connected ? 'bg-accent' : 'bg-attention pulse-dot')}
+              title={connected ? 'Realtime' : 'Đang kết nối lại'}
+            />
+            <span
+              className={cn('size-2.5 rounded-full', defaultModel ? 'bg-accent/70' : 'bg-danger')}
+              title={defaultModel ? `Model: ${defaultModel}` : 'Chưa cấu hình model'}
+            />
+          </div>
+        ) : (
           <div className="space-y-2">
             <button
               type="button"
@@ -307,17 +342,6 @@ function Dashboard() {
               <span className="font-mono text-ink-dim">{snapshot.settings.runner}</span>
             </div>
           </div>
-        ) : (
-          <div className="flex flex-col items-center gap-2">
-            <span
-              className={cn('size-2.5 rounded-full', connected ? 'bg-accent' : 'bg-attention pulse-dot')}
-              title={connected ? 'Realtime' : 'Đang kết nối lại'}
-            />
-            <span
-              className={cn('size-2.5 rounded-full', defaultModel ? 'bg-accent/70' : 'bg-danger')}
-              title={defaultModel ? `Model: ${defaultModel}` : 'Chưa cấu hình model'}
-            />
-          </div>
         )}
       </div>
     </div>
@@ -343,8 +367,10 @@ function Dashboard() {
 
       {mobileNavOpen ? (
         <div className="fixed inset-0 z-40 flex lg:hidden">
-          <div
-            className="fixed inset-0 bg-canvas/75 backdrop-blur-xs"
+          <button
+            type="button"
+            aria-label="Đóng menu điều hướng"
+            className="fixed inset-0 cursor-default bg-canvas/75 backdrop-blur-xs"
             onClick={() => setMobileNavOpen(false)}
           />
           <aside className="relative z-10 h-full w-64 max-w-[82vw] border-r border-line-strong bg-panel shadow-[var(--shadow-overlay)]">
@@ -388,7 +414,7 @@ function Dashboard() {
                 {activeNav?.label}
               </h1>
               <p className="truncate text-[11px] text-ink-faint num">
-                {snapshot.todos.length} todo · {snapshot.projects.length} dự án · slots {counts.running}/
+                {snapshot.todos.length} todo · {snapshot.projects.length} dự án · slots {counts.active}/
                 {snapshot.settings.maxParallel}
               </p>
             </div>
@@ -443,6 +469,7 @@ function Dashboard() {
             {page === 'overview' ? (
               <OverviewPage
                 snapshot={snapshot}
+                counts={counts}
                 onOpen={(todo) => selectTodo(todo.id)}
                 onFilterTodos={(filter) => navigate('todos', { filter })}
                 onRetryLoad={() => void load()}
@@ -454,6 +481,14 @@ function Dashboard() {
                 filter={todoFilter}
                 project={todoProject}
                 query={todoQuery}
+                sort={todoSort}
+                dir={todoDir}
+                counts={counts}
+                onSortChange={(sort, dir) => {
+                  setTodoSort(sort);
+                  setTodoDir(dir);
+                  writeUrlState({ sort, dir }, true);
+                }}
                 onFilterChange={(next) => {
                   setTodoFilter(next);
                   writeUrlState({ filter: next }, true);

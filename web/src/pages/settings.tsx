@@ -10,6 +10,7 @@ import { Button } from '../components/ui/button';
 import { Combobox } from '../components/ui/combobox';
 import { Input } from '../components/ui/input';
 import { Segmented } from '../components/ui/segmented';
+import { Switch } from '../components/ui/switch';
 import { useToast } from '../components/ui/toast';
 import { SectionHead } from './overview';
 
@@ -22,6 +23,31 @@ const EFFORTS = [
 
 type Effort = (typeof EFFORTS)[number]['value'];
 
+/** Every value the form can put back, captured before a save so "Hoàn tác" is possible. */
+interface Draft {
+  maxParallel: string;
+  model: string | null;
+  effort: Effort;
+  notifyThread: string;
+  reviewEnabled: boolean;
+  reviewRounds: string;
+  reviewAgent: string;
+  reviewModel: string | null;
+  reviewEffort: Effort;
+}
+
+function statusLine(dirty: boolean, saved: boolean): React.ReactNode {
+  if (dirty) return <span className="font-medium text-attention">Có thay đổi chưa lưu</span>;
+  if (saved) {
+    return (
+      <span className="flex items-center gap-1.5 font-medium text-accent">
+        <CheckCircle2 size={14} /> Đã lưu cài đặt
+      </span>
+    );
+  }
+  return <span className="text-ink-faint">Mọi thay đổi đã đồng bộ</span>;
+}
+
 const REVIEW_ROUNDS_MIN = 1;
 const REVIEW_ROUNDS_MAX = 10;
 const REVIEW_ROUNDS_DEFAULT = 4;
@@ -30,6 +56,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
   const toast = useToast();
   const savedModel = snapshot.settings.defaults.model ?? null;
   const savedEffort = ((snapshot.settings.defaults.effort as Effort) ?? '');
+  const savedNotifyThread = snapshot.settings.defaults.notifyThread ?? '';
   const savedParallel = String(snapshot.settings.maxParallel);
   const savedReview = snapshot.settings.defaults.review ?? {};
   const savedReviewEnabled = savedReview.enabled === true;
@@ -41,6 +68,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
   const [maxParallel, setMaxParallel] = useState(savedParallel);
   const [model, setModel] = useState<string | null>(savedModel);
   const [effort, setEffort] = useState<Effort>(savedEffort);
+  const [notifyThread, setNotifyThread] = useState(savedNotifyThread);
   const [reviewEnabled, setReviewEnabled] = useState(savedReviewEnabled);
   const [reviewRounds, setReviewRounds] = useState(savedReviewRounds);
   const [reviewAgent, setReviewAgent] = useState(savedReviewAgent);
@@ -51,10 +79,40 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
+  // Values from just before the last save, so "Hoàn tác" can put them back.
+  const [undo, setUndo] = useState<Draft | null>(null);
 
   const isDirty = model !== savedModel || effort !== savedEffort || maxParallel !== savedParallel
+    || notifyThread !== savedNotifyThread
     || reviewEnabled !== savedReviewEnabled || reviewRounds !== savedReviewRounds
     || reviewAgent !== savedReviewAgent || reviewModel !== savedReviewModel || reviewEffort !== savedReviewEffort;
+
+  /** What the queue holds right now, so "Hoàn tác" restores the last saved values. */
+  function savedDraft(): Draft {
+    return {
+      maxParallel: savedParallel,
+      model: savedModel,
+      effort: savedEffort,
+      notifyThread: savedNotifyThread,
+      reviewEnabled: savedReviewEnabled,
+      reviewRounds: savedReviewRounds,
+      reviewAgent: savedReviewAgent,
+      reviewModel: savedReviewModel,
+      reviewEffort: savedReviewEffort,
+    };
+  }
+
+  function applyDraft(next: Draft): void {
+    setMaxParallel(next.maxParallel);
+    setModel(next.model);
+    setEffort(next.effort);
+    setNotifyThread(next.notifyThread);
+    setReviewEnabled(next.reviewEnabled);
+    setReviewRounds(next.reviewRounds);
+    setReviewAgent(next.reviewAgent);
+    setReviewModel(next.reviewModel);
+    setReviewEffort(next.reviewEffort);
+  }
 
   // Sync incoming SSE updates only when there are no unsaved edits in the form.
   useEffect(() => {
@@ -62,13 +120,14 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     setMaxParallel(savedParallel);
     setModel(savedModel);
     setEffort(savedEffort);
+    setNotifyThread(savedNotifyThread);
     setReviewEnabled(savedReviewEnabled);
     setReviewRounds(savedReviewRounds);
     setReviewAgent(savedReviewAgent);
     setReviewModel(savedReviewModel);
     setReviewEffort(savedReviewEffort);
   }, [
-    isDirty, savedParallel, savedModel, savedEffort, savedReviewEnabled, savedReviewRounds,
+    isDirty, savedParallel, savedModel, savedEffort, savedNotifyThread, savedReviewEnabled, savedReviewRounds,
     savedReviewAgent, savedReviewModel, savedReviewEffort,
   ]);
 
@@ -110,6 +169,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     setBusy(true);
     setError(null);
     setSavedNotice(false);
+    const previous = savedDraft();
     try {
       const parallel = Number(maxParallel);
       if (!Number.isInteger(parallel) || parallel < 1) {
@@ -124,6 +184,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
         defaults: {
           model: model ?? null,
           effort: effort === '' ? null : effort,
+          notifyThread: notifyThread.trim() || null,
           review: {
             enabled: reviewEnabled,
             rounds,
@@ -134,6 +195,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
         },
       });
       await onSaved();
+      setUndo(previous);
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2500);
       toast.push(
@@ -147,7 +209,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     } finally {
       setBusy(false);
     }
-  }, [effort, maxParallel, model, onSaved, reviewAgent, reviewEffort, reviewEnabled, reviewModel, reviewRounds, toast]);
+  }, [effort, maxParallel, model, notifyThread, onSaved, reviewAgent, reviewEffort, reviewEnabled, reviewModel, reviewRounds, toast]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's' && isDirty && !busy) {
@@ -163,6 +225,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     setMaxParallel(savedParallel);
     setModel(savedModel);
     setEffort(savedEffort);
+    setNotifyThread(savedNotifyThread);
     setReviewEnabled(savedReviewEnabled);
     setReviewRounds(savedReviewRounds);
     setReviewAgent(savedReviewAgent);
@@ -279,19 +342,18 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
           <div className="space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-ink">Review sau khi worker xong</span>
-              <Segmented
-                ariaLabel="Bật review hai phiên"
-                value={reviewEnabled ? 'on' : 'off'}
-                options={[
-                  { value: 'off', label: 'Tắt' },
-                  { value: 'on', label: 'Bật' },
-                ]}
-                onChange={(value) => setReviewEnabled(value === 'on')}
+              <Switch
+                id="review-enabled"
+                label="Review sau khi worker xong"
+                checked={reviewEnabled}
+                onChange={setReviewEnabled}
               />
             </div>
             <p className="text-[11px] text-ink-faint">
-              Bật: mỗi todo xong được một reviewer thứ hai trong cùng worktree đọc lại diff và trao đổi mail với worker tới khi
-              cả hai chốt. Xem kết quả ở drawer của todo hoặc <code className="font-mono">intec todo show &lt;id&gt;</code>.
+              {reviewEnabled
+                ? 'Đang bật: mỗi todo xong được reviewer thứ hai trong cùng worktree đọc lại diff và trao đổi mail với worker tới khi cả hai chốt.'
+                : 'Đang tắt: todo xong sẽ vào thẳng danh sách chờ duyệt, không có vòng review thứ hai.'}{' '}
+              Xem kết quả ở drawer của todo hoặc <code className="font-mono">intec todo show &lt;id&gt;</code>.
             </p>
 
             <div>
@@ -400,17 +462,27 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
             <Badge tone="accent">{snapshot.settings.runner}</Badge>
           </div>
 
+          <div>
+            <label htmlFor="notify-thread" className="mb-1.5 block text-xs font-medium text-ink">
+              Thread openmausbot mặc định
+            </label>
+            <Input
+              id="notify-thread"
+              value={notifyThread}
+              onChange={(event) => setNotifyThread(event.target.value)}
+              placeholder="Để trống nếu không báo về chat"
+              className="font-mono"
+            />
+            <p className="mt-1.5 text-[11px] text-ink-faint">
+              Todo tạo bằng <code className="font-mono">intec todo add</code> mà không truyền{' '}
+              <code className="font-mono">--notify-thread</code> sẽ báo về thread này khi xong, lỗi hoặc cần bạn trả lời.
+              Để trống thì không báo.
+            </p>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
             <div className="flex items-center gap-2 text-xs">
-              {isDirty ? (
-                <span className="font-medium text-attention">Có thay đổi chưa lưu</span>
-              ) : savedNotice ? (
-                <span className="flex items-center gap-1.5 font-medium text-accent">
-                  <CheckCircle2 size={14} /> Đã lưu cài đặt
-                </span>
-              ) : (
-                <span className="text-ink-faint">Mọi thay đổi đã đồng bộ</span>
-              )}
+              {statusLine(isDirty, savedNotice)}
               {error ? <span className="text-danger">{error}</span> : null}
             </div>
 
@@ -418,6 +490,20 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
               {isDirty ? (
                 <Button variant="ghost" size="sm" disabled={busy} onClick={resetDraft}>
                   <RotateCcw size={13} /> Khôi phục
+                </Button>
+              ) : null}
+              {!isDirty && undo ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  title="Đặt lại các giá trị trước lần lưu vừa rồi"
+                  onClick={() => {
+                    applyDraft(undo);
+                    setUndo(null);
+                  }}
+                >
+                  <RotateCcw size={13} /> Hoàn tác
                 </Button>
               ) : null}
               <Button variant="primary" size="md" disabled={busy} onClick={() => void save()}>

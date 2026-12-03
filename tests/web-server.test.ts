@@ -688,6 +688,30 @@ describe('http surface', () => {
     expect(badRunner.status).toBe(400);
   });
 
+  it('saves and clears the default notify thread', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start();
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const saved = await get(handle, '/api/settings', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ defaults: { notifyThread: '  thread-9  ' } }),
+    });
+    expect(saved.status).toBe(200);
+    expect(loadTodos(home).defaults?.notifyThread).toBe('thread-9');
+
+    const cleared = await get(handle, '/api/settings', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ defaults: { notifyThread: '   ' } }),
+    });
+    expect(cleared.status).toBe(200);
+    expect(loadTodos(home).defaults?.notifyThread).toBeUndefined();
+    // The other defaults survive a patch that only names the thread.
+    expect(loadTodos(home).defaults).toMatchObject({ agent: 'pi', model: 'litellm/m', effort: 'high' });
+  });
+
   it('saves the review defaults and rejects a round count outside 1..10', async () => {
     seedProjects();
     seedQueue();
