@@ -205,6 +205,20 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
             </div>
           </section>
 
+          {todo.notifyError ? (
+            <section className="rounded-lg border border-attention/40 bg-attention/10 px-3 py-2.5 text-xs">
+              <div className="flex items-center gap-1.5 font-semibold text-attention">
+                <AlertTriangle size={13} className="shrink-0" /> Không báo được chat openmausbot
+              </div>
+              <p className="mt-1 break-words text-ink-dim">{todo.notifyError}</p>
+              <p className="mt-1 text-[11px] text-ink-faint num">
+                Đã thử {todo.notifyAttempts ?? 0} lần
+                {todo.lastNotifyAt ? ` · lần cuối ${relative(todo.lastNotifyAt)}` : ''}
+                {todo.notifyThread ? ` · thread ${todo.notifyThread}` : ''}
+              </p>
+            </section>
+          ) : null}
+
           {error ? (
             <p className="rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">{error}</p>
           ) : null}

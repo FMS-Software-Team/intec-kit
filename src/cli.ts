@@ -31,6 +31,8 @@ commands:
   todo reply <id>       answer a waiting agent in its terminal (--text-file <f>|-)
   todo send <id>        hand more work to a done/failed worker and run it again (--text-file <f>|-)
   todo run              one pass: fill free slots by dispatching queued work via Orca
+  todo notify-test      check the notify setup without sending: --thread <id> runs
+                        openmausbot send --dry-run and prints the CLI and send id
   todo retry|cancel|approve|unblock <id>   move one todo to another state
   todo wait <id[,id]>   block until todos finish (exit 0 done, 2 failed/cancelled/blocked, 3 timeout)
   web                   dashboard for projects, todos and running pi tasks
@@ -55,6 +57,7 @@ options:
   --name <name>         todo add: worktree name (default: slug from the brief objective)
   --after 1,2           todo add: wait until these todos are approved
   --notify-thread <id>  todo add: report done/failed/questions to this openmausbot chat thread
+  --thread <id>         todo notify-test: chat thread id to dry-run against
   --now                 todo add: dispatch immediately, ignoring maxParallel
   --all                 todo list: include approved and cancelled
   --timeout <s>         todo wait: give up after this many seconds (default: no limit)

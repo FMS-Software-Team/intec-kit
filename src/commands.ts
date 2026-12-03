@@ -17,7 +17,7 @@ import {
 } from './projects.js';
 import { expandHome, globalPrefix } from './paths.js';
 import {
-  addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, readBriefFile,
+  addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile,
   replyTodo, retryTodo, runQueue, sendTodo, todosNeedingInput, todosPath, unblockTodo, updateQueueSettings, waitForTodos,
   WAIT_SUCCESS_STATES, type TodoDefaults, type TodoItem, type WaitOutcome,
 } from './todos.js';
@@ -391,6 +391,8 @@ commands:
   run                   one pass: reconcile running agents, then dispatch to fill slots;
                         reports done/failed/questions to each --notify-thread, one
                         message per thread
+  notify-test           check the notify setup without sending: --thread <id> runs
+                        openmausbot send --dry-run and prints the CLI and send id
   retry <id>            requeue a failed todo
   cancel <id>           cancel a ready/failed/blocked/done todo
   approve <id>          mark a done todo reviewed+merged, unlocking its dependents
@@ -451,13 +453,29 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
   console.log(`dispatched #${sent.id} → ${sent.worktreePath ?? '(no path)'} (${sent.agent}${sent.branch ? `, ${sent.branch}` : ''})`);
 }
 
+/** Every notify field is explicit, so a script sees them even before the first report. */
+function withNotifyState(item: TodoItem): Record<string, unknown> {
+  return {
+    ...item,
+    notifyThread: item.notifyThread ?? null,
+    notified: item.notified ?? [],
+    notifyError: item.notifyError ?? null,
+    notifyAttempts: item.notifyAttempts ?? 0,
+    lastNotifyAt: item.lastNotifyAt ?? null,
+  };
+}
+
 function todoList(home: string, flags: Record<string, string | boolean>): void {
   const queue = loadTodos(home);
   const items = flags.all === true
     ? queue.items
     : queue.items.filter((i) => i.state !== 'approved' && i.state !== 'cancelled');
   if (flags.json === true) {
-    console.log(JSON.stringify({ version: queue.version, maxParallel: queue.maxParallel, items }, null, 2));
+    console.log(JSON.stringify({
+      version: queue.version,
+      maxParallel: queue.maxParallel,
+      items: items.map(withNotifyState),
+    }, null, 2));
     return;
   }
   const active = queue.items.filter((i) => i.state === 'running').length;
@@ -467,7 +485,7 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
     return;
   }
   console.log(renderTable(
-    ['id', 'state', 'projects', 'name', 'after', 'worktree', 'note'],
+    ['id', 'state', 'projects', 'name', 'after', 'worktree', 'notify', 'note'],
     items.map((i) => [
       `#${i.id}`,
       i.state === 'running' && i.needsInput ? 'running (chờ bạn)' : i.state,
@@ -475,6 +493,8 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
       i.name,
       i.after.map((n) => `#${n}`).join(' ') || '-',
       i.worktreePath ?? '-',
+      // A short marker only; the full error stays in the note column and in list --json.
+      i.notifyError ? `!${i.notifyAttempts ?? 1}` : '-',
       i.state === 'running' && i.needsInput ? `intec todo ask / reply ${i.id}` : i.error ?? '',
     ]),
   ));
@@ -534,8 +554,24 @@ function todoSend(home: string, flags: Record<string, string | boolean>, args: s
   console.log(`  follow it with: intec todo wait ${result.item.id}`);
 }
 
-function todoRun(home: string): void {
-  const report = runQueue(home, { log: (line) => console.log(line) });
+/** `intec todo notify-test`: proves the notify path works without posting a message. */
+function todoNotifyTest(home: string, flags: Record<string, string | boolean>): void {
+  const thread = optionalFlag(flags, 'thread');
+  if (!thread) throw new Error('usage: intec todo notify-test --thread <chat-thread-id>');
+  const probe = probeNotifyThread(home, thread);
+  console.log(`thread: ${thread}`);
+  console.log(`openmausbot: ${probe.cli ?? '(not found)'}`);
+  console.log(`send-id: ${probe.sendId}`);
+  if (probe.output) console.log(probe.output.split('\n').map((line) => `  ${line}`).join('\n'));
+  if (!probe.ok) {
+    console.log('notify: FAILED — nothing was sent');
+    process.exitCode = 1;
+    return;
+  }
+  console.log('notify: dry-run ok — nothing was sent');
+}
+
+function todoRun(home: string): void {  const report = runQueue(home, { log: (line) => console.log(line) });
   const queue = loadTodos(home);
   for (const id of report.dispatched) {
     const item = queue.items.find((i) => i.id === id);
@@ -640,6 +676,9 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       return;
     case 'run':
       todoRun(home);
+      return;
+    case 'notify-test':
+      todoNotifyTest(home, flags);
       return;
     case 'retry':
     case 'cancel':
