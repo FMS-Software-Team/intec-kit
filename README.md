@@ -372,6 +372,11 @@ manager. Với `--home` khác home thật, lệnh chỉ ghi file và bỏ qua se
 | API | việc |
 |---|---|
 | `GET /api/state` | một snapshot: settings, projects, gợi ý repo Orca, todos + `run`, lỗi Orca/queue |
+| `GET /api/state?fields=…` | chỉ trả các trường được chọn trong `generatedAt, settings, projects, suggestions, todos, brokenRuns, errors, runner`; tên không khớp → `400` kèm danh sách `allowed`; shape mặc định của `/api/state` không đổi |
+| `GET /api/state?view=todos` | `{ generatedAt, todos }` rút gọn: `id, name, projects, state, attention, review.state, notify.error, updatedAt` |
+| `GET /api/todos/<id>.md` | Markdown một todo: trạng thái (kèm lý do cần chú ý), nhánh/worktree, model/effort/agent, mốc tạo–bắt đầu–kết thúc, notify, mail review, handoff trong worktree, lỗi (cắt ≤500 ký tự); `404` khi không có todo |
+| `GET /?format=md` | Markdown bảng todo theo đúng `filter`/`project`/`q`/`sort`/`dir` của trang (không cần JS); `?format=json` trả `{ generatedAt, todos }` rút gọn cùng bộ lọc |
+| `GET /llms.txt` | mô tả endpoint cho agent: Endpoints, Actions, Events, Formats |
 | `GET /api/events` | SSE; chỉ poll `orca agent list` (~5 giây) khi còn client, đẩy snapshot khi đổi |
 | `GET /api/models[?refresh=1]`, `POST /api/models/refresh` | catalogue từ `pi --list-models`, cache 6 giờ |
 | `POST /api/projects` | `{mode:"orca"}` hoặc `{mode:"path"}`: kiểm git repo, `orca repo add` nếu Orca chưa biết, rồi ghi `projects.yaml` |
@@ -379,6 +384,14 @@ manager. Với `--home` khác home thật, lệnh chỉ ghi file và bỏ qua se
 | `POST /api/todos/<id>/approve\|cancel\|retry` | đúng ba thao tác của queue; web **không** tạo todo |
 | `POST /api/todos/<id>/send` | `{text}`: giao thêm việc cho todo `done`/`failed`; server spawn `intec todo send <id> --text-file -` trong tiến trình con (Orca đồng bộ + `--wait-submit` không được chặn dashboard), trả `200 {ok:true}` hoặc `400` kèm output lỗi của con |
 | `POST /api/settings` | `maxParallel` + `defaults`; runner bị khoá ở `pi` |
+
+Cho agent đọc: `/llms.txt` liệt kê cả bốn action `POST /api/todos/<id>/approve|cancel|retry|send`
+(kèm body `{text}` của `send`), schema `GET /api/events` (SSE, event mặc định `message`, mỗi khung
+một snapshot JSON) và các format ở trên. `?fields=` trả `400 { ok:false, error, allowed }` khi không có
+tên nào khớp, để agent biết ngay thay vì nhận `{}`; gửi cả `view=todos` và `fields` thì `view=todos`
+thắng. `/api/todos/<id>.md` là đường ngắn nhất để một agent hiểu
+một todo: đọc xong là biết trạng thái, chỗ worktree, model đang chạy, mail review và handoff đã có.
+Mọi endpoint mới đều nằm sau phiên đăng nhập như cũ và không in secret/cookie.
 
 Giao diện: trang mặc định "Cần bạn xử lý" (agent chờ, todo `done` chờ duyệt, `failed`/`blocked`,
 thiếu báo cáo, nhãn "có thể treo" khi đang chạy mà hoạt động cuối quá 10 phút) và "Đang chạy" bên

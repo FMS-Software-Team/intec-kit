@@ -766,6 +766,204 @@ describe('http surface', () => {
     expect(await llms.text()).toContain('# intec web');
   });
 
+  it('serves one todo as Markdown with review mail, notify state and no secrets', async () => {
+    seedProjects();
+    saveTodos(home, {
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', model: 'litellm/m', effort: 'high' },
+      items: [{
+        id: 7,
+        projects: ['alpha'],
+        agent: 'pi',
+        model: null,
+        effort: null,
+        name: 'job-seven',
+        brief: 'Objective: x',
+        after: [],
+        state: 'failed',
+        createdAt: '2026-11-30T00:00:00.000Z',
+        worktreePath: path.join(home, 'wt', 'job-seven'),
+        worktrees: [],
+        orcaSessionId: null,
+        operationId: null,
+        branch: 'feat/IK-7',
+        error: 'boom',
+        notifyThread: 'thread-7',
+        notifyError: 'send failed',
+        notifyAttempts: 2,
+        lastNotifyAt: '2026-12-03T00:00:00.000Z',
+        review: {
+          state: 'blocked',
+          round: 2,
+          messages: [
+            { at: '2026-12-03T01:00:00.000Z', from: 'reviewer', kind: 'findings', text: 'Thiếu test cho A1.', blocking: 1 },
+            { at: '2026-12-03T02:00:00.000Z', from: 'main', kind: 'answer', text: 'Đã thêm.' },
+          ],
+        },
+      }],
+    });
+    const worktree = path.join(home, 'wt', 'job-seven');
+    fs.mkdirSync(path.join(worktree, 'plans', 'reports'), { recursive: true });
+    fs.writeFileSync(path.join(worktree, 'plans', 'reports', 'handoff-7.md'), '# handoff');
+    const handle = await start();
+
+    const res = await get(handle, '/api/todos/7.md');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('text/markdown');
+    expect(res.headers.get('x-robots-tag')).toBe('noindex');
+    const body = await res.text();
+    expect(body).toContain('# #7 job-seven');
+    expect(body).toContain('- Dự án: alpha');
+    expect(body).toContain('- Trạng thái: failed');
+    expect(body).toContain('- Nhánh: feat/IK-7');
+    expect(body).toContain('## Notify');
+    expect(body).toContain('thread-7');
+    expect(body).toContain('send failed');
+    expect(body).toContain('## Review');
+    expect(body).toContain('blocked · vòng 2');
+    expect(body).toContain('Thiếu test cho A1.');
+    expect(body).toContain('chặn 1');
+    expect(body).toContain('handoff-7.md');
+    expect(body).toContain('boom');
+    expect(body).not.toContain(PASSWORD);
+
+    const missing = await get(handle, '/api/todos/404.md');
+    expect(missing.status).toBe(404);
+    const denied = await fetch(`http://127.0.0.1:${handle.port}/api/todos/7.md`);
+    expect(denied.status).toBe(401);
+  });
+
+  it('lists actions, events and formats in /llms.txt', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start();
+    const body = await (await get(handle, '/llms.txt')).text();
+    expect(body).toContain('# intec web');
+    expect(body).toContain('## Actions');
+    expect(body).toContain('/api/todos/<id>/approve');
+    expect(body).toContain('/api/todos/<id>/send');
+    expect(body).toContain('{ "text": "..." }');
+    expect(body).toContain('## Events');
+    expect(body).toContain('GET /api/events');
+    expect(body).toContain('## Formats');
+    expect(body).toContain('/api/todos/<id>.md');
+    expect(body).toContain('?fields=');
+    expect(body).toContain('?format=md');
+  });
+
+  it('narrows /api/state with fields= and view=todos without changing the default shape', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start();
+
+    const full = await (await get(handle, '/api/state')).json() as any;
+    expect(Object.keys(full).sort()).toEqual(
+      ['generatedAt', 'settings', 'projects', 'suggestions', 'todos', 'brokenRuns', 'errors'].sort(),
+    );
+
+    const fields = await (await get(handle, '/api/state?fields=generatedAt,todos')).json() as any;
+    expect(Object.keys(fields).sort()).toEqual(['generatedAt', 'todos']);
+    expect(fields.todos[0].name).toBe('job-one');
+    expect(fields.todos[0].brief).toBe('Objective: x');
+
+    const runner = await (await get(handle, '/api/state?fields=runner,projects')).json() as any;
+    expect(runner.runner).toBe('pi');
+    expect(runner.projects[0].name).toBe('alpha');
+    expect(Object.keys(runner).sort()).toEqual(['projects', 'runner']);
+
+    const unknown = await get(handle, '/api/state?fields=bogus');
+    expect(unknown.status).toBe(400);
+    const refused = await unknown.json() as any;
+    expect(refused.ok).toBe(false);
+    expect(refused.allowed).toContain('todos');
+    expect(refused.allowed).toContain('runner');
+    const blank = await get(handle, '/api/state?fields=');
+    expect(blank.status).toBe(400);
+
+    const slim = await (await get(handle, '/api/state?view=todos')).json() as any;
+    expect(Object.keys(slim).sort()).toEqual(['generatedAt', 'todos']);
+    expect(Object.keys(slim.todos[0]).sort()).toEqual(
+      ['attention', 'id', 'name', 'notify', 'projects', 'review', 'state', 'updatedAt'].sort(),
+    );
+    expect(slim.todos[0]).toMatchObject({ id: 1, name: 'job-one', state: 'done', attention: 'approve' });
+    expect(slim.todos[0].review).toEqual({ state: 'idle' });
+    expect(slim.todos[0].notify).toEqual({ error: null });
+  });
+
+  it('renders the dashboard page as Markdown and JSON for the current filter', async () => {
+    seedProjects();
+    saveTodos(home, {
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', model: 'litellm/m', effort: 'high' },
+      items: [
+        {
+          id: 1, projects: ['alpha'], agent: 'pi', model: null, effort: null, name: 'job-one',
+          brief: 'Objective: x', after: [], state: 'done', createdAt: '2026-11-30T00:00:00.000Z',
+          worktreePath: null, worktrees: [], orcaSessionId: null, operationId: null, branch: null, error: null,
+        },
+        {
+          id: 2, projects: ['alpha'], agent: 'pi', model: null, effort: null, name: 'job-two',
+          brief: 'Objective: y', after: [], state: 'failed', createdAt: '2026-11-30T01:00:00.000Z',
+          worktreePath: null, worktrees: [], orcaSessionId: null, operationId: null, branch: null, error: 'boom',
+        },
+      ],
+    });
+    const handle = await start();
+
+    const filtered = await get(handle, '/?format=md&filter=problem');
+    expect(filtered.status).toBe(200);
+    expect(filtered.headers.get('content-type')).toContain('text/markdown');
+    const body = await filtered.text();
+    expect(body).toContain('# intec web — todos (problem)');
+    expect(body).toContain('| # | Dự án | Tiêu đề | Trạng thái | Review | Cập nhật |');
+    expect(body).toContain('job-two');
+    expect(body).toContain('filter=problem');
+    expect(body).not.toContain('job-one');
+
+    const all = await (await get(handle, '/?view=todos&format=md')).text();
+    expect(all).toContain('job-one');
+    expect(all).toContain('job-two');
+
+    const searched = await (await get(handle, '/?format=md&q=job-two&sort=id&dir=asc')).text();
+    expect(searched).toContain('job-two');
+    expect(searched).not.toContain('job-one');
+    expect(searched).toContain('sort=id asc');
+
+    const otherProject = await (await get(handle, '/?format=md&project=beta')).text();
+    expect(otherProject).toContain('Không có todo nào khớp bộ lọc này.');
+
+    const json = await (await get(handle, '/?format=json&filter=problem')).json() as any;
+    expect(Object.keys(json).sort()).toEqual(['generatedAt', 'todos']);
+    expect(json.todos.map((todo: any) => todo.id)).toEqual([2]);
+    expect(json.todos[0].attention).toBe('failed');
+  });
+
+  it('escapes table pipes and fences error text so the Markdown stays parseable', async () => {
+    seedProjects();
+    saveTodos(home, {
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', model: 'litellm/m', effort: 'high' },
+      items: [{
+        id: 1, projects: ['alpha'], agent: 'pi', model: null, effort: null, name: 'pipe|name',
+        brief: 'Objective: x', after: [], state: 'failed', createdAt: '2026-11-30T00:00:00.000Z',
+        worktreePath: null, worktrees: [], orcaSessionId: null, operationId: null, branch: null,
+        error: 'bad ``` fence',
+      }],
+    });
+    const handle = await start();
+
+    const page = await (await get(handle, '/?format=md')).text();
+    expect(page).toContain('pipe\\|name');
+    expect(page).toContain('bad ``` fence');
+
+    const md = await (await get(handle, '/api/todos/1.md')).text();
+    expect(md).toContain('````');
+    expect(md).toContain('bad ``` fence');
+  });
+
   it('serves favicon.svg without token on loopback host only', async () => {
     fs.writeFileSync(path.join(webRoot, 'favicon.svg'), '<svg/>');
     const handle = await start();
