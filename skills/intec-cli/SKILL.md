@@ -48,6 +48,10 @@ package (`intec list` in ra nguồn). Ở chế độ package, `new`/`remove` b�
 Flags: `--agent pi,omp,codex,claude` · `--skill a,b` · `--dry-run` · `--force` ·
 `--no-pull` · `--home <dir>` (test với HOME giả) · `--cwd`/`--role`/`--json` (project).
 
+Đọc trạng thái queue cho agent (không cần CLI): dashboard `intec web` phục vụ `/llms.txt` liệt kê
+endpoint + action, `/api/todos/<id>.md` là Markdown một todo, `/api/state?view=todos` là JSON rút gọn,
+và `/?format=md` cho bảng todo theo bộ lọc — tất cả sau cookie phiên đăng nhập.
+
 ## Layout đích (mặc định)
 
 | Harness | skill | agent | rule |

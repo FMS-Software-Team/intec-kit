@@ -4,6 +4,7 @@
  * unit-tested without a DOM and can never drift apart.
  */
 import type { RunState, TodoView } from './types';
+import type { TodoFilter } from './url-state';
 
 /** Why a row asks a person for something. Derived once, reused by statusOf() and counts. */
 export type AttentionReason = 'approve' | 'waiting' | 'failed' | 'blocked' | 'report-missing' | 'stale';
@@ -91,6 +92,25 @@ export function emptyAlias(project: string, projects: { name: string }[]): strin
 }
 
 const BUCKET_RANK: Record<TodoBucket, number> = { problem: 0, approve: 1, running: 2, closed: 3 };
+
+/** Filter, search and sort the rows; the server mirrors this in `src/dashboard/ax.ts`. */
+export function selectTodos(
+  todos: TodoView[],
+  query: { filter?: TodoFilter; project?: string; q?: string; sort?: TodoSort; dir?: SortDir } = {},
+): TodoView[] {
+  const filter = query.filter ?? 'all';
+  const project = (query.project ?? '').trim();
+  const needle = (query.q ?? '').trim().toLowerCase();
+  const rows = todos
+    .filter((todo) => filter === 'all' || bucketOf(todo) === filter)
+    .filter((todo) => !project || todo.projects.includes(project))
+    .filter((todo) => {
+      if (!needle) return true;
+      const hay = `#${todo.id} ${todo.name} ${todo.projects.join(' ')} ${todo.branch ?? ''} ${todo.model ?? ''} ${todo.run?.model ?? ''}`;
+      return hay.toLowerCase().includes(needle);
+    });
+  return sortTodos(rows, query.sort ?? 'id', query.dir ?? 'desc');
+}
 
 function sortValue(todo: TodoView, sort: TodoSort): number {
   if (sort === 'id') return todo.id;
