@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
 import { acquireFileLock } from './flock.js';
@@ -1979,18 +1979,39 @@ export function reviewLockPath(home: string, id: number): string {
 const REVIEW_MAIL_OPEN = '<intec-mail';
 const REVIEW_MAIL_CLOSE = '</intec-mail>';
 
+/**
+ * The block an agent is asked to copy. The nonce stays a literal placeholder here: the prompt is
+ * echoed by the terminal it was typed into, and an echo must never be readable as an answer.
+ */
+const REVIEW_MAIL_SHAPE = `${REVIEW_MAIL_OPEN} nonce="<nonce>" kind="findings" blocking="2">`;
+
+/** The line intec types before each request; terminal reads start after it. */
+function reviewMarker(round: number, nonce: string): string {
+  return `[intec-review vòng ${round} nonce ${nonce}]`;
+}
+
 /** The one shape intec parses out of an agent reply, so a conversation never has to be guessed. */
-const REVIEW_MAIL_PROTOCOL = [
-  'Cách trả lời (bắt buộc): mỗi lượt bạn phải kết thúc bằng đúng MỘT khối mail cho intec, không thêm khối thứ hai:',
-  '',
-  '<intec-mail kind="findings" blocking="2">',
-  'Tóm tắt ≤1000 ký tự: điểm chặn, kèm file/dòng.',
-  '</intec-mail>',
-  '',
-  '- kind="findings": còn điểm phải sửa; blocking là số điểm chặn (0 nếu không còn điểm chặn).',
-  '- kind="verdict": kết luận cuối; nội dung bắt đầu bằng "pass" hoặc "fail".',
-  'Chỉ một khối mỗi lượt, rồi dừng và chờ tin tiếp theo của intec. Không tự sửa file.',
-].join('\n');
+function reviewMailProtocol(nonce: string | undefined): string {
+  return [
+    ...(nonce
+      ? [`Nonce của lượt này là ${nonce}. Mỗi khối mail phải mang nonce="${nonce}" (thay cho <nonce>).`]
+      : []),
+    'Cách trả lời (bắt buộc): mỗi lượt bạn phải kết thúc bằng đúng MỘT khối mail cho intec, không thêm khối thứ hai:',
+    '',
+    REVIEW_MAIL_SHAPE,
+    'Tóm tắt ≤1000 ký tự: điểm chặn, kèm file/dòng.',
+    REVIEW_MAIL_CLOSE,
+    '',
+    '- kind="findings": còn điểm phải sửa; blocking là số điểm chặn (0 nếu không còn điểm chặn).',
+    '- kind="verdict": kết luận cuối; nội dung bắt đầu bằng "pass" hoặc "fail".',
+    'Chỉ một khối mỗi lượt, rồi dừng và chờ tin tiếp theo của intec. Không tự sửa file.',
+  ].join('\n');
+}
+
+/** The instruction line that tells a party which nonce its next block has to carry. */
+function nonceNote(nonce: string): string {
+  return `Nonce của lượt này là ${nonce}: khối trả lời phải mang nonce="${nonce}".`;
+}
 
 const REVIEW_ONLY_NOTE = [
   'Bạn là reviewer thứ hai trong CÙNG worktree với worker. Chế độ chỉ đọc:',
@@ -2000,9 +2021,10 @@ const REVIEW_ONLY_NOTE = [
 ].join('\n');
 
 /** Only the lead lines of the diff are quoted: the reviewer reads the rest itself. */
-export function buildReviewPrompt(item: TodoItem, config: ResolvedReview): string {
+export function buildReviewPrompt(item: TodoItem, config: ResolvedReview, nonce?: string): string {
   return [
     '/ak-cook', '',
+    ...(nonce ? [reviewMarker(1, nonce), ''] : []),
     REVIEW_ONLY_NOTE, '',
     `Review thay đổi của worker cho todo #${item.id} (${item.name}).`,
     `Worktree: ${item.worktreePath ?? '(không có)'}`,
@@ -2015,43 +2037,48 @@ export function buildReviewPrompt(item: TodoItem, config: ResolvedReview): strin
     'Brief gốc:',
     item.brief.trim(),
     '',
-    REVIEW_MAIL_PROTOCOL,
+    reviewMailProtocol(nonce),
   ].join('\n');
 }
 
 /** Asked of the reviewer from round 2 on, and whenever an existing reviewer is reused. */
-export function buildReviewRequest(item: TodoItem, config: ResolvedReview, round: number): string {
+export function buildReviewRequest(item: TodoItem, config: ResolvedReview, round: number, nonce?: string): string {
   return [
+    ...(nonce ? [reviewMarker(round, nonce), nonceNote(nonce)] : []),
     `[review vòng ${round}/${config.rounds}] Kiểm lại worktree ${item.worktreePath ?? ''} (git diff origin/dev...HEAD).`,
     'Trả lời bằng đúng một khối mail như hướng dẫn: findings (kèm blocking) hoặc verdict pass/fail.',
   ].join('\n');
 }
 
 /** Findings forwarded to the worker; the worker answers with one mail block of its own. */
-export function buildWorkerRequest(mail: ParsedMail, round: number, rounds: number): string {
+export function buildWorkerRequest(mail: ParsedMail, round: number, rounds: number, nonce?: string): string {
   const blocking = mail.blocking === undefined ? '' : ` (${mail.blocking} điểm chặn)`;
   return [
+    ...(nonce ? [reviewMarker(round, nonce), nonceNote(nonce)] : []),
     `[review vòng ${round}/${rounds}] Reviewer gửi ${mail.kind}${blocking}:`,
     mail.text,
     '',
     'Sửa ngay trong worktree này nếu cần (không đổi branch, không push), rồi trả lời bằng đúng MỘT khối:',
-    '<intec-mail kind="fix">',
+    `${REVIEW_MAIL_OPEN} nonce="<nonce>" kind="fix">`,
     'Đã sửa gì, hoặc vì sao không cần sửa.',
-    '</intec-mail>',
+    REVIEW_MAIL_CLOSE,
     'Nếu không phải sửa gì, dùng kind="answer" thay cho kind="fix".',
   ].join('\n');
 }
 
 /** The worker's confirmation after the reviewer passed. */
-export function buildWorkerAck(mail: ParsedMail): string {
+export function buildWorkerAck(mail: ParsedMail, nonce?: string, round?: number): string {
+  const head = nonce ? [nonceNote(nonce)] : [];
+  if (nonce && round) head.unshift(reviewMarker(round, nonce));
   return [
+    ...head,
     '[review kết luận] Reviewer đã verdict pass:',
     mail.text,
     '',
     'Xác nhận bằng đúng MỘT khối:',
-    '<intec-mail kind="answer">',
+    `${REVIEW_MAIL_OPEN} nonce="<nonce>" kind="answer">`,
     'Đồng ý với kết luận, không còn việc phải làm.',
-    '</intec-mail>',
+    REVIEW_MAIL_CLOSE,
   ].join('\n');
 }
 
@@ -2061,11 +2088,17 @@ export interface ParsedMail {
   blocking?: number;
 }
 
+export interface ParseMailOptions {
+  /** Accept only blocks carrying exactly this nonce; the live review passes its round nonce. */
+  nonce?: string;
+}
+
 /**
  * Every mail block in the text, in order. A terminal repaints, so the same block can appear
- * more than once; callers take the last one.
+ * more than once; callers take the last one. Without options every well-formed block matches,
+ * which keeps mail already stored in the queue readable.
  */
-export function parseMailBlocks(text: string): ParsedMail[] {
+export function parseMailBlocks(text: string, options: ParseMailOptions = {}): ParsedMail[] {
   const out: ParsedMail[] = [];
   let from = 0;
   for (;;) {
@@ -2078,6 +2111,7 @@ export function parseMailBlocks(text: string): ParsedMail[] {
     const attrs = text.slice(open + REVIEW_MAIL_OPEN.length, attrsEnd);
     const body = text.slice(attrsEnd + 1, close).trim().slice(0, REVIEW_TEXT_MAX);
     from = close + REVIEW_MAIL_CLOSE.length;
+    if (options.nonce !== undefined && /nonce\s*=\s*"([^"]*)"/.exec(attrs)?.[1] !== options.nonce) continue;
     const kind = /kind\s*=\s*"([a-z]+)"/.exec(attrs)?.[1] as TodoMailKind | undefined;
     if (!kind || !TODO_MAIL_KINDS.includes(kind) || !body) continue;
     const blocking = Number(/blocking\s*=\s*"(\d+)"/.exec(attrs)?.[1] ?? Number.NaN);
@@ -2107,19 +2141,50 @@ interface MailRead {
   cursor: number | null;
 }
 
+/**
+ * One Orca read that may exit non-zero on purpose: Orca answers `agent_no_transcript` with JSON on
+ * stdout and status 1, so a throwing run must still hand back what it printed.
+ */
+function runTolerant(cmd: string, args: string[], run: OrcaRun): { status: number; stdout: string } {
+  try {
+    return { status: 0, stdout: run(cmd, args) };
+  } catch (e) {
+    const captured = (e as { stdout?: unknown }).stdout;
+    const stdout = typeof captured === 'string' && captured.trim() ? captured : errorText(e);
+    const status = Number((e as { status?: unknown }).status);
+    return { status: Number.isInteger(status) ? status : 1, stdout };
+  }
+}
+
+/** Orca's JSON, even when a wrapper prepended its own line to it. */
+function parseOrcaJson(out: string, where: string): Record<string, unknown> {
+  const raw = out.trim();
+  const candidates = [raw, raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      return asRecord(JSON.parse(candidate), where);
+    } catch {
+      // try the slice around the first and last brace
+    }
+  }
+  throw new Error(`${where} is not JSON: ${shorten(raw.replace(/\s+/g, ' '), 200)}`);
+}
+
 /** `orca agent read`; null when Orca has no transcript for this agent (pi today). */
 function readTranscriptMail(sessionId: string, cmd: string, run: OrcaRun): MailRead | null {
-  let out: string;
+  const out = runTolerant(cmd, ['agent', 'read', sessionId, '--limit', String(REVIEW_TRANSCRIPT_LIMIT), '--json'], run);
+  let parsed: Record<string, unknown>;
   try {
-    out = run(cmd, ['agent', 'read', sessionId, '--limit', String(REVIEW_TRANSCRIPT_LIMIT), '--json']);
+    parsed = parseOrcaJson(out.stdout, 'orca agent read output');
   } catch (e) {
-    throw new Error(`cannot read agent ${sessionId} with "${cmd} agent read": ${errorText(e)}`);
+    throw new Error(`cannot read agent ${sessionId} with "${cmd} agent read" (exit ${out.status}): ${errorText(e)}`);
   }
-  const parsed = asRecord(JSON.parse(out), 'orca agent read output');
   if (parsed.ok === false) {
     const code = obj(parsed.error).code;
     if (code === 'agent_no_transcript') return null;
-    throw new Error(`cannot read agent ${sessionId}: ${errorMessageOf(parsed)}`);
+    const label = typeof code === 'string' && code ? ` (${code})` : '';
+    throw new Error(`cannot read agent ${sessionId}: ${errorMessageOf(parsed)}${label}`);
   }
   const result = obj(parsed.result);
   const entries = Array.isArray(result.entries) ? result.entries : [];
@@ -2170,6 +2235,24 @@ interface ReviewTurn {
   timeoutMs: number;
   sleep: (ms: number) => void;
   now: () => number;
+  /** Nonce of this review run: only a block carrying it counts as an answer. */
+  nonce: string;
+}
+
+/** Terminal text is the screen, so everything before the request intec typed is echo, not reply. */
+function afterMarker(text: string, marker: string): string {
+  const at = text.lastIndexOf(marker);
+  if (at < 0) return text;
+  const lineEnd = text.indexOf('\n', at);
+  return lineEnd < 0 ? '' : text.slice(lineEnd + 1);
+}
+
+/**
+ * The mail of one round: only a block carrying this run's nonce counts, so a repainted or
+ * partially scrolled prompt can never pass for an answer.
+ */
+function roundMail(text: string, nonce: string): ParsedMail[] {
+  return parseMailBlocks(text, { nonce });
 }
 
 /** Polls one agent until it prints a mail block, ignoring a transcript turn that is still working. */
@@ -2180,12 +2263,15 @@ function awaitReviewMail(
   turn: ReviewTurn,
   cmd: string,
   run: OrcaRun,
+  round: number,
 ): ParsedMail {
+  const marker = reviewMarker(round, turn.nonce);
   const deadline = turn.now() + turn.timeoutMs;
   for (;;) {
     const read = readReviewMail(target, cmd, run);
     target.cursor = read.cursor;
-    const blocks = parseMailBlocks(read.text);
+    const body = read.via === 'terminal' ? afterMarker(read.text, marker) : read.text;
+    const blocks = roundMail(body, turn.nonce);
     const busy = read.via === 'transcript' && read.state === 'working';
     if (!busy) {
       const fresh = read.via === 'transcript' ? blocks.slice(target.seen) : blocks;
@@ -2193,7 +2279,10 @@ function awaitReviewMail(
       if (fresh.length) return fresh[fresh.length - 1];
     }
     if (turn.now() >= deadline) {
-      throw new Error(`${who} of todo #${item.id} sent no review mail block within ${Math.round(turn.timeoutMs / 1000)}s`);
+      throw new Error(
+        `${who} of todo #${item.id} sent no review mail block with nonce ${turn.nonce} within`
+        + ` ${Math.round(turn.timeoutMs / 1000)}s (terminal ${target.terminal ?? 'none'}, round ${round})`,
+      );
     }
     turn.sleep(turn.pollMs);
   }
@@ -2289,7 +2378,7 @@ function assertReviewable(item: TodoItem): void {
 }
 
 /** One launch for the whole conversation: same worktree, terminal surface, read-only brief. */
-function launchReviewer(item: TodoItem, config: ResolvedReview, cmd: string, run: OrcaRun): WorktreeLaunch {
+function launchReviewer(item: TodoItem, config: ResolvedReview, cmd: string, run: OrcaRun, nonce: string): WorktreeLaunch {
   const args = [
     'agent', 'launch',
     '--agent', config.agent,
@@ -2298,7 +2387,7 @@ function launchReviewer(item: TodoItem, config: ResolvedReview, cmd: string, run
     '--model', config.model ?? '',
   ];
   if (config.effort) args.push('--effort', config.effort);
-  args.push('--prompt', buildReviewPrompt(item, config), '--json');
+  args.push('--prompt', buildReviewPrompt(item, config, nonce), '--json');
   const launched = launchWithReplay({ cmd, run }, args, 'agent launch');
   requireDelivered(launched, 'Orca started the reviewer but the review brief');
   if (!launched.agentHandle) {
@@ -2307,16 +2396,12 @@ function launchReviewer(item: TodoItem, config: ResolvedReview, cmd: string, run
   return launched;
 }
 
-export interface ReviewOptions extends RunOptions {
-  /** Pause between reads (default REVIEW_POLL_MS). */
-  pollMs?: number;
-  /** How long one agent reply may take (default REVIEW_TURN_TIMEOUT_MS). */
-  timeoutMs?: number;
-  /** Test seam: replace the blocking wait between reads. */
-  sleep?: (ms: number) => void;
-}
-
 export interface ReviewOptions extends RunOptions {}
+
+/** One nonce per review run; the marker typed before each request carries it too. */
+function reviewNonce(): string {
+  return randomBytes(8).toString('hex');
+}
 
 /**
  * Runs one review conversation for a done todo: the reviewer is launched once, then the two
@@ -2334,6 +2419,7 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
     timeoutMs: Math.max(1, options.reviewTimeoutMs ?? REVIEW_TURN_TIMEOUT_MS),
     sleep: options.reviewSleep ?? sleepSync,
     now,
+    nonce: reviewNonce(),
   };
   const release = acquireFileLock(reviewLockPath(home, id), {
     label: `intec todo review #${id}`,
@@ -2380,7 +2466,7 @@ function runReview(
   if (reuse) {
     reviewer = { sessionId: storedSession, terminal: storedReviewer, cursor: null, seen: 0 };
   } else {
-    const launched = launchReviewer(item, config, cmd, run);
+    const launched = launchReviewer(item, config, cmd, run, turn.nonce);
     reviewer = { sessionId: launched.orcaSessionId, terminal: launched.agentHandle, cursor: null, seen: 0 };
     patchReview(home, item.id, {
       reviewerTerminal: launched.agentHandle ?? undefined,
@@ -2395,20 +2481,21 @@ function runReview(
   const mainTerminal_ = main.terminal;
 
   let answered = false;
-  let firstTurn = true;
+  // A reused reviewer must be told this run's nonce before its first answer counts.
+  let needRequest = reuse;
   for (let round = 1; round <= config.rounds; round++) {
     patchReview(home, item.id, { state: 'running', round });
-    if (!firstTurn) {
-      typeInto(item, reviewerTerminal, buildReviewRequest(item, config, round), cmd, run, 'the review request');
+    if (needRequest) {
+      typeInto(item, reviewerTerminal, buildReviewRequest(item, config, round, turn.nonce), cmd, run, 'the review request');
     }
-    firstTurn = false;
-    const reply = awaitReviewMail(item, reviewer, 'reviewer', turn, cmd, run);
+    needRequest = true;
+    const reply = awaitReviewMail(item, reviewer, 'reviewer', turn, cmd, run, round);
     appendReviewMail(home, item.id, { at: at(), from: 'reviewer', ...reply }, round);
 
     if (verdictPassed(reply)) {
       if (!answered) {
-        typeInto(item, mainTerminal_, buildWorkerAck(reply), cmd, run, 'the review verdict');
-        const ack = awaitReviewMail(item, main, 'worker (main)', turn, cmd, run);
+        typeInto(item, mainTerminal_, buildWorkerAck(reply, turn.nonce, round), cmd, run, 'the review verdict');
+        const ack = awaitReviewMail(item, main, 'worker (main)', turn, cmd, run, round);
         appendReviewMail(home, item.id, { at: at(), from: 'main', ...ack }, round);
         answered = ack.kind === 'answer';
       }
@@ -2419,8 +2506,8 @@ function runReview(
       continue;
     }
 
-    typeInto(item, mainTerminal_, buildWorkerRequest(reply, round, config.rounds), cmd, run, 'the review findings');
-    const fix = awaitReviewMail(item, main, 'worker (main)', turn, cmd, run);
+    typeInto(item, mainTerminal_, buildWorkerRequest(reply, round, config.rounds, turn.nonce), cmd, run, 'the review findings');
+    const fix = awaitReviewMail(item, main, 'worker (main)', turn, cmd, run, round);
     appendReviewMail(home, item.id, { at: at(), from: 'main', ...fix }, round);
     if (fix.kind === 'answer') answered = true;
   }
