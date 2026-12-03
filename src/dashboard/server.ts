@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   ALLOWED_RUNNERS, approveTodo, cancelTodo, findAgent, listAgents, loadTodos, normalizeOptional,
-  retryTodo, updateQueueSettings, type AgentRow, type TodoItem, type TodoQueue,
+  retryTodo, updateQueueSettings, type AgentRow, type ReviewConfig, type TodoDefaults, type TodoItem, type TodoQueue,
 } from '../todos.js';
 import {
   listOrcaRepos, loadRegistry, orcaCommand, type OrcaRepo, type OrcaRun,
@@ -168,19 +168,36 @@ export function authorize(input: AuthorizeInput): AuthorizeResult {
 }
 
 /** Only the fields the browser actually sent are patched, so a partial save keeps the rest. */
-export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?: Partial<{ agent: string; model: string | null; effort: string | null }> } {
-  const patch: { maxParallel?: number; defaults?: Partial<{ agent: string; model: string | null; effort: string | null }> } = {};
+export type DefaultsPatch = Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort'>> & {
+  /** `null` removes the review block from the queue defaults. */
+  review?: ReviewConfig | null;
+};
+
+export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?: DefaultsPatch } {
+  const patch: { maxParallel?: number; defaults?: DefaultsPatch } = {};
   if (typeof body.maxParallel === 'number') patch.maxParallel = body.maxParallel;
   const raw = body.defaults;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return patch;
   const defaults = raw as Record<string, unknown>;
-  const next: Partial<{ agent: string; model: string | null; effort: string | null }> = {};
+  const next: DefaultsPatch = {};
   if (typeof defaults.agent === 'string') next.agent = defaults.agent;
   if (defaults.model === null || typeof defaults.model === 'string') {
     next.model = normalizeOptional(defaults.model);
   }
   if (defaults.effort === null || typeof defaults.effort === 'string') {
     next.effort = normalizeOptional(defaults.effort);
+  }
+  if (defaults.review === null) {
+    next.review = null;
+  } else if (defaults.review && typeof defaults.review === 'object' && !Array.isArray(defaults.review)) {
+    const review = defaults.review as Record<string, unknown>;
+    const reviewPatch: ReviewConfig = {};
+    if (typeof review.enabled === 'boolean') reviewPatch.enabled = review.enabled;
+    if (typeof review.rounds === 'number') reviewPatch.rounds = review.rounds;
+    if (typeof review.agent === 'string') reviewPatch.agent = review.agent;
+    if (review.model === null || typeof review.model === 'string') reviewPatch.model = normalizeOptional(review.model);
+    if (review.effort === null || typeof review.effort === 'string') reviewPatch.effort = normalizeOptional(review.effort);
+    next.review = reviewPatch;
   }
   patch.defaults = next;
   return patch;
@@ -189,6 +206,10 @@ export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?
 export function renderStateMarkdown(snap: Snapshot): string {
   const defaultModel = snap.settings.defaults.model ?? 'CHƯA CẤU HÌNH (chặn chạy agent)';
   const defaultEffort = snap.settings.defaults.effort ?? 'mặc định';
+  const review = snap.settings.defaults.review;
+  const reviewLine = review?.enabled
+    ? `on (${review.rounds ?? 4} rounds, agent ${review.agent ?? snap.settings.defaults.agent})`
+    : 'off';
   const lines = [
     '# intec web snapshot',
     '',
@@ -196,6 +217,7 @@ export function renderStateMarkdown(snap: Snapshot): string {
     `- Runner: ${snap.settings.runner}`,
     `- Default model: ${defaultModel}`,
     `- Default effort: ${defaultEffort}`,
+    `- Review: ${reviewLine}`,
     `- Max parallel: ${snap.settings.maxParallel}`,
     `- Projects: ${snap.projects.length}`,
     `- Todos: ${snap.todos.length}`,
@@ -245,7 +267,7 @@ export function renderLlmsTxt(snap: Snapshot): string {
 
 export interface SettingsSnapshot {
   maxParallel: number;
-  defaults: { agent: string; model: string | null; effort: string | null };
+  defaults: { agent: string; model: string | null; effort: string | null; review?: ReviewConfig };
   runner: string;
   allowedRunners: readonly string[];
 }

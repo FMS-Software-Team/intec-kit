@@ -22,22 +22,39 @@ const EFFORTS = [
 
 type Effort = (typeof EFFORTS)[number]['value'];
 
+const REVIEW_ROUNDS_MIN = 1;
+const REVIEW_ROUNDS_MAX = 10;
+const REVIEW_ROUNDS_DEFAULT = 4;
+
 export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSaved: () => Promise<void> | void }) {
   const toast = useToast();
   const savedModel = snapshot.settings.defaults.model ?? null;
   const savedEffort = ((snapshot.settings.defaults.effort as Effort) ?? '');
   const savedParallel = String(snapshot.settings.maxParallel);
+  const savedReview = snapshot.settings.defaults.review ?? {};
+  const savedReviewEnabled = savedReview.enabled === true;
+  const savedReviewRounds = String(savedReview.rounds ?? REVIEW_ROUNDS_DEFAULT);
+  const savedReviewAgent = savedReview.agent ?? '';
+  const savedReviewModel = savedReview.model ?? null;
+  const savedReviewEffort = ((savedReview.effort as Effort) ?? '');
 
   const [maxParallel, setMaxParallel] = useState(savedParallel);
   const [model, setModel] = useState<string | null>(savedModel);
   const [effort, setEffort] = useState<Effort>(savedEffort);
+  const [reviewEnabled, setReviewEnabled] = useState(savedReviewEnabled);
+  const [reviewRounds, setReviewRounds] = useState(savedReviewRounds);
+  const [reviewAgent, setReviewAgent] = useState(savedReviewAgent);
+  const [reviewModel, setReviewModel] = useState<string | null>(savedReviewModel);
+  const [reviewEffort, setReviewEffort] = useState<Effort>(savedReviewEffort);
   const [catalogue, setCatalogue] = useState<ModelCache | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
 
-  const isDirty = model !== savedModel || effort !== savedEffort || maxParallel !== savedParallel;
+  const isDirty = model !== savedModel || effort !== savedEffort || maxParallel !== savedParallel
+    || reviewEnabled !== savedReviewEnabled || reviewRounds !== savedReviewRounds
+    || reviewAgent !== savedReviewAgent || reviewModel !== savedReviewModel || reviewEffort !== savedReviewEffort;
 
   // Sync incoming SSE updates only when there are no unsaved edits in the form.
   useEffect(() => {
@@ -45,7 +62,15 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     setMaxParallel(savedParallel);
     setModel(savedModel);
     setEffort(savedEffort);
-  }, [isDirty, savedParallel, savedModel, savedEffort]);
+    setReviewEnabled(savedReviewEnabled);
+    setReviewRounds(savedReviewRounds);
+    setReviewAgent(savedReviewAgent);
+    setReviewModel(savedReviewModel);
+    setReviewEffort(savedReviewEffort);
+  }, [
+    isDirty, savedParallel, savedModel, savedEffort, savedReviewEnabled, savedReviewRounds,
+    savedReviewAgent, savedReviewModel, savedReviewEffort,
+  ]);
 
   useEffect(() => {
     let alive = true;
@@ -90,9 +115,23 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
       if (!Number.isInteger(parallel) || parallel < 1) {
         throw new Error('Số agent chạy song song phải là số nguyên dương');
       }
+      const rounds = Number(reviewRounds);
+      if (!Number.isInteger(rounds) || rounds < REVIEW_ROUNDS_MIN || rounds > REVIEW_ROUNDS_MAX) {
+        throw new Error(`Số vòng review phải là số nguyên ${REVIEW_ROUNDS_MIN}..${REVIEW_ROUNDS_MAX}`);
+      }
       await api.saveSettings({
         maxParallel: parallel,
-        defaults: { model: model ?? null, effort: effort === '' ? null : effort },
+        defaults: {
+          model: model ?? null,
+          effort: effort === '' ? null : effort,
+          review: {
+            enabled: reviewEnabled,
+            rounds,
+            agent: reviewAgent.trim() || undefined,
+            model: reviewModel ?? null,
+            effort: reviewEffort === '' ? null : reviewEffort,
+          },
+        },
       });
       await onSaved();
       setSavedNotice(true);
@@ -108,8 +147,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     } finally {
       setBusy(false);
     }
-  }, [effort, maxParallel, model, onSaved, toast]);
-
+  }, [effort, maxParallel, model, onSaved, reviewAgent, reviewEffort, reviewEnabled, reviewModel, reviewRounds, toast]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's' && isDirty && !busy) {
@@ -125,6 +163,11 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     setMaxParallel(savedParallel);
     setModel(savedModel);
     setEffort(savedEffort);
+    setReviewEnabled(savedReviewEnabled);
+    setReviewRounds(savedReviewRounds);
+    setReviewAgent(savedReviewAgent);
+    setReviewModel(savedReviewModel);
+    setReviewEffort(savedReviewEffort);
     setError(null);
   }
 
@@ -231,6 +274,84 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
             <p className="mt-1.5 text-[11px] text-ink-faint">
               Pi map effort sang <code className="font-mono">--thinking</code> khi khởi chạy worktree.
             </p>
+          </div>
+
+          <div className="space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-ink">Review sau khi worker xong</span>
+              <Segmented
+                ariaLabel="Bật review hai phiên"
+                value={reviewEnabled ? 'on' : 'off'}
+                options={[
+                  { value: 'off', label: 'Tắt' },
+                  { value: 'on', label: 'Bật' },
+                ]}
+                onChange={(value) => setReviewEnabled(value === 'on')}
+              />
+            </div>
+            <p className="text-[11px] text-ink-faint">
+              Bật: mỗi todo xong được một reviewer thứ hai trong cùng worktree đọc lại diff và trao đổi mail với worker tới khi
+              cả hai chốt. Xem kết quả ở drawer của todo hoặc <code className="font-mono">intec todo show &lt;id&gt;</code>.
+            </p>
+
+            <div>
+              <label htmlFor="review-rounds" className="mb-1.5 block text-xs font-medium text-ink">
+                Số vòng tối đa
+              </label>
+              <Input
+                id="review-rounds"
+                type="number"
+                min={REVIEW_ROUNDS_MIN}
+                max={REVIEW_ROUNDS_MAX}
+                value={reviewRounds}
+                onChange={(event) => setReviewRounds(event.target.value)}
+                className="w-20 text-center font-mono num"
+              />
+              <p className="mt-1.5 text-[11px] text-ink-faint">
+                {REVIEW_ROUNDS_MIN}–{REVIEW_ROUNDS_MAX}; chạm trần thì review dừng ở <code className="font-mono">blocked</code> để người xem.
+              </p>
+            </div>
+
+            <div>
+              <label htmlFor="review-agent" className="mb-1.5 block text-xs font-medium text-ink">
+                Agent review
+              </label>
+              <Input
+                id="review-agent"
+                value={reviewAgent}
+                onChange={(event) => setReviewAgent(event.target.value)}
+                placeholder="pi (mặc định theo agent của todo)"
+                className="font-mono"
+              />
+            </div>
+
+            <div>
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="review-model-combobox" className="text-xs font-medium text-ink">
+                  Model review
+                </label>
+                <span className="text-[11px] text-ink-faint">Trống: dùng model của todo</span>
+              </div>
+              <Combobox
+                id="review-model-combobox"
+                value={reviewModel}
+                options={options}
+                onChange={setReviewModel}
+                loading={loadingModels}
+                placeholder="Chọn model cho reviewer"
+                clearLabel="Dùng model của todo"
+              />
+            </div>
+
+            <div>
+              <span className="mb-1.5 block text-xs font-medium text-ink">Effort review</span>
+              <Segmented
+                ariaLabel="Mức suy luận của reviewer"
+                value={reviewEffort}
+                options={EFFORTS.map((option) => ({ value: option.value, label: option.label }))}
+                onChange={setReviewEffort}
+              />
+            </div>
           </div>
 
           <div>

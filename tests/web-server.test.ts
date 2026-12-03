@@ -688,6 +688,40 @@ describe('http surface', () => {
     expect(badRunner.status).toBe(400);
   });
 
+  it('saves the review defaults and rejects a round count outside 1..10', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start();
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const saved = await get(handle, '/api/settings', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        defaults: { review: { enabled: true, rounds: 3, agent: 'pi', model: '  litellm/reviewer  ', effort: 'high' } },
+      }),
+    });
+    expect(saved.status).toBe(200);
+    expect(loadTodos(home).defaults?.review).toEqual({
+      enabled: true, rounds: 3, agent: 'pi', model: 'litellm/reviewer', effort: 'high',
+    });
+
+    const bad = await get(handle, '/api/settings', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ defaults: { review: { rounds: 11 } } }),
+    });
+    expect(bad.status).toBe(400);
+    expect(loadTodos(home).defaults?.review?.rounds).toBe(3);
+
+    const cleared = await get(handle, '/api/settings', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ defaults: { review: null } }),
+    });
+    expect(cleared.status).toBe(200);
+    expect(loadTodos(home).defaults?.review).toBeUndefined();
+  });
+
   it('serves /api/state.md, /index.md and /llms.txt with token and noindex', async () => {
     seedProjects();
     seedQueue();
