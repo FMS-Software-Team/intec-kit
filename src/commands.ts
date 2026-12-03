@@ -18,10 +18,11 @@ import {
 import { expandHome, globalPrefix } from './paths.js';
 import {
   addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile, requireTodo,
-  replyTodo, retryTodo, reviewTodo, runQueue, sendTodo, todosNeedingInput, todosPath, todoShowLines, unblockTodo,
-  updateQueueSettings, verifyConfigOf, verifyTodo, waitForTodos, REVIEW_DEFAULT_ROUNDS, REVIEW_MAX_ROUNDS,
-  REVIEW_MAX_TURN_TIMEOUT_S, REVIEW_MIN_ROUNDS, REVIEW_MIN_TURN_TIMEOUT_S,
-  WAIT_SUCCESS_STATES, type ReviewConfig, type TodoDefaults, type TodoItem, type WaitOutcome,
+  replyTodo, resolveTimer, retryTodo, reviewTodo, runQueue, sendTodo, todosNeedingInput, todosPath, todoShowLines,
+  unblockTodo, updateQueueSettings, verifyConfigOf, verifyTodo, waitForTodos, REVIEW_DEFAULT_ROUNDS,
+  REVIEW_MAX_ROUNDS, REVIEW_MAX_TURN_TIMEOUT_S, REVIEW_MIN_ROUNDS, REVIEW_MIN_TURN_TIMEOUT_S,
+  TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
+  WAIT_SUCCESS_STATES, type ReviewConfig, type TimerPatch, type TodoDefaults, type TodoItem, type WaitOutcome,
 } from './todos.js';
 import {
   QA_LABEL, applyReap, capacityOf, diskGate, execDocker, listStackContainers, pickVerifySlot, planReap,
@@ -410,6 +411,9 @@ commands:
                         reports done/failed/questions to each --notify-thread, one
                         message per thread; after defaults.notify.maxAttempts failures
                         (1..10, default 3) the event is marked notifyGaveUp and not retried
+  timer show            print the dispatch schedule: seconds between passes and the run window
+  timer set             change it: [--interval <${TIMER_INTERVAL_MIN}-${TIMER_INTERVAL_MAX}>] [--window <HH:MM-HH:MM>|off]
+                        (off or an empty window means 24/7; the next pass picks it up)
   notify-test           check the notify setup without sending: --thread <id> runs
                         openmausbot send --dry-run and prints the CLI and send id
   retry <id>            requeue a failed todo
@@ -812,6 +816,38 @@ function todoRun(home: string): void {  const report = runQueue(home, { log: (li
   console.log(`slots: ${report.active}/${report.maxParallel}`);
 }
 
+/** `intec todo timer`: the dispatch schedule the `intec web` runner reads on every pass. */
+function todoTimer(home: string, flags: Record<string, string | boolean>, args: string[]): void {
+  const usage = `usage: intec todo timer <show|set>
+  show                  print the dispatch schedule
+  set                   [--interval <${TIMER_INTERVAL_MIN}-${TIMER_INTERVAL_MAX}>] [--window <HH:MM-HH:MM>|off]`;
+  const [action] = args;
+  if (action === 'show') {
+    const timer = resolveTimer(loadTodos(home).timer);
+    console.log(`file: ${todosPath(home)}`);
+    console.log(`interval: ${timer.intervalSeconds}s`);
+    console.log(`window: ${timer.window ?? '24/7'}`);
+    return;
+  }
+  if (action !== 'set') throw new Error(usage);
+  const rawInterval = optionalFlag(flags, 'interval');
+  const rawWindow = optionalFlag(flags, 'window');
+  if (rawInterval === null && rawWindow === null) throw new Error(usage);
+  const patch: TimerPatch = {};
+  if (rawInterval !== null) {
+    const intervalSeconds = Number(rawInterval);
+    if (!Number.isInteger(intervalSeconds)
+      || intervalSeconds < TIMER_INTERVAL_MIN || intervalSeconds > TIMER_INTERVAL_MAX) {
+      throw new Error(`--interval must be an integer between ${TIMER_INTERVAL_MIN} and ${TIMER_INTERVAL_MAX} seconds, got "${rawInterval}"`);
+    }
+    patch.intervalSeconds = intervalSeconds;
+  }
+  // `off` is the only way to pass an empty value, since an empty flag is a parse error.
+  if (rawWindow !== null) patch.window = rawWindow.toLowerCase() === 'off' ? null : rawWindow;
+  const timer = resolveTimer(updateQueueSettings(home, { timer: patch }).timer);
+  console.log(`timer saved: interval ${timer.intervalSeconds}s, window ${timer.window ?? '24/7'}`);
+}
+
 function todoStateChange(home: string, sub: string, arg: string | undefined): void {
   const id = parseTodoId(arg, `usage: intec todo ${sub} <id>`);
   let item: TodoItem;
@@ -907,6 +943,9 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       return;
     case 'run':
       todoRun(home);
+      return;
+    case 'timer':
+      todoTimer(home, flags, positional.slice(1));
       return;
     case 'notify-test':
       todoNotifyTest(home, flags);

@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   ALLOWED_RUNNERS, approveTodo, cancelTodo, findAgent, listAgents, loadTodos, normalizeOptional,
-  retryTodo, updateQueueSettings, type AgentRow, type ReviewConfig, type TodoDefaults, type TodoItem, type TodoQueue,
+  resolveTimer, retryTodo, updateQueueSettings, TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
+  type AgentRow, type ReviewConfig, type TimerPatch, type TodoDefaults, type TodoItem, type TodoQueue,
 } from '../todos.js';
 import {
   listOrcaRepos, loadRegistry, orcaCommand, type OrcaRepo, type OrcaRun,
@@ -177,9 +178,12 @@ export type DefaultsPatch = Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effo
   review?: ReviewConfig | null;
 };
 
-export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?: DefaultsPatch } {
-  const patch: { maxParallel?: number; defaults?: DefaultsPatch } = {};
+export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?: DefaultsPatch; timer?: TimerPatch | null } {
+  const patch: { maxParallel?: number; defaults?: DefaultsPatch; timer?: TimerPatch | null } = {};
   if (typeof body.maxParallel === 'number') patch.maxParallel = body.maxParallel;
+  // Absent stays absent: an unrelated save must not clear a schedule the caller never named.
+  const timer = timerPatch(body.timer);
+  if (timer !== undefined) patch.timer = timer;
   const raw = body.defaults;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return patch;
   const defaults = raw as Record<string, unknown>;
@@ -207,6 +211,34 @@ export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?
     next.review = reviewPatch;
   }
   patch.defaults = next;
+  return patch;
+}
+
+/**
+ * The browser sends only the fields it edits; `timer: null` removes the block and
+ * `timer.intervalSeconds: null` clears that one field. Range and shape are validated by
+ * `updateQueueSettings`, which owns the messages the CLI prints too.
+ */
+function timerPatch(raw: unknown): TimerPatch | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('timer must be an object or null');
+  const timer = raw as Record<string, unknown>;
+  const patch: TimerPatch = {};
+  if ('intervalSeconds' in timer) {
+    const value = timer.intervalSeconds;
+    if (value !== null && typeof value !== 'number') {
+      throw new Error(`timer.intervalSeconds must be an integer between ${TIMER_INTERVAL_MIN} and ${TIMER_INTERVAL_MAX} seconds`);
+    }
+    patch.intervalSeconds = value;
+  }
+  if ('window' in timer) {
+    const value = timer.window;
+    if (value !== null && typeof value !== 'string') {
+      throw new Error('timer.window must be "HH:MM-HH:MM" (for example "08:00-18:00")');
+    }
+    patch.window = value;
+  }
   return patch;
 }
 
@@ -332,6 +364,8 @@ export interface SettingsSnapshot {
     notifyThread?: string | null;
     review?: ReviewConfig;
   };
+  /** Effective dispatch schedule: seconds between passes, and the window (`null` = 24/7). */
+  timer: { intervalSeconds: number; window: string | null };
   runner: string;
   allowedRunners: readonly string[];
 }
@@ -378,8 +412,8 @@ export interface ServerOptions {
   hostname?: string;
   loginLimiter?: LoginLimiter;
   /**
-   * The queue dispatcher that runs beside the server (`intec todo run` every 90s).
-   * Absent keeps the server HTTP-only; `intec web` always passes settings.
+   * The queue dispatcher that runs beside the server (`intec todo run` every 90s, or the
+   * queue's own `timer`). Absent keeps the server HTTP-only; `intec web` always passes settings.
    */
   todoRunner?: TodoRunnerSettings | false;
   /** Test seam for the `intec todo send` child; absent spawns the real CLI. */
@@ -491,6 +525,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     const settings: SettingsSnapshot = {
       maxParallel: queue?.maxParallel ?? 2,
       defaults: queue?.defaults ?? { agent: 'pi', model: null, effort: null },
+      timer: resolveTimer(queue?.timer),
       runner: 'pi',
       allowedRunners: ALLOWED_RUNNERS,
     };

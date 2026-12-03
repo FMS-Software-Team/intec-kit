@@ -8,8 +8,8 @@ import { registryPath, type OrcaRun } from '../src/projects.js';
 import { parseArgs } from '../src/args.js';
 import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
-  findAgent, isEligible, listAgents, loadTodos, MISSING_MODEL_ERROR, notificationSendId,
-  parseWorktreeCreate, pendingNotifications, SEND_ID_PATTERN, todosPath,
+  findAgent, isEligible, isWithinWindow, listAgents, loadTodos, MISSING_MODEL_ERROR, notificationSendId,
+  parseWorktreeCreate, pendingNotifications, resolveTimer, SEND_ID_PATTERN, todosPath,
   reconcileQueue, retryLaunchId, retryTodo, runQueue, saveTodos, unblockTodo, resolveNotifyMaxAttempts,
   findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE,
   updateQueueSettings, waitForTodos, SEND_GRACE_MS, parseMailBlocks, buildReviewPrompt, resolveReview, resolveTurnTimeoutSeconds, reviewTodo, todoShowLines,
@@ -2757,3 +2757,139 @@ function reviewOrcaPass(options: {
   };
   return { run, launches };
 }
+
+describe('timetable', () => {
+  const readYaml = (): Record<string, unknown> =>
+    YAML.parse(fs.readFileSync(todosPath(home), 'utf-8')) as Record<string, unknown>;
+
+  it('accepts the documented interval bounds and rejects anything outside them', () => {
+    seed([]);
+    updateQueueSettings(home, { timer: { intervalSeconds: 30 } });
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 30 });
+    updateQueueSettings(home, { timer: { intervalSeconds: 900 } });
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 900 });
+
+    for (const bad of [29, 901, 90.5]) {
+      expect(() => updateQueueSettings(home, { timer: { intervalSeconds: bad } })).toThrow(/between 30 and 900 seconds/);
+      expect(loadTodos(home).timer).toEqual({ intervalSeconds: 900 });
+    }
+  });
+
+  it('rejects a malformed window and leaves the saved schedule untouched', () => {
+    seed([]);
+    updateQueueSettings(home, { timer: { intervalSeconds: 60, window: '08:00-18:00' } });
+    for (const bad of ['8-18', '08:00', '25:00-26:00', '08:00-18:00:00', '0800-1800']) {
+      expect(() => updateQueueSettings(home, { timer: { window: bad } })).toThrow(/HH:MM-HH:MM/);
+      expect(loadTodos(home).timer).toEqual({ intervalSeconds: 60, window: '08:00-18:00' });
+    }
+  });
+
+  it('keeps an overnight window and treats a blank one as 24/7', () => {
+    seed([]);
+    updateQueueSettings(home, { timer: { intervalSeconds: 45, window: ' 22:00-06:00 ' } });
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 45, window: '22:00-06:00' });
+
+    updateQueueSettings(home, { timer: { window: '   ' } });
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 45 });
+    updateQueueSettings(home, { timer: { intervalSeconds: null } });
+    expect(loadTodos(home).timer).toBeUndefined();
+    expect(readYaml().timer).toBeUndefined();
+  });
+
+  it('clears the whole block with timer: null and keeps item data', () => {
+    seed([baseItem(1)]);
+    // An empty patch creates no block at all, which is what an old reader would choke on.
+    updateQueueSettings(home, { timer: {} });
+    expect(loadTodos(home).timer).toBeUndefined();
+    expect(readYaml().timer).toBeUndefined();
+
+    updateQueueSettings(home, { timer: { intervalSeconds: 30, window: '08:00-18:00' } });
+    // A named field merges; a patch with no fields keeps the rest untouched.
+    updateQueueSettings(home, { timer: {} });
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 30, window: '08:00-18:00' });
+    updateQueueSettings(home, { timer: { window: null } });
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 30 });
+
+    updateQueueSettings(home, { timer: null });
+    expect(loadTodos(home).timer).toBeUndefined();
+    expect(readYaml().timer).toBeUndefined();
+    expect(loadTodos(home).items.map((i) => i.id)).toEqual([1]);
+  });
+
+  it('names the file and the offending value when the YAML carries a bad timer', () => {
+    fs.writeFileSync(todosPath(home), YAML.stringify({ version: 1, maxParallel: 2, timer: { intervalSeconds: 5 }, items: [] }));
+    expect(() => loadTodos(home)).toThrow(new RegExp(`${todosPath(home).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: timer\\.intervalSeconds`));
+    expect(() => loadTodos(home)).toThrow(/got 5/);
+  });
+
+  it('loads a 0.9.0 queue with no timer block and never adds one to an unrelated save', () => {
+    fs.writeFileSync(
+      todosPath(home),
+      YAML.stringify({ version: 1, maxParallel: 2, defaults: { agent: 'pi', model: 'litellm/m', effort: null }, items: [] }),
+    );
+    expect(loadTodos(home).timer).toBeUndefined();
+    updateQueueSettings(home, { maxParallel: 3 });
+    expect(readYaml().timer).toBeUndefined();
+    expect(readYaml().maxParallel).toBe(3);
+  });
+
+  it('rejects an invalid timer in todos.yaml instead of silently dropping it', () => {
+    fs.writeFileSync(todosPath(home), YAML.stringify({ version: 1, maxParallel: 2, timer: { intervalSeconds: 5 }, items: [] }));
+    expect(() => loadTodos(home)).toThrow(/between 30 and 900 seconds/);
+    fs.writeFileSync(todosPath(home), YAML.stringify({ version: 1, maxParallel: 2, timer: { window: '8-18' }, items: [] }));
+    expect(() => loadTodos(home)).toThrow(/HH:MM-HH:MM/);
+  });
+
+  it('resolves absent fields to 90s and 24/7', () => {
+    expect(resolveTimer(undefined)).toEqual({ intervalSeconds: 90, window: null });
+    expect(resolveTimer({})).toEqual({ intervalSeconds: 90, window: null });
+    expect(resolveTimer({ intervalSeconds: 30 })).toEqual({ intervalSeconds: 30, window: null });
+  });
+
+  it('counts an overnight window as inside after the start and before the end', () => {
+    const at = (time: string): Date => new Date(`2026-12-04T${time}:00`);
+    expect(isWithinWindow('22:00-06:00', at('23:30'))).toBe(true);
+    expect(isWithinWindow('22:00-06:00', at('00:00'))).toBe(true);
+    expect(isWithinWindow('22:00-06:00', at('05:59'))).toBe(true);
+    // The end is exclusive, so 06:00 is already outside.
+    expect(isWithinWindow('22:00-06:00', at('06:00'))).toBe(false);
+    expect(isWithinWindow('22:00-06:00', at('21:59'))).toBe(false);
+    expect(isWithinWindow('22:00-06:00', at('12:00'))).toBe(false);
+    expect(isWithinWindow('08:00-18:00', at('08:00'))).toBe(true);
+    expect(isWithinWindow('08:00-18:00', at('18:00'))).toBe(false);
+    expect(isWithinWindow('00:00-00:00', at('13:00'))).toBe(true);
+  });
+
+  it('CLI todo timer show/set round-trips', () => {
+    seed([]);
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, {}, ['timer', 'show']);
+      expect(out).toEqual([`file: ${todosPath(home)}`, 'interval: 90s', 'window: 24/7']);
+
+      out.length = 0;
+      todoCommand(home, { interval: '60', window: '08:00-18:00' }, ['timer', 'set']);
+      expect(out.at(-1)).toBe('timer saved: interval 60s, window 08:00-18:00');
+      expect(loadTodos(home).timer).toEqual({ intervalSeconds: 60, window: '08:00-18:00' });
+
+      out.length = 0;
+      todoCommand(home, {}, ['timer', 'show']);
+      expect(out).toEqual([`file: ${todosPath(home)}`, 'interval: 60s', 'window: 08:00-18:00']);
+
+      out.length = 0;
+      todoCommand(home, { window: 'off' }, ['timer', 'set']);
+      expect(out.at(-1)).toBe('timer saved: interval 60s, window 24/7');
+      expect(loadTodos(home).timer).toEqual({ intervalSeconds: 60 });
+
+      expect(() => todoCommand(home, { interval: '29' }, ['timer', 'set'])).toThrow(/--interval must be an integer between 30 and 900/);
+      expect(() => todoCommand(home, { window: '8-18' }, ['timer', 'set'])).toThrow(/HH:MM-HH:MM/);
+      expect(() => todoCommand(home, {}, ['timer', 'set'])).toThrow(/usage: intec todo timer/);
+      expect(() => todoCommand(home, {}, ['timer'])).toThrow(/usage: intec todo timer/);
+      expect(loadTodos(home).timer).toEqual({ intervalSeconds: 60 });
+    } finally {
+      console.log = original;
+    }
+  });
+});

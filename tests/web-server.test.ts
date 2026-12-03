@@ -746,6 +746,58 @@ describe('http surface', () => {
     expect(loadTodos(home).defaults?.review).toBeUndefined();
   });
 
+  it('saves the dispatch schedule, rejects bad values and reports it in the snapshot', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start();
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const post = (body: unknown) => get(handle, '/api/settings', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    const before = await (await get(handle, '/api/state')).json() as any;
+    expect(before.settings.timer).toEqual({ intervalSeconds: 90, window: null });
+
+    // A save that never names the schedule must not create a timer block in the file.
+    expect((await post({ maxParallel: 3 })).status).toBe(200);
+    expect((YAML.parse(fs.readFileSync(todosPath(home), 'utf-8')) as { timer?: unknown }).timer).toBeUndefined();
+
+    const saved = await post({ timer: { intervalSeconds: 60, window: ' 08:00-18:00 ' } });
+    expect(saved.status).toBe(200);
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 60, window: '08:00-18:00' });
+    const after = await (await get(handle, '/api/state')).json() as any;
+    expect(after.settings.timer).toEqual({ intervalSeconds: 60, window: '08:00-18:00' });
+
+    // A save that names no timer (an older bundle, a script) must not clear the schedule.
+    expect((await post({ maxParallel: 3 })).status).toBe(200);
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 60, window: '08:00-18:00' });
+
+    for (const body of [
+      { timer: { intervalSeconds: 29 } },
+      { timer: { intervalSeconds: 901 } },
+      { timer: { window: '8-18' } },
+      { timer: { window: '25:00-26:00' } },
+      { timer: { intervalSeconds: '60' } },
+      { timer: '30' },
+    ]) {
+      const rejected = await post(body);
+      expect(rejected.status).toBe(400);
+      expect(loadTodos(home).timer).toEqual({ intervalSeconds: 60, window: '08:00-18:00' });
+    }
+
+    // A field-level null clears just that field; the whole block goes away with timer: null.
+    const halfCleared = await post({ timer: { window: null } });
+    expect(halfCleared.status).toBe(200);
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 60 });
+    const cleared = await post({ timer: null });
+    expect(cleared.status).toBe(200);
+    expect(loadTodos(home).timer).toBeUndefined();
+    // Unrelated settings survive a schedule change in either direction.
+    expect(loadTodos(home).defaults).toMatchObject({ agent: 'pi', model: 'litellm/m' });
+  });
+
   it('serves /api/state.md, /index.md and /llms.txt with token and noindex', async () => {
     seedProjects();
     seedQueue();

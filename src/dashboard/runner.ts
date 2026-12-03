@@ -2,12 +2,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { isWithinWindow, loadTodos, type TodoTimer } from '../todos.js';
 import { resolveOrcaExecutable } from '../projects.js';
 
 /**
- * `intec web` also drives the todo queue: every 90 seconds it spawns one short-lived
- * `intec todo run` child. The queue work is kept out of this process because it shells
- * out to Orca synchronously and would freeze the dashboard while an agent is dispatched.
+ * `intec web` also drives the todo queue: every 90 seconds (or the queue's own `timer`)
+ * it spawns one short-lived `intec todo run` child. The queue work is kept out of this
+ * process because it shells out to Orca synchronously and would freeze the dashboard
+ * while an agent is dispatched.
  */
 
 export const TODO_RUN_INTERVAL_MS = 90_000;
@@ -44,6 +46,7 @@ export interface TodoSendSettings {
 }
 
 export interface TodoRunnerSettings {
+  /** Fallback when the queue names no interval; the queue's `timer` wins on every pass. */
   intervalMs?: number;
   /** Run one pass at startup too, so a queued todo does not wait a full interval. */
   immediate?: boolean;
@@ -52,6 +55,10 @@ export interface TodoRunnerSettings {
   node?: string;
   cli?: string;
   cwd?: string;
+  /** Test seam: read the schedule without touching `todos.yaml`. */
+  loadTimer?: (home: string) => TodoTimer | undefined;
+  /** Test seam: the clock the run window is measured against. */
+  now?: () => Date;
 }
 
 export interface TodoRunnerOptions {
@@ -171,9 +178,11 @@ export function startTodoRunner(options: TodoRunnerOptions): TodoRunner {
   const log = options.log;
   const node = settings.node ?? process.execPath;
   const cli = settings.cli ?? defaultCliPath();
-  const intervalMs = settings.intervalMs ?? TODO_RUN_INTERVAL_MS;
   const spawnChild = settings.spawn ?? defaultSpawn;
   const cwd = settings.cwd ?? process.cwd();
+  const readTimer = settings.loadTimer ?? ((home: string) => loadTodos(home).timer);
+  const clock = settings.now ?? (() => new Date());
+  const fallbackIntervalMs = settings.intervalMs ?? TODO_RUN_INTERVAL_MS;
   const args = commandArgs(options.home, cli);
   // A systemd user session often lacks ~/.local/bin, so pin the Orca executable we found.
   const orca = resolveOrcaExecutable();
@@ -182,6 +191,9 @@ export function startTodoRunner(options: TodoRunnerOptions): TodoRunner {
 
   let child: TodoChild | null = null;
   let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let lastTimer: TodoTimer | undefined;
+  let timerError = '';
 
   function tick(): boolean {
     if (stopped) return false;
@@ -213,13 +225,59 @@ export function startTodoRunner(options: TodoRunnerOptions): TodoRunner {
     return true;
   }
 
-  const timer = setInterval(() => {
-    tick();
-  }, intervalMs);
-  // The HTTP server keeps the process alive; this timer must never be the reason it stays.
-  if (typeof timer.unref === 'function') timer.unref();
+  /** A queue that cannot be read keeps the last known schedule; the pass itself reports the error. */
+  function currentTimer(): TodoTimer | undefined {
+    try {
+      lastTimer = readTimer(options.home);
+      timerError = '';
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      if (message !== timerError) log(`[todo] không đọc được lịch chạy: ${message}`);
+      timerError = message;
+    }
+    return lastTimer;
+  }
 
-  if (settings.immediate !== false) tick();
+  function schedule(delayMs: number): void {
+    if (stopped) return;
+    timer = setTimeout(step, delayMs);
+    // The HTTP server keeps the process alive; this timer must never be the reason it stays.
+    if (typeof timer.unref === 'function') timer.unref();
+  }
+
+  /** The queue's interval wins; the settings value is only the fallback. */
+  function intervalMsOf(config: TodoTimer | undefined): number {
+    return config?.intervalSeconds ? config.intervalSeconds * 1000 : fallbackIntervalMs;
+  }
+
+  /**
+   * One turn: read the schedule, dispatch only inside the run window, then rearm from the
+   * same reading. Re-reading here is what makes `intec todo timer set` take effect on the
+   * next turn without restarting the service.
+   */
+  function step(): void {
+    timer = null;
+    if (stopped) return;
+    const config = currentTimer();
+    try {
+      const window = config?.window;
+      if (window && !isWithinWindow(window, clock())) {
+        // Nothing is dispatched outside the window, so a queued todo keeps its state.
+        log(`[todo] outside the run window ${window}`);
+      } else {
+        tick();
+      }
+    } catch (e) {
+      // A turn that throws must never stop the loop: re-arm below and keep the service alive.
+      log(`[todo] lượt chạy lỗi: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      schedule(intervalMsOf(config));
+    }
+  }
+
+  // A pass runs at startup unless the caller asked for one interval of delay first.
+  if (settings.immediate === false) schedule(intervalMsOf(currentTimer()));
+  else step();
 
   return {
     get running() {
@@ -229,7 +287,8 @@ export function startTodoRunner(options: TodoRunnerOptions): TodoRunner {
     stop() {
       if (stopped) return;
       stopped = true;
-      clearInterval(timer);
+      if (timer) clearTimeout(timer);
+      timer = null;
       if (child) log('[todo] đang dừng: lượt chạy hiện tại sẽ tự kết thúc');
     },
   };
