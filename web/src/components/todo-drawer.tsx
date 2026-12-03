@@ -5,7 +5,7 @@ import {
 import { api, ApiError } from '../lib/api';
 import { contextLabel, copyText, relative } from '../lib/format';
 import { TONE_BG, TONE_CLASS, statusOf } from '../lib/status';
-import type { RunState, TodoView } from '../lib/types';
+import type { RunState, TodoReview, TodoView } from '../lib/types';
 import { cn } from '../lib/cn';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
@@ -348,6 +348,13 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
             <ReportBlock run={run} />
           </section>
 
+          {todo.review ? (
+            <section>
+              <SectionTitle>Trao đổi review ({todo.review.messages.length})</SectionTitle>
+              <ReviewBlock review={todo.review} />
+            </section>
+          ) : null}
+
           {canSend ? (
             <section>
               <SectionTitle>Giao thêm việc</SectionTitle>
@@ -474,6 +481,57 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
         <p className="text-xs text-ink-dim">{todo.name}</p>
       </Dialog>
     </>
+  );
+}
+
+function reviewTone(state: TodoReview['state']): 'accent' | 'danger' | 'progress' {
+  if (state === 'agreed') return 'accent';
+  if (state === 'blocked') return 'danger';
+  return 'progress';
+}
+
+function reviewLabel(state: TodoReview['state']): string {
+  if (state === 'agreed') return 'Đã thống nhất';
+  if (state === 'blocked') return 'Dừng, cần người xem';
+  if (state === 'running') return 'Đang trao đổi';
+  return 'Chưa chạy';
+}
+
+function ReviewBlock({ review }: { review: TodoReview }) {
+  const tone = reviewTone(review.state);
+  const label = reviewLabel(review.state);
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <Badge tone={tone}>{label}</Badge>
+        <span className="text-ink-faint num">{review.round} lượt</span>
+      </div>
+      {review.state === 'blocked' && review.error ? (
+        <p className="rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">{review.error}</p>
+      ) : null}
+      {review.messages.length === 0 ? (
+        <p className="text-xs text-ink-faint">Chưa có tin nào.</p>
+      ) : (
+        <ul className="space-y-1.5">
+          {review.messages.map((mail, index) => (
+            <li
+              key={`${mail.at}-${index}`}
+              className="rounded-md border border-line bg-sunken px-3 py-2 text-xs"
+            >
+              <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-ink-faint">
+                <Badge tone={mail.from === 'reviewer' ? 'progress' : 'neutral'}>{mail.from}</Badge>
+                <span className="font-mono text-accent">{mail.kind}</span>
+                {mail.blocking === undefined ? null : (
+                  <Badge tone={mail.blocking > 0 ? 'danger' : 'accent'}>{mail.blocking} blocking</Badge>
+                )}
+                <span className="num" title={mail.at}>{relative(mail.at)}</span>
+              </div>
+              <p className="whitespace-pre-wrap text-ink-dim">{mail.text}</p>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 

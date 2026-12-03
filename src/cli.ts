@@ -25,8 +25,11 @@ commands:
   project remove <name> drop a project from the registry
   project resolve <a,b> map projects to absolute cwd + Orca repo id (--json)
   todo add              queue a settled brief (--brief-file <f>|- --project a[,b] [--after 1,2]
-                        [--notify-thread <chat-thread-id>] [--now])
+                        [--notify-thread <chat-thread-id>] [--review] [--now])
   todo list             queued work (--json, --all)
+  todo show <id>        one todo as a tree: state, branch, worktree and its review mail
+  todo review <id>      run the two-session review now: one reviewer beside the worker in the
+                        same worktree, exchanging mail until both agree
   todo ask              running agents waiting for you, with their question (--json)
   todo reply <id>       answer a waiting agent in its terminal (--text-file <f>|-)
   todo send <id>        hand more work to a done/failed worker and run it again (--text-file <f>|-)
@@ -57,6 +60,11 @@ options:
   --name <name>         todo add: worktree name (default: slug from the brief objective)
   --after 1,2           todo add: wait until these todos are approved
   --notify-thread <id>  todo add: report done/failed/questions to this openmausbot chat thread
+  --review              todo add: review the result with a second session before approving
+  --review-rounds <n>   todo add: most review rounds to run (1-10, default 4)
+  --review-agent <id>   todo add: agent for the reviewer (default: the todo's own agent)
+  --review-model <id>   todo add: model for the reviewer (default: the todo's model)
+  --review-effort <level>  todo add: effort for the reviewer (default: the todo's effort)
   --thread <id>         todo notify-test: chat thread id to dry-run against
   --now                 todo add: dispatch immediately, ignoring maxParallel
   --all                 todo list: include approved and cancelled

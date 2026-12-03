@@ -59,6 +59,35 @@ export interface TodoFollowUp {
   via: 'terminal' | 'launch';
 }
 
+export type ReviewState = 'idle' | 'running' | 'agreed' | 'blocked';
+
+export type TodoMailKind = 'findings' | 'question' | 'answer' | 'fix' | 'verdict';
+
+export interface TodoMail {
+  at: string;
+  from: 'main' | 'reviewer';
+  kind: TodoMailKind;
+  text: string;
+  blocking?: number;
+}
+
+export interface TodoReview {
+  state: ReviewState;
+  round: number;
+  messages: TodoMail[];
+  error?: string;
+  mainTerminal?: string;
+  reviewerTerminal?: string;
+}
+
+export interface ReviewConfig {
+  enabled?: boolean;
+  rounds?: number;
+  agent?: string;
+  model?: string | null;
+  effort?: string | null;
+}
+
 export interface TodoView {
   id: number;
   projects: string[];
@@ -86,6 +115,9 @@ export interface TodoView {
   notifyAttempts?: number;
   /** When the last send was attempted. */
   lastNotifyAt?: string | null;
+  reviewOrcaSessionId?: string | null;
+  reviewConfig?: ReviewConfig;
+  review?: TodoReview;
   run: RunState | null;
   stale: boolean;
   staleMinutes: number | null;
@@ -114,7 +146,7 @@ export interface Snapshot {
   generatedAt: string;
   settings: {
     maxParallel: number;
-    defaults: { agent: string; model: string | null; effort: string | null };
+    defaults: { agent: string; model: string | null; effort: string | null; review?: ReviewConfig };
     runner: string;
     allowedRunners: string[];
   };

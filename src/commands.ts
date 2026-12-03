@@ -17,9 +17,10 @@ import {
 } from './projects.js';
 import { expandHome, globalPrefix } from './paths.js';
 import {
-  addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile,
-  replyTodo, retryTodo, runQueue, sendTodo, todosNeedingInput, todosPath, unblockTodo, updateQueueSettings, waitForTodos,
-  WAIT_SUCCESS_STATES, type TodoDefaults, type TodoItem, type WaitOutcome,
+  addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile, requireTodo,
+  replyTodo, retryTodo, reviewTodo, runQueue, sendTodo, todosNeedingInput, todosPath, todoShowLines, unblockTodo,
+  updateQueueSettings, waitForTodos, REVIEW_DEFAULT_ROUNDS, REVIEW_MAX_ROUNDS, REVIEW_MIN_ROUNDS,
+  WAIT_SUCCESS_STATES, type ReviewConfig, type TodoDefaults, type TodoItem, type WaitOutcome,
 } from './todos.js';
 import { DEFAULT_HOST, DEFAULT_PORT, modeFromEnv, startWebServer, type Log, type WebServerHandle } from './dashboard/server.js';
 import { loadAuth, promptNewPassword, setPassword, webConfigPath } from './dashboard/auth.js';
@@ -381,8 +382,13 @@ commands:
   add                   queue a settled brief: --brief-file <f>|- --project a[,b]
                         [--agent pi] [--model <id>] [--effort <level>] [--name <name>]
                         [--after 1,2] [--notify-thread <id>] [--now]
+                        [--review] [--review-rounds <1-${REVIEW_DEFAULT_ROUNDS}>] [--review-agent <id>]
+                        [--review-model <id>] [--review-effort <level>]
   list                  queued work (--json, --all includes approved/cancelled)
   ask                   running agents waiting for you, with their question (--json)
+  show <id>             one todo as a tree: state, branch, worktree and the review mail
+  review <id>           run the two-session review now: one reviewer beside the worker
+                        in the same worktree, exchanging mail until both agree
   reply <id> <answer>   type the answer into that agent's terminal and submit it
                         (or --text-file <f>|-)
   send <id> <request>   hand more work to a done/failed worker and run it again: types
@@ -422,9 +428,39 @@ function parseAfter(value: string | boolean | undefined): number[] {
   });
 }
 
+function parseReviewRoundsFlag(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const rounds = Number(value);
+  if (!Number.isInteger(rounds) || rounds < REVIEW_MIN_ROUNDS || rounds > REVIEW_MAX_ROUNDS) {
+    throw new Error(`--review-rounds must be an integer between ${REVIEW_MIN_ROUNDS} and ${REVIEW_MAX_ROUNDS}, got "${value}"`);
+  }
+  return rounds;
+}
+
+/** Only flags the caller passed are stored; `--review` turns it on, `--review=off` turns it off. */
+function reviewConfigFromFlags(flags: Record<string, string | boolean>): ReviewConfig | undefined {
+  const rounds = parseReviewRoundsFlag(optionalFlag(flags, 'review-rounds'));
+  const agent = optionalFlag(flags, 'review-agent');
+  const model = optionalFlag(flags, 'review-model');
+  const effort = optionalFlag(flags, 'review-effort');
+  const raw = flags.review;
+  let enabled: boolean | undefined;
+  if (raw === true) enabled = true;
+  else if (raw === 'off' || raw === 'false') enabled = false;
+  if (enabled === undefined && rounds === undefined && !agent && !model && !effort) return undefined;
+  return {
+    ...(enabled === undefined ? {} : { enabled }),
+    ...(rounds === undefined ? {} : { rounds }),
+    ...(agent ? { agent } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+  };
+}
+
 function todoAdd(home: string, flags: Record<string, string | boolean>): void {
   const file = optionalFlag(flags, 'brief-file');
   if (!file) throw new Error(`intec todo add requires --brief-file <f>|-\n\n${TODO_USAGE}`);
+  const review = reviewConfigFromFlags(flags);
   const item = addTodo(home, {
     projects: csvFlag(flags.project) ?? [],
     brief: readBriefFile(home, file),
@@ -436,6 +472,7 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
     after: parseAfter(flags.after),
     // Kept raw so a blank value is rejected instead of silently dropping the thread.
     notifyThread: typeof flags['notify-thread'] === 'string' ? flags['notify-thread'] : undefined,
+    review,
   });
   const modelNote = item.model
     ? ` (${item.model}${item.effort ? `, effort ${item.effort}` : ''})`
@@ -485,7 +522,7 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
     return;
   }
   console.log(renderTable(
-    ['id', 'state', 'projects', 'name', 'after', 'worktree', 'notify', 'note'],
+    ['id', 'state', 'projects', 'name', 'after', 'worktree', 'review', 'notify', 'note'],
     items.map((i) => [
       `#${i.id}`,
       i.state === 'running' && i.needsInput ? 'running (chờ bạn)' : i.state,
@@ -493,11 +530,27 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
       i.name,
       i.after.map((n) => `#${n}`).join(' ') || '-',
       i.worktreePath ?? '-',
+      i.review?.state ?? '-',
       // A short marker only; the full error stays in the note column and in list --json.
       i.notifyError ? `!${i.notifyAttempts ?? 1}` : '-',
       i.state === 'running' && i.needsInput ? `intec todo ask / reply ${i.id}` : i.error ?? '',
     ]),
   ));
+}
+
+function todoShow(home: string, arg: string | undefined): void {
+  const id = parseTodoId(arg, 'usage: intec todo show <id>');
+  const queue = loadTodos(home);
+  for (const line of todoShowLines(requireTodo(queue, id), queue)) console.log(line);
+}
+
+/** The manual entry point: ignores `review.enabled` but still refuses a todo that is running. */
+function todoReview(home: string, arg: string | undefined): void {
+  const id = parseTodoId(arg, 'usage: intec todo review <id>');
+  const item = reviewTodo(home, id, { log: (line) => console.log(line) });
+  const review = item.review;
+  console.log(`review #${item.id}: ${review?.state ?? 'idle'} — ${review?.messages.length ?? 0} mail, ${review?.round ?? 0} round(s)`);
+  for (const line of todoShowLines(item, loadTodos(home))) console.log(line);
 }
 
 function todoAsk(home: string, flags: Record<string, string | boolean>): void {
@@ -667,6 +720,12 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       return;
     case 'ask':
       todoAsk(home, flags);
+      return;
+    case 'show':
+      todoShow(home, arg);
+      return;
+    case 'review':
+      todoReview(home, arg);
       return;
     case 'reply':
       todoReply(home, flags, positional.slice(1));
