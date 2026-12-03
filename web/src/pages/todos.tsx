@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Search, X } from 'lucide-react';
-import { bucketOf, emptyAlias, sortTodos, type DashboardCounts, type TodoBucket } from '../lib/dashboard';
+import { emptyAlias, selectTodos, type DashboardCounts, type TodoBucket } from '../lib/dashboard';
 import type { Snapshot, TodoView } from '../lib/types';
 import type { SortDir, TodoFilter, TodoSort } from '../lib/url-state';
 import { cn } from '../lib/cn';
@@ -20,10 +20,6 @@ const FILTERS: { value: TodoFilter; label: string; hint: string }[] = [
 function chipCount(counts: DashboardCounts, filter: TodoFilter): number {
   if (filter === 'all') return counts.total;
   return counts[filter as TodoBucket];
-}
-
-function matchesFilter(todo: TodoView, filter: TodoFilter): boolean {
-  return filter === 'all' || bucketOf(todo) === filter;
 }
 
 interface TodosPageProps {
@@ -70,18 +66,10 @@ export function TodosPage({
     return () => clearTimeout(t);
   }, [draftQuery, query, onQueryChange]);
 
-  const rows = useMemo(() => {
-    const needle = draftQuery.trim().toLowerCase();
-    const filtered = snapshot.todos
-      .filter((todo) => matchesFilter(todo, filter))
-      .filter((todo) => !project || todo.projects.includes(project))
-      .filter((todo) => {
-        if (!needle) return true;
-        const hay = `#${todo.id} ${todo.name} ${todo.projects.join(' ')} ${todo.branch ?? ''} ${todo.model ?? ''} ${todo.run?.model ?? ''}`.toLowerCase();
-        return hay.includes(needle);
-      });
-    return sortTodos(filtered, sort, dir);
-  }, [snapshot.todos, filter, project, draftQuery, sort, dir]);
+  const rows = useMemo(
+    () => selectTodos(snapshot.todos, { filter, project, q: draftQuery, sort, dir }),
+    [snapshot.todos, filter, project, draftQuery, sort, dir],
+  );
 
   // Selection only covers rows that are currently visible; a filter change drops the rest.
   useEffect(() => {

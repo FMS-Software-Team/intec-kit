@@ -1,11 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import {
-  agentNeedsInput, attentionReason, bucketOf, sortTodos,
+  agentNeedsInput, attentionReason, bucketOf, selectTodos, sortTodos,
 } from '../src/dashboard/ax.js';
 import {
   agentNeedsInput as webNeedsInput,
   attentionReason as webAttentionReason,
   bucketOf as webBucketOf,
+  selectTodos as webSelectTodos,
   sortTodos as webSortTodos,
 } from '../web/src/lib/dashboard.js';
 
@@ -93,5 +94,48 @@ describe('dashboard rule parity between the server and the web bundle', () => {
       expect(sortTodos(rows, sort, dir).map((todo) => todo.id))
         .toEqual(webSortTodos(rows, sort, dir).map((todo) => todo.id));
     }
+  });
+});
+
+/** Rows that differ by project, branch and model, so filter/project/q/sort can be compared. */
+const searchRows = [
+  todo({ id: 21, name: 'alpha-fix', projects: ['alpha'], branch: 'feat/a', model: 'litellm/x' }),
+  todo({ id: 22, name: 'beta-job', projects: ['beta'], state: 'failed', error: 'boom' }),
+  todo({ id: 23, name: 'both-repos', projects: ['alpha', 'beta'], branch: 'fix/b', state: 'running', run: run({ model: 'litellm/y' }) }),
+  todo({ id: 24, name: 'closed-thing', projects: ['alpha'], state: 'approved' }),
+  todo({ id: 25, name: 'waiting-job', projects: ['beta'], state: 'running', needsInput: true, run: run() }),
+] as never[];
+
+const selectQueries: { name: string; query: Record<string, string> }[] = [
+  { name: 'no query', query: {} },
+  { name: 'filter=all', query: { filter: 'all' } },
+  { name: 'filter=problem', query: { filter: 'problem' } },
+  { name: 'filter=approve', query: { filter: 'approve' } },
+  { name: 'filter=running', query: { filter: 'running' } },
+  { name: 'filter=closed', query: { filter: 'closed' } },
+  { name: 'project=alpha', query: { project: 'alpha' } },
+  { name: 'project=beta', query: { project: 'beta' } },
+  { name: 'project trimmed', query: { project: ' beta ' } },
+  { name: 'project unknown', query: { project: 'gamma' } },
+  { name: 'q matches id', query: { q: '#23' } },
+  { name: 'q matches name', query: { q: 'JOB' } },
+  { name: 'q matches branch', query: { q: 'feat/' } },
+  { name: 'q matches run model', query: { q: 'litellm/y' } },
+  { name: 'q matches nothing', query: { q: 'không-có-gì' } },
+  { name: 'sort=updated asc', query: { sort: 'updated', dir: 'asc' } },
+  { name: 'sort=status asc', query: { sort: 'status', dir: 'asc' } },
+  { name: 'sort=id asc', query: { sort: 'id', dir: 'asc' } },
+  { name: 'sort=updated desc', query: { sort: 'updated', dir: 'desc' } },
+  { name: 'sort=status desc', query: { sort: 'status', dir: 'desc' } },
+  { name: 'filter+project+q+sort', query: { filter: 'problem', project: 'alpha', q: 'job', sort: 'updated', dir: 'asc' } },
+  { name: 'filter=closed+sort=status', query: { filter: 'closed', sort: 'status', dir: 'desc' } },
+  { name: 'filter=running+project+q', query: { filter: 'running', project: 'beta', q: 'job' } },
+];
+
+describe('row selection parity between the server and the web bundle', () => {
+  it.each(selectQueries)('selects the same ordered ids for $name', ({ query }) => {
+    const serverIds = selectTodos(searchRows, query as never).map((todo) => todo.id);
+    const webIds = webSelectTodos(searchRows, query as never).map((todo) => todo.id);
+    expect(serverIds).toEqual(webIds);
   });
 });
