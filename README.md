@@ -386,6 +386,26 @@ dưới; sidebar có Todos / Dự án / Cài đặt, góc trên hiện đúng ho
 chữ + màu. Bấm một dòng mở drawer: checklist pi-todo, token/context, vi phạm guard, báo cáo markdown,
 brief. Todo `done`/`failed` còn worktree có thêm ô "Giao thêm việc": gửi yêu cầu mới rồi theo dõi lại như một lượt chạy, kèm lịch sử các lần gửi (`followUps`).
 
+Số liệu trên dashboard lấy từ **một** hàm đếm (`web/src/lib/dashboard.ts`), dùng chung cho badge
+sidebar, thẻ đếm ở trang chủ và chip lọc: bốn chip trạng thái rời nhau và cộng lại đúng bằng tổng todo
+—`Đang chạy` (ready/dispatching/running), `Chờ duyệt` (`done`), `Lỗi / bị chặn` (`failed`, `blocked`,
+thiếu báo cáo), `Đã đóng` (`approved`, `cancelled`). Badge sidebar chỉ còn "Cần bạn xử lý" = số dòng
+mà trang chủ liệt kê dưới mục cùng tên.
+
+Bảng todo: cột Model rút gọn (bỏ tiền tố provider, `title` giữ ref đầy đủ), thêm cột `Review`
+(`agreed`/`blocked`/`idle`) và `Chạy` (thời lượng `startedAt` → hoạt động cuối). Header `#`, `Cập nhật`,
+`Trạng thái` bấm được để sắp xếp; `sort`/`dir` nằm trong URL như `filter`/`project`/`q` nên tải lại hay
+chia sẻ link vẫn giữ nguyên thứ tự. Mỗi hàng nhận focus (`Tab`), `Enter`/`Space` mở drawer, `Esc`
+đóng và focus trả về đúng hàng vừa mở. Drawer có khối "Liên kết & lệnh": mã Jira tìm trong tên/branch
+(`IK-3`), PR nếu run báo, đường dẫn `plans/reports/handoff-*.md`, và nút chép branch, worktree,
+`intec todo approve|show <id>`.
+
+Cột checkbox cho phép chọn nhiều todo rồi `Duyệt (n)` / `Huỷ (n)` / `Retry (n)`: có hộp xác nhận,
+gọi đúng API hiện có lần lượt từng todo, toast kết quả từng cái, xong thì bỏ chọn. Todo không hợp lệ
+với thao tác đó bị bỏ qua và được báo rõ. Trang Cài đặt dùng switch cho Review ("Đang bật"/"Đang tắt"),
+hiện "Đã lưu" cùng nút "Hoàn tác" sau khi lưu, và có trường `defaults.notifyThread` (để trống = không
+báo) mà `intec todo add` dùng khi không truyền `--notify-thread`.
+
 ## Hai extension pi
 
 | extension | việc |

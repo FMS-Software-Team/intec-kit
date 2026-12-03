@@ -3,6 +3,7 @@ import {
   AlertTriangle, Check, CheckCircle2, CircleDashed, Copy, Loader2, Send, ShieldAlert, X,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { jiraKey } from '../lib/dashboard';
 import { contextLabel, copyText, relative } from '../lib/format';
 import { TONE_BG, TONE_CLASS, statusOf } from '../lib/status';
 import type { RunState, TodoReview, TodoView } from '../lib/types';
@@ -61,6 +62,8 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
   const configuredModel = run?.configuredModel ?? todo.model;
   const actualModel = run?.model ?? null;
   const modelDrift = Boolean(configuredModel && actualModel && configuredModel !== actualModel);
+  const key = jiraKey(todo);
+  const handoffPattern = todo.worktreePath ? `${todo.worktreePath}/plans/reports/handoff-*.md` : null;
 
   async function copy(label: string, value: string): Promise<void> {
     try {
@@ -309,8 +312,62 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
             ) : null}
           </section>
 
-          {run?.lastActivity ? (
-            <section>
+          <section>
+            <SectionTitle>Liên kết &amp; lệnh</SectionTitle>
+            <div className="space-y-2 rounded-lg border border-line bg-sunken px-3 py-2.5 text-xs">
+              {key ? (
+                <CopyRow label="Jira" value={key} mono onCopy={() => void copy('mã Jira', key)} />
+              ) : null}
+              {todo.prUrl ? (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] uppercase tracking-wider text-ink-faint">Pull request</span>
+                  <a
+                    href={todo.prUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="min-w-0 truncate font-mono text-[11px] text-accent underline-offset-2 hover:underline"
+                  >
+                    {todo.prUrl}
+                  </a>
+                </div>
+              ) : null}
+              {handoffPattern ? (
+                <CopyRow
+                  label="Báo cáo bàn giao"
+                  value={handoffPattern}
+                  mono
+                  onCopy={() => void copy('đường dẫn handoff', handoffPattern)}
+                />
+              ) : null}
+              {todo.branch ? (
+                <CopyRow label="Branch" value={todo.branch} mono onCopy={() => void copy('tên branch', todo.branch!)} />
+              ) : null}
+              {todo.worktreePath ? (
+                <CopyRow
+                  label="Worktree"
+                  value={todo.worktreePath}
+                  mono
+                  onCopy={() => void copy('đường dẫn worktree', todo.worktreePath!)}
+                />
+              ) : null}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
+                <span className="text-[11px] uppercase tracking-wider text-ink-faint">Lệnh cho todo này</span>
+                <div className="flex flex-wrap gap-1">
+                  <Button size="sm" variant="ghost" onClick={() => void copy('lệnh approve', `intec todo approve ${todo.id}`)}>
+                    <Copy size={11} /> approve
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => void copy('lệnh show', `intec todo show ${todo.id}`)}>
+                    <Copy size={11} /> show
+                  </Button>
+                </div>
+              </div>
+              <p className="text-[11px] text-ink-faint">
+                Link mở trong tab mới; lệnh chép vào clipboard để dán vào terminal.
+              </p>
+            </div>
+          </section>
+
+          {run?.lastActivity ? (            <section>
               <SectionTitle>Hoạt động cuối</SectionTitle>
               <p className="rounded-md border border-line bg-sunken px-3 py-2 text-xs text-ink-dim">
                 <span className="font-mono text-[11px] text-accent">{run.lastActivity.type}</span> · {run.lastActivity.label} ·{' '}
@@ -575,6 +632,33 @@ function ReportBlock({ run }: { run: RunState | null }) {
           ))}
         </ul>
       ) : null}
+    </div>
+  );
+}
+
+function CopyRow({
+  label, value, mono = false, onCopy,
+}: {
+  label: string;
+  value: string;
+  mono?: boolean;
+  onCopy: () => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-2">
+      <span className="shrink-0 text-[11px] uppercase tracking-wider text-ink-faint">{label}</span>
+      <span className={cn('min-w-0 flex-1 truncate text-right text-ink-dim', mono && 'font-mono text-[11px]')} title={value}>
+        {value}
+      </span>
+      <button
+        type="button"
+        onClick={onCopy}
+        aria-label={`Chép ${label.toLowerCase()}`}
+        title={`Chép ${label.toLowerCase()}`}
+        className="shrink-0 cursor-pointer rounded p-1 text-ink-faint transition-colors hover:bg-panel-2 hover:text-accent"
+      >
+        <Copy size={11} />
+      </button>
     </div>
   );
 }

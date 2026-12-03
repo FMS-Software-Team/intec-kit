@@ -104,7 +104,12 @@ export interface TodoView {
   orcaSessionId: string | null;
   branch: string | null;
   error: string | null;
+  /** The agent stopped for a person (Orca waiting/blocked); set by each reconcile pass. */
+  needsInput?: boolean;
+  question?: string | null;
   followUps?: TodoFollowUp[];
+  /** Pull request opened for this todo, when the run reports one. */
+  prUrl?: string | null;
   /** openmausbot chat thread this todo reports to; null when it reports nowhere. */
   notifyThread?: string | null;
   /** Event keys already reported, so the same news is never sent twice. */
@@ -146,7 +151,7 @@ export interface Snapshot {
   generatedAt: string;
   settings: {
     maxParallel: number;
-    defaults: { agent: string; model: string | null; effort: string | null; review?: ReviewConfig };
+    defaults: { agent: string; model: string | null; effort: string | null; notifyThread?: string | null; review?: ReviewConfig };
     runner: string;
     allowedRunners: string[];
   };

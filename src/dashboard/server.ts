@@ -168,7 +168,7 @@ export function authorize(input: AuthorizeInput): AuthorizeResult {
 }
 
 /** Only the fields the browser actually sent are patched, so a partial save keeps the rest. */
-export type DefaultsPatch = Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort'>> & {
+export type DefaultsPatch = Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread'>> & {
   /** `null` removes the review block from the queue defaults. */
   review?: ReviewConfig | null;
 };
@@ -186,6 +186,9 @@ export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?
   }
   if (defaults.effort === null || typeof defaults.effort === 'string') {
     next.effort = normalizeOptional(defaults.effort);
+  }
+  if (defaults.notifyThread === null || typeof defaults.notifyThread === 'string') {
+    next.notifyThread = normalizeOptional(defaults.notifyThread);
   }
   if (defaults.review === null) {
     next.review = null;
@@ -267,7 +270,13 @@ export function renderLlmsTxt(snap: Snapshot): string {
 
 export interface SettingsSnapshot {
   maxParallel: number;
-  defaults: { agent: string; model: string | null; effort: string | null; review?: ReviewConfig };
+  defaults: {
+    agent: string;
+    model: string | null;
+    effort: string | null;
+    notifyThread?: string | null;
+    review?: ReviewConfig;
+  };
   runner: string;
   allowedRunners: readonly string[];
 }

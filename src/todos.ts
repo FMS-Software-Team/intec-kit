@@ -126,6 +126,8 @@ export interface TodoDefaults {
   agent: string;
   model: string | null;
   effort: string | null;
+  /** Chat thread a new todo reports to when `--notify-thread` is not passed. */
+  notifyThread?: string | null;
   /** Absent keeps the review off, so a queue written before it exists behaves as before. */
   review?: ReviewConfig;
 }
@@ -359,10 +361,12 @@ function parseDefaults(raw: unknown, where: string): TodoDefaults {
   if (!ALLOWED_RUNNERS.includes(agent)) {
     throw new Error(`${where}.agent "${agent}" is not supported (expected: ${ALLOWED_RUNNERS.join(', ')})`);
   }
+  const notifyThread = normalizeOptional(optionalString(o.notifyThread));
   return {
     agent,
     model: optionalString(o.model),
     effort: optionalString(o.effort),
+    ...(notifyThread ? { notifyThread } : {}),
     ...(o.review === undefined || o.review === null ? {} : { review: parseReviewConfig(o.review, `${where}.review`) }),
   };
 }
@@ -627,7 +631,7 @@ function buildReviewConfig(input: ReviewConfig | null | undefined): ReviewConfig
 export interface QueueSettings {
   maxParallel?: number;
   /** `review: null` removes the review block from the defaults. */
-  defaults?: Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort'>> & { review?: ReviewConfig | null };
+  defaults?: Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread'>> & { review?: ReviewConfig | null };
 }
 
 /** Only the keys a settings patch actually names survive, so a partial save keeps the rest. */
@@ -680,6 +684,11 @@ export function updateQueueSettings(home: string, patch: QueueSettings): TodoQue
       if ('effort' in patch.defaults) {
         next.effort = normalizeOptional(patch.defaults.effort);
       }
+      if ('notifyThread' in patch.defaults) {
+        const thread = normalizeOptional(patch.defaults.notifyThread);
+        if (thread) next.notifyThread = thread;
+        else delete next.notifyThread;
+      }
       if ('review' in patch.defaults) {
         const review = mergeReviewConfig(current.review, patch.defaults.review ?? null);
         if (review) next.review = review;
@@ -707,7 +716,6 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
   return withLock(home, () => {
     const brief = input.brief.trim();
     if (!brief) throw new Error('--brief-file is empty');
-    const notifyThread = requireNotifyThread(input.notifyThread);
     const projects = [...new Set(input.projects.map((p) => p.trim()).filter(Boolean))];
     if (projects.length === 0) throw new Error('at least one --project alias is required');
     const reg = loadRegistry(home);
@@ -725,6 +733,9 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
     if (!ALLOWED_RUNNERS.includes(agent)) {
       throw new Error(`runner "${agent}" is not supported (expected: ${ALLOWED_RUNNERS.join(', ')})`);
     }
+    const notifyThread = input.notifyThread === undefined
+      ? normalizeOptional(defaults.notifyThread)
+      : requireNotifyThread(input.notifyThread);
     const id = nextId(queue.items);
     const model = input.model === undefined
       ? normalizeOptional(defaults.model)
