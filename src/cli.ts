@@ -29,7 +29,7 @@ commands:
   todo list             queued work (--json, --all)
   todo show <id>        one todo as a tree: state, branch, worktree and its review mail
   todo review <id>      run the two-session review now: one reviewer beside the worker in the
-                        same worktree, exchanging mail until both agree
+                        same worktree, exchanging mail until both agree (--review-timeout <giây>)
   todo ask              running agents waiting for you, with their question (--json)
   todo reply <id>       answer a waiting agent in its terminal (--text-file <f>|-)
   todo send <id>        hand more work to a done/failed worker and run it again (--text-file <f>|-)
@@ -65,6 +65,8 @@ options:
   --review-agent <id>   todo add: agent for the reviewer (default: the todo's own agent)
   --review-model <id>   todo add: model for the reviewer (default: the todo's model)
   --review-effort <level>  todo add: effort for the reviewer (default: the todo's effort)
+  --review-timeout <giây>  todo review: ceiling of one review turn in seconds (60-7200, default 1800
+                        or defaults.review.turnTimeoutSeconds)
   --thread <id>         todo notify-test: chat thread id to dry-run against
   --now                 todo add: dispatch immediately, ignoring maxParallel
   --all                 todo list: include approved and cancelled

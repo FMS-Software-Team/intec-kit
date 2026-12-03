@@ -19,7 +19,8 @@ import { expandHome, globalPrefix } from './paths.js';
 import {
   addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile, requireTodo,
   replyTodo, retryTodo, reviewTodo, runQueue, sendTodo, todosNeedingInput, todosPath, todoShowLines, unblockTodo,
-  updateQueueSettings, waitForTodos, REVIEW_DEFAULT_ROUNDS, REVIEW_MAX_ROUNDS, REVIEW_MIN_ROUNDS,
+  updateQueueSettings, waitForTodos, REVIEW_DEFAULT_ROUNDS, REVIEW_MAX_ROUNDS, REVIEW_MAX_TURN_TIMEOUT_S,
+  REVIEW_MIN_ROUNDS, REVIEW_MIN_TURN_TIMEOUT_S,
   WAIT_SUCCESS_STATES, type ReviewConfig, type TodoDefaults, type TodoItem, type WaitOutcome,
 } from './todos.js';
 import { DEFAULT_HOST, DEFAULT_PORT, modeFromEnv, startWebServer, type Log, type WebServerHandle } from './dashboard/server.js';
@@ -389,6 +390,7 @@ commands:
   show <id>             one todo as a tree: state, branch, worktree and the review mail
   review <id>           run the two-session review now: one reviewer beside the worker
                         in the same worktree, exchanging mail until both agree
+                        [--review-timeout <giây>]
   reply <id> <answer>   type the answer into that agent's terminal and submit it
                         (or --text-file <f>|-)
   send <id> <request>   hand more work to a done/failed worker and run it again: types
@@ -436,6 +438,16 @@ function parseReviewRoundsFlag(value: string | null): number | undefined {
     throw new Error(`--review-rounds must be an integer between ${REVIEW_MIN_ROUNDS} and ${REVIEW_MAX_ROUNDS}, got "${value}"`);
   }
   return rounds;
+}
+
+/** `--review-timeout` is per run; the stored default lives in `defaults.review.turnTimeoutSeconds`. */
+function parseReviewTimeoutFlag(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (!Number.isInteger(seconds) || seconds < REVIEW_MIN_TURN_TIMEOUT_S || seconds > REVIEW_MAX_TURN_TIMEOUT_S) {
+    throw new Error(`--review-timeout must be an integer number of seconds between ${REVIEW_MIN_TURN_TIMEOUT_S} and ${REVIEW_MAX_TURN_TIMEOUT_S}, got "${value}"`);
+  }
+  return seconds;
 }
 
 /** Only flags the caller passed are stored; `--review` turns it on, `--review=off` turns it off. */
@@ -554,9 +566,13 @@ function todoShow(home: string, arg: string | undefined): void {
 }
 
 /** The manual entry point: ignores `review.enabled` but still refuses a todo that is running. */
-function todoReview(home: string, arg: string | undefined): void {
-  const id = parseTodoId(arg, 'usage: intec todo review <id>');
-  const item = reviewTodo(home, id, { log: (line) => console.log(line) });
+function todoReview(home: string, arg: string | undefined, flags: Record<string, string | boolean>): void {
+  const id = parseTodoId(arg, 'usage: intec todo review <id> [--review-timeout <giây>]');
+  const seconds = parseReviewTimeoutFlag(optionalFlag(flags, 'review-timeout'));
+  const item = reviewTodo(home, id, {
+    log: (line) => console.log(line),
+    ...(seconds === undefined ? {} : { reviewTimeoutMs: seconds * 1000 }),
+  });
   const review = item.review;
   console.log(`review #${item.id}: ${review?.state ?? 'idle'} — ${review?.messages.length ?? 0} mail, ${review?.round ?? 0} round(s)`);
   for (const line of todoShowLines(item, loadTodos(home))) console.log(line);
@@ -734,7 +750,7 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       todoShow(home, arg);
       return;
     case 'review':
-      todoReview(home, arg);
+      todoReview(home, arg, flags);
       return;
     case 'reply':
       todoReply(home, flags, positional.slice(1));
