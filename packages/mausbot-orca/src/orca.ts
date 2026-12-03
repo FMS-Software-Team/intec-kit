@@ -61,19 +61,33 @@ export class OrcaError extends Error {
 
 /** Parse the CLI JSON envelope, ignoring keepalive lines on either stream. */
 export function parseEnvelope(stdout: string): Record<string, unknown> {
-  const candidates = stdout
+  const body = stdout
+    .split('\n')
+    .filter((line) => !line.includes('_keepalive'))
+    .join('\n');
+  // The CLI may print the envelope as one pretty-printed document.
+  const document = parseRecord(body);
+  if (document) return document;
+  const candidates = body
     .split('\n')
     .map((line) => line.trim())
-    .filter((line) => line.startsWith('{') && !line.includes('_keepalive'));
+    .filter((line) => line.startsWith('{'));
   for (let index = candidates.length - 1; index >= 0; index -= 1) {
-    try {
-      const value: unknown = JSON.parse(candidates[index]);
-      if (isRecord(value) && typeof value.ok === 'boolean') return value;
-    } catch {
-      // keep scanning
-    }
+    const value = parseRecord(candidates[index]);
+    if (value) return value;
   }
   throw new OrcaError('bad_envelope', `orca did not return a JSON envelope: ${stdout.slice(0, 400)}`);
+}
+
+function parseRecord(text: string): Record<string, unknown> | undefined {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{')) return undefined;
+  try {
+    const value: unknown = JSON.parse(trimmed);
+    return isRecord(value) && typeof value.ok === 'boolean' ? value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function deepFind(value: unknown, key: string): string | undefined {
@@ -126,6 +140,12 @@ function deepFindObjects(value: unknown, key: string): Record<string, unknown>[]
     if (found.length > 0) return found;
   }
   return [];
+}
+
+function taskSpecText(task: Record<string, unknown>): string {
+  if (typeof task.spec === 'string') return task.spec;
+  if (isRecord(task.spec)) return JSON.stringify(task.spec);
+  return typeof task.title === 'string' ? task.title : '';
 }
 
 function parsePayload(raw: unknown): Record<string, unknown> | undefined {
@@ -282,7 +302,7 @@ export class Orca implements OrcaPort {
     const envelope = await this.run(['orchestration', 'task-list', '--run', runId, '--full', '--json']);
     return asArray(envelope.result, 'tasks').map((task) => ({
       id: typeof task.id === 'string' ? task.id : '',
-      spec: typeof task.spec === 'string' ? task.spec : isRecord(task.spec) ? JSON.stringify(task.spec) : typeof task.title === 'string' ? task.title : '',
+      spec: taskSpecText(task),
       status: typeof task.status === 'string' ? task.status : '',
     })).filter((task) => task.id !== '');
   }
