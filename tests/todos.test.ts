@@ -11,7 +11,7 @@ import {
   parseWorktreeCreate, pendingNotifications, SEND_ID_PATTERN, todosPath,
   reconcileQueue, retryLaunchId, retryTodo, runQueue, saveTodos, unblockTodo,
   findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE,
-  updateQueueSettings, waitForTodos, SEND_GRACE_MS, parseMailBlocks, resolveReview, reviewTodo, todoShowLines,
+  updateQueueSettings, waitForTodos, SEND_GRACE_MS, parseMailBlocks, buildReviewPrompt, resolveReview, reviewTodo, todoShowLines,
   type AgentRow, type TodoDefaults, type TodoItem, type TodoQueue,
 } from '../src/todos.js';
 import { todo as todoCommand } from '../src/commands.js';
@@ -37,6 +37,19 @@ afterEach(() => {
   delete process.env.ORCA_CLI_COMMAND;
   delete process.env.OPENMAUSBOT_CLI_COMMAND;
 });
+
+/**
+ * Scripted review replies are written without a nonce; a fake terminal stamps the nonce intec asked
+ * for into every block it renders, the way a compliant agent would.
+ */
+function withNonce(text: string, nonce: string): string {
+  if (!nonce || !text) return text;
+  return text.replace(/<intec-mail(?![^>]*\bnonce=)/g, `<intec-mail nonce="${nonce}"`);
+}
+
+function askedNonce(text: string | undefined): string {
+  return /nonce ([0-9a-f]{16})/.exec(text ?? '')?.[1] ?? '';
+}
 
 function baseItem(id: number, overrides: Partial<TodoItem> = {}): TodoItem {
   return {
@@ -1632,6 +1645,8 @@ describe('review conversation', () => {
     transcripts?: Record<string, string>;
     transcriptStates?: string[];
     failSend?: string | null;
+    /** Seed a reviewer terminal left open by an earlier run, so the review reuses it. */
+    storedReviewer?: boolean;
   }
 
   function reviewOrca(options: ReviewFakeOptions = {}): ReviewFake {
@@ -1643,12 +1658,14 @@ describe('review conversation', () => {
     const current: Record<string, string> = {};
     const terminals: { handle: string; connected: boolean; writable: boolean; agentIdentity: string | null }[] = [
       { handle: 'term-main', connected: true, writable: true, agentIdentity: 'pi' },
+      ...(options.storedReviewer ? [{ handle: 'term-rev', connected: true, writable: true, agentIdentity: 'pi' }] : []),
     ];
     const next = (handle: string): string => {
       const queued = queue.get(handle)?.shift() ?? '';
       current[handle] = queued;
       return queued;
     };
+    let nonce = '';
     const run: OrcaRun = (_cmd, args) => {
       if (args[0] === 'repo' && args[1] === 'list') {
         return JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }] } });
@@ -1662,22 +1679,27 @@ describe('review conversation', () => {
       if (args[0] === 'terminal' && args[1] === 'send') {
         if (options.failSend) throw new Error(options.failSend);
         sends.push(args);
+        nonce = askedNonce(args[args.indexOf('--text') + 1]) || nonce;
         next(args[args.indexOf('--terminal') + 1]);
         return JSON.stringify({ ok: true, result: {} });
       }
       if (args[0] === 'terminal' && args[1] === 'read') {
         reads.push(args);
         const handle = args[args.indexOf('--terminal') + 1];
+        const tail = withNonce(current[handle] ?? '', nonce);
         return JSON.stringify({
           ok: true,
           result: {
-            terminal: { handle, status: 'running', tail: (current[handle] ?? '').split('\n'), nextCursor: reads.length },
+            terminal: { handle, status: 'running', tail: tail.split('\n'), nextCursor: reads.length },
           },
         });
       }
       if (args[0] === 'agent' && args[1] === 'launch') {
         launches.push(args);
-        terminals.push({ handle: 'term-rev', connected: true, writable: true, agentIdentity: 'pi' });
+        nonce = askedNonce(args[args.indexOf('--prompt') + 1]) || nonce;
+        if (!terminals.some((t) => t.handle === 'term-rev')) {
+          terminals.push({ handle: 'term-rev', connected: true, writable: true, agentIdentity: 'pi' });
+        }
         next('term-rev');
         return JSON.stringify({
           ok: true,
@@ -1701,7 +1723,7 @@ describe('review conversation', () => {
         const state = states.length ? states.shift() : 'done';
         return JSON.stringify({
           ok: true,
-          result: { entries: [{ kind: 'message', role: 'assistant', text }], state },
+          result: { entries: [{ kind: 'message', role: 'assistant', text: withNonce(text, nonce) }], state },
         });
       }
       if (args[0] === 'worktree' && args[1] === 'create') {
@@ -1832,6 +1854,225 @@ describe('review conversation', () => {
     ]);
     expect(parseMailBlocks('nothing here')).toEqual([]);
   });
+
+  it('still falls back to the terminal when orca agent read exits non-zero for a pi agent', () => {
+    const orca = reviewOrca({ replies: { 'term-rev': [findings(2), verdict(true)], 'term-main': [fix(), answer()] } });
+    const run: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'agent' && args[1] === 'read') {
+        throw new Error('Command failed: orca-ide agent read\n{"ok":false,"error":{"code":"agent_no_transcript","message":"Orca can\'t read pi transcripts"}}');
+      }
+      return orca.run(_cmd, args);
+    };
+    seed([finished({ reviewConfig: { enabled: true, rounds: 3 } })]);
+    const item = review(1, { run });
+    expect(orca.reads.some((args) => args[0] === 'agent' && args[1] === 'read')).toBe(false);
+    expect(orca.reads.some((args) => args[0] === 'terminal' && args[1] === 'read')).toBe(true);
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.messages.map((m) => `${m.from}:${m.kind}`)).toEqual([
+      'reviewer:findings', 'main:fix', 'reviewer:verdict', 'main:answer',
+    ]);
+  });
+
+  it('records the orca error code instead of the exit, for a real agent read failure', () => {
+    const orca = reviewOrca();
+    const run: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'agent' && args[1] === 'read') {
+        return JSON.stringify({ ok: false, error: { code: 'agent_not_found', message: 'no such agent' } });
+      }
+      return orca.run(_cmd, args);
+    };
+    seed([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => review(1, { run })).toThrow(/agent_not_found/);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.error).toContain('no such agent');
+    expect(item.review?.error).toContain('agent_not_found');
+  });
+
+  it('never reads the example block of its own prompt as a finding', () => {
+    const item = finished({ reviewConfig: { enabled: true, rounds: 3 } });
+    seed([item]);
+    const nonce = 'a1b2c3d4e5f60718';
+    const prompt = buildReviewPrompt(item, resolveReview(item, loadTodos(home)), nonce);
+    expect(prompt).toContain(nonce);
+    expect(prompt).toContain('<intec-mail nonce="<nonce>" kind="findings"');
+    expect(parseMailBlocks(prompt, { nonce })).toEqual([]);
+  });
+
+  it('reads the real reply, not the echoed prompt, in a terminal that carries the nonce', () => {
+    const orca = echoOrca({
+      'term-rev': [
+        (nonce) => `<intec-mail nonce="${nonce}" kind="findings" blocking="1">\nthiếu test\n</intec-mail>`,
+        (nonce) => `<intec-mail nonce="${nonce}" kind="verdict">\npass\n</intec-mail>`,
+      ],
+      'term-main': [
+        (nonce) => `<intec-mail nonce="${nonce}" kind="fix">\nđã thêm\n</intec-mail>`,
+        (nonce) => `<intec-mail nonce="${nonce}" kind="answer">\nđồng ý\n</intec-mail>`,
+      ],
+    });
+    seed([finished({ reviewConfig: { enabled: true, rounds: 3 } })]);
+    const item = review(1, { run: orca.run });
+    expect(orca.prompts[0]).toContain('<intec-mail nonce="<nonce>" kind="findings"');
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.messages.map((m) => `${m.from}:${m.kind}:${m.text}`)).toEqual([
+      'reviewer:findings:thiếu test', 'main:fix:đã thêm', 'reviewer:verdict:pass', 'main:answer:đồng ý',
+    ]);
+  });
+
+  it('fails with the round nonce when a terminal only echoes the prompt', () => {
+    const orca = echoOrca({});
+    seed([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => review(1, { run: orca.run })).toThrow(/review blocked/);
+    const nonce = /nonce ([0-9a-f]{16})/.exec(orca.prompts[0])?.[1] ?? '';
+    expect(nonce).toMatch(/^[0-9a-f]{16}$/);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.messages).toEqual([]);
+    expect(item.review?.error).toContain(nonce);
+    expect(item.review?.error).toContain('term-rev');
+  });
+
+  it('never accepts the placeholder block when a cursor delta starts mid-prompt', () => {
+    const orca = reviewOrca();
+    // What `terminal read --cursor` can return once the nonce line has scrolled past.
+    const placeholder = [
+      '<intec-mail nonce="<nonce>" kind="findings" blocking="2">',
+      'Tóm tắt ≤1000 ký tự: điểm chặn, kèm file/dòng.',
+      '</intec-mail>',
+    ];
+    const run: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'terminal' && args[1] === 'read') {
+        const handle = args[args.indexOf('--terminal') + 1];
+        return JSON.stringify({
+          ok: true,
+          result: { terminal: { handle, status: 'running', tail: placeholder, nextCursor: 1 } },
+        });
+      }
+      return orca.run(_cmd, args);
+    };
+    seed([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => review(1, { run })).toThrow(/review blocked/);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.messages).toEqual([]);
+    expect(item.review?.error).toContain('sent no review mail block with nonce');
+  });
+
+  it('still parses a mail block written before the nonce protocol', () => {
+    const text = [
+      '<intec-mail kind="findings" blocking="1">\ncũ\n</intec-mail>',
+      '<intec-mail nonce="ffffffffffffffff" kind="verdict">\npass\n</intec-mail>',
+    ].join('\n');
+    expect(parseMailBlocks(text)).toEqual([
+      { kind: 'findings', text: 'cũ', blocking: 1 },
+      { kind: 'verdict', text: 'pass' },
+    ]);
+    expect(parseMailBlocks(text, { nonce: 'ffffffffffffffff' })).toEqual([{ kind: 'verdict', text: 'pass' }]);
+  });
+
+  it('tells a reused reviewer the nonce of this run before its first answer', () => {
+    const orca = reviewOrca({ storedReviewer: true, replies: { 'term-rev': [verdict(true)], 'term-main': [answer()] } });
+    seed([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      reviewOrcaSessionId: 's-rev',
+      review: { state: 'running', round: 1, messages: [], reviewerTerminal: 'term-rev' },
+    })]);
+    expect(orca.launches).toEqual([]);
+    const item = review(1, { run: orca.run });
+    expect(orca.sends.map((args) => args[args.indexOf('--terminal') + 1])).toEqual(['term-rev', 'term-main']);
+    expect(orca.sends[0].join(' ')).toMatch(/\[intec-review vòng 1 nonce [0-9a-f]{16}\]/);
+    expect(item.review?.state).toBe('agreed');
+  });
+
+  it('shows a simulated review tree with the real finding, not the prompt example', () => {
+    const orca = echoOrca({
+      'term-rev': [
+        (nonce) => `<intec-mail nonce="${nonce}" kind="findings" blocking="1">\nthiếu test cho send-id\n</intec-mail>`,
+        (nonce) => `<intec-mail nonce="${nonce}" kind="verdict">\npass\n</intec-mail>`,
+      ],
+      'term-main': [
+        (nonce) => `<intec-mail nonce="${nonce}" kind="fix">\nđã thêm test\n</intec-mail>`,
+        (nonce) => `<intec-mail nonce="${nonce}" kind="answer">\nđồng ý\n</intec-mail>`,
+      ],
+    });
+    seed([finished({ reviewConfig: { enabled: true, rounds: 3 } })]);
+    review(1, { run: orca.run });
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, {}, ['show', '1']);
+    } finally {
+      console.log = original;
+    }
+    const shown = out.join('\n');
+    expect(shown).toContain('#1  job-1  done  branch feat/job-1');
+    expect(shown).toContain('review  agreed');
+    expect(shown).toContain('reviewer findings 1 blocking: thiếu test cho send-id');
+    expect(shown).toContain('main     fix');
+    expect(shown).toContain('⇒ reviewer pass + worker xác nhận');
+    expect(shown).not.toContain('Tóm tắt ≤1000');
+  });
+
+  /** A fake whose terminals echo everything typed into them, as a real terminal does. */
+  function echoOrca(replies: Record<string, ((nonce: string) => string)[]>): { run: OrcaRun; prompts: string[] } {
+    const prompts: string[] = [];
+    const sent: Record<string, string[]> = {};
+    const current: Record<string, string> = {};
+    const queue = new Map(Object.entries(replies).map(([handle, list]) => [handle, [...list]]));
+    const terminals = [{ handle: 'term-main', connected: true, writable: true, agentIdentity: 'pi' }];
+    const nonceOf = (): string => /nonce ([0-9a-f]{16})/.exec(prompts[0] ?? '')?.[1] ?? '';
+    const next = (handle: string): void => {
+      const template = queue.get(handle)?.shift();
+      current[handle] = template ? template(nonceOf()) : '';
+    };
+    const echo = (handle: string, text: string): void => {
+      sent[handle] = [...(sent[handle] ?? []), text];
+    };
+    const run: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'repo' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }] } });
+      }
+      if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+      if (args[0] === 'terminal' && args[1] === 'list') return JSON.stringify({ ok: true, result: { terminals } });
+      if (args[0] === 'agent' && args[1] === 'launch') {
+        const prompt = args[args.indexOf('--prompt') + 1];
+        prompts.push(prompt);
+        if (!terminals.some((t) => t.handle === 'term-rev')) {
+          terminals.push({ handle: 'term-rev', connected: true, writable: true, agentIdentity: 'pi' });
+        }
+        // The launched agent shows the brief in its terminal, exactly like a person would see it.
+        echo('term-rev', prompt);
+        next('term-rev');
+        return JSON.stringify({
+          ok: true,
+          result: {
+            launch: {
+              outcome: { kind: 'terminal', handle: 'term-rev', sessionId: 's-rev' },
+              prompt: { outcome: 'handed-to-terminal' },
+              receipt: { detail: 'started in a terminal' },
+              operationId: 'op-rev',
+            },
+          },
+        });
+      }
+      if (args[0] === 'terminal' && args[1] === 'send') {
+        const handle = args[args.indexOf('--terminal') + 1];
+        echo(handle, args[args.indexOf('--text') + 1]);
+        next(handle);
+        return JSON.stringify({ ok: true, result: {} });
+      }
+      if (args[0] === 'terminal' && args[1] === 'read') {
+        const handle = args[args.indexOf('--terminal') + 1];
+        const tail = [...(sent[handle] ?? []).join('\n').split('\n'), ...(current[handle] ?? '').split('\n')];
+        return JSON.stringify({ ok: true, result: { terminal: { handle, status: 'running', tail, nextCursor: 1 } } });
+      }
+      if (args[0] === 'agent' && args[1] === 'read') {
+        throw new Error('Command failed: orca-ide agent read\n{"ok":false,"error":{"code":"agent_no_transcript","message":"Orca can\'t read pi transcripts"}}');
+      }
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+    return { run, prompts };
+  }
 });
 
 describe('review in a queue pass', () => {
@@ -1960,6 +2201,7 @@ function reviewOrcaPass(options: {
   const queue = new Map(Object.entries(options.replies ?? {}).map(([key, value]) => [key, [...value]]));
   const current: Record<string, string> = {};
   const terminals = [{ handle: 'term-main', connected: true, writable: true, agentIdentity: 'pi' }];
+  let nonce = '';
   const run: OrcaRun = (_cmd, args) => {
     if (args[0] === 'repo' && args[1] === 'list') {
       return JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }] } });
@@ -1968,15 +2210,17 @@ function reviewOrcaPass(options: {
     if (args[0] === 'terminal' && args[1] === 'list') return JSON.stringify({ ok: true, result: { terminals } });
     if (args[0] === 'terminal' && args[1] === 'send') {
       if (options.failSend) throw new Error(options.failSend);
+      nonce = askedNonce(args[args.indexOf('--text') + 1]) || nonce;
       const handle = args[args.indexOf('--terminal') + 1];
       current[handle] = queue.get(handle)?.shift() ?? '';
       return JSON.stringify({ ok: true, result: {} });
     }
     if (args[0] === 'terminal' && args[1] === 'read') {
       const handle = args[args.indexOf('--terminal') + 1];
+      const tail = withNonce(current[handle] ?? '', nonce);
       return JSON.stringify({
         ok: true,
-        result: { terminal: { handle, status: 'running', tail: (current[handle] ?? '').split('\n'), nextCursor: 3 } },
+        result: { terminal: { handle, status: 'running', tail: tail.split('\n'), nextCursor: 3 } },
       });
     }
     if (args[0] === 'agent' && args[1] === 'read') {
@@ -1984,6 +2228,7 @@ function reviewOrcaPass(options: {
     }
     if (args[0] === 'agent' && args[1] === 'launch') {
       launches.push(args);
+      nonce = askedNonce(args[args.indexOf('--prompt') + 1]) || nonce;
       terminals.push({ handle: 'term-rev', connected: true, writable: true, agentIdentity: 'pi' });
       current['term-rev'] = queue.get('term-rev')?.shift() ?? '';
       return JSON.stringify({
