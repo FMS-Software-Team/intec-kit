@@ -3578,6 +3578,8 @@ interface MailRead {
   cursor: number | null;
   /** JSONL only: message entries in the tail; a higher count than the last poll is real progress. */
   progress?: number;
+  /** JSONL only: fingerprint of the newest real activity, which is what renews a wait. */
+  progressKey?: string | null;
   /** JSONL only: every parsed entry, so the turn after the current prompt can be examined. */
   messages?: PiSessionMessage[];
 }
@@ -3681,6 +3683,7 @@ function readPiJsonlMail(target: ReviewTarget, peers: readonly ReviewTarget[] = 
     source: read.file,
     cursor: null,
     progress: read.activityCount,
+    progressKey: read.lastActivityKey,
     messages: read.messages,
   };
 }
@@ -3848,6 +3851,7 @@ function awaitReviewMail(
   const hardDeadline = start + turn.hardCapMs;
   let idleDeadline = start + idleMs;
   let progressSeen: number | null = null;
+  let activitySeen: string | null = null;
   let screenSeen: string | null = null;
   let reminders = 0;
   let failures = 0;
@@ -3895,11 +3899,27 @@ function awaitReviewMail(
     // Only this party's own activity renews its wait; a long tool-run or a new message counts.
     let progressed = false;
     if (read.via === 'jsonl') {
-      const count = read.progress ?? 0;
-      if (progressSeen === null || count < progressSeen) progressSeen = count;
-      else if (count > progressSeen) {
-        progressSeen = count;
-        progressed = true;
+      if (read.progressKey === undefined) {
+        // A read that does not report a fingerprint falls back to the entry count of the tail.
+        const count = read.progress ?? 0;
+        if (progressSeen === null || count < progressSeen) progressSeen = count;
+        else if (count > progressSeen) {
+          progressSeen = count;
+          progressed = true;
+        }
+      } else {
+        // A fingerprint of the newest real activity: appending a summary or a draft does not
+        // renew the wait, and the count no longer has to fit in one tail window.
+        const key = read.progressKey;
+        if (key === null) {
+          // A rotated or truncated file has no activity to compare against; wait again from zero.
+          activitySeen = null;
+        } else if (activitySeen === null) {
+          activitySeen = key;
+        } else if (key !== activitySeen) {
+          activitySeen = key;
+          progressed = true;
+        }
       }
     } else if (read.via === 'transcript') {
       progressed = read.state === 'working';

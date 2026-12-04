@@ -3632,6 +3632,37 @@ describe('review progress, protocol reminders and resume context', () => {
     expect(fake.clock).toBe(1000);
   });
 
+  it('renews past the tail window with the activity fingerprint, not the entry count', () => {
+    const fake = piFake({
+      onSend: (terminal, text) => {
+        if (terminal === 'term-main' && text.includes('[review kết luận]')) fake.worker(answer());
+      },
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    // A session already longer than the tail window: the count inside it saturates, so only the
+    // fingerprint of the newest activity can still tell that this party keeps working.
+    const activity = (id: string, at: string, text: string): string => JSON.stringify({
+      type: 'message',
+      id,
+      timestamp: at,
+      message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text }] },
+    });
+    fs.mkdirSync(path.dirname(fake.reviewerFile), { recursive: true });
+    const filler = Array.from({ length: 520 }, (_unused, i) => activity(`old-${i}`, `2026-12-04T00:00:00.${String(i).padStart(3, '0')}Z`, `việc cũ ${i}`));
+    fs.appendFileSync(fake.reviewerFile, `${filler.join('\n')}\n`);
+    const item = reviewWithClock(fake, {
+      timeoutMs: 600_000,
+      pollMs: 100_000,
+      onSleep: (n) => {
+        fs.appendFileSync(fake.reviewerFile, `${activity(`new-${n}`, `2026-12-04T01:00:00.${String(n).padStart(3, '0')}Z`, `việc mới ${n}`)}\n`);
+        if (n === 10) fake.reviewer(verdict(true));
+      },
+    });
+    // Ten renewals can only happen if the fingerprint moved while the window stayed full.
+    expect(fake.clock).toBeGreaterThan(600_000);
+    expect(item.review?.state).toBe('agreed');
+  });
+
   it('never renews a party wait with the other party activity', () => {
     const fake = piFake();
     seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
