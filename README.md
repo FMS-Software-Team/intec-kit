@@ -212,9 +212,9 @@ lập runner: `runner: "pi"` là một field, không phải hình dạng riêng 
 | `intec todo list [--json] [--all]` | xem queue; mặc định ẩn `approved`/`cancelled`. Todo có agent đang chờ người hiện `running (chờ bạn)` theo lượt đồng bộ gần nhất |
 | `intec todo ask [--json]` | đồng bộ với Orca rồi liệt kê các agent đang chờ bạn (`blocked`/`waiting` trong `orca agent list`), kèm tin nhắn cuối của agent (thường là câu hỏi) và lệnh trả lời |
 | `intec todo reply <id> <câu trả lời>` / `--text-file <f>\|-` | gõ câu trả lời vào terminal của agent trong worktree todo (`orca terminal send --enter`) như người ngồi trước bàn phím; báo lỗi nếu không có hoặc có nhiều hơn một terminal agent đang mở |
-| `intec todo send <id> <yêu cầu>` / `--text-file <f>\|-` | giao thêm việc hoặc yêu cầu chỉnh sửa cho worker của một todo `done`/`failed` đã có worktree, rồi đưa todo về `running`. Còn đúng một terminal của chính agent đó trong worktree thì gõ yêu cầu vào đó và giữ phiên cũ; không còn terminal agent thì `orca agent launch --worktree path:<worktree>` mở agent mới trong worktree đã có (cần model cấu hình). Terminal shell thường không bao giờ bị gõ vào; có từ hai terminal agent trở lên thì từ chối và báo gửi trong Orca. Không chờ slot vì worktree đã thuộc todo; `runs/<id>.json` được giữ nguyên |
+| `intec todo send <id> <yêu cầu>` / `--text-file <f>\|-` | giao thêm việc hoặc yêu cầu chỉnh sửa cho worker của một todo `done`/`failed` đã có worktree, rồi đưa todo về `running`. Còn đúng một terminal của chính agent đó trong worktree thì gõ yêu cầu vào đó và giữ phiên cũ; không còn terminal agent thì `orca agent launch --worktree path:<worktree>` mở agent mới trong worktree đã có (cần model cấu hình). Terminal shell thường không bao giờ bị gõ vào; có từ hai terminal agent trở lên thì từ chối và báo gửi trong Orca. Không chờ slot vì worktree đã thuộc todo; file `runs/<id>.json` của worker được đặt lại `phase: working`, `report: null`, `reportMissing: false` (giữ `sessionId`/`workspace`/`startedAt`) để lượt trạng thái kế tiếp không đọc kết luận cũ thành `done` sớm; nhánh launch xoá run cũ như `retry` |
 | `intec todo show <id>` | in một todo dạng cây: `#id state branch`, worktree, rồi nhánh `review` với từng tin (`giờ from kind blocking text`) và dòng kết luận. Todo chưa review in `review: -` |
-| `intec todo review <id> [--attempt <n>]` | chạy ngay cuộc review hai phiên cho một todo `done` (bỏ qua điều kiện `--review`); mở `attempt` mới, hoặc nhận đúng `--attempt` mà tiến trình nền đã claim. Cần worktree và model review, in lại cây sau khi xong |
+| `intec todo review <id> [--attempt <n>] [--review-timeout <giây>]` | chạy ngay cuộc review hai phiên cho một todo `done` (bỏ qua điều kiện `--review`); mở `attempt` mới, hoặc nhận đúng `--attempt` mà tiến trình nền đã claim. Cần worktree và model review, in lại cây sau khi xong |
 | `intec todo run` | một lượt rồi thoát: đồng bộ trạng thái từ `orca-ide agent list --json`, trả slot cho agent đã done hoặc biến mất, giao theo thứ tự id tới khi đủ N, chạy `verify` của các todo đã xong việc, rồi **claim + spawn tiến trình review nền** (`<2s`, không chờ review) cho todo `done` có `--review`; lượt sau thu hồi claim có pid đã chết |
 | `intec todo verify <id> [--dry-run] [--json]` | chạy `up/health/seed/test/down` của dự án ngay trong worktree của worker (không mở phiên agent thứ hai), bơm 6 biến `QA_*`, kết luận lấy từ exit code; `--dry-run` in kế hoạch mà không chạy lệnh nào |
 | `intec todo stack list` / `stack reap [--apply]` | xem container QA có nhãn `intec.qa=1` và các container "nghi stack bỏ quên" (không nhãn, chỉ để đọc); `reap` mặc định dry-run, chỉ xoá thật khi `--apply`, và **không bao giờ** chạm container thiếu nhãn |
@@ -363,14 +363,33 @@ defaults:
     agent: pi         # mặc định: agent đã resolve của worker
     model: ...        # mặc định: model đã resolve của worker
     effort: high      # mặc định: effort đã resolve của worker
-    turnTimeoutSeconds: 1800   # trần mỗi lượt chờ một bên trả lời, 60..7200 (mặc định 1800)
+    turnTimeoutSeconds: 1800   # idle timeout mỗi lượt chờ một bên trả lời, 60..7200 (mặc định 1800); trần cứng 7200
     maxParallel: 2    # số review chạy song song, 1..10 (mặc định 2)
 ```
 
-Một lượt chờ tối đa `defaults.review.turnTimeoutSeconds` giây (per-todo ghi đè được bằng
-`reviewConfig`), và cờ `intec todo review <id> --review-timeout <giây>` ghi đè cho đúng lần chạy đó.
-Giá trị ngoài 60..7200 hoặc không phải số nguyên làm `todos.yaml` báo lỗi ngay khi đọc queue, không
-âm thầm quay về mặc định.
+Mỗi lượt chờ là **idle timeout** theo tiến triển, không phải wall-clock cứng. Deadline chỉ được đẩy
+lên khi **bên đang chờ** có hoạt động thật: file session của `pi` thêm entry `message` có text hoặc
+`stopReason: "toolUse"` (không tính dòng `type: "custom"` hay entry chỉ có thinking), transcript Orca
+đang `working`, hoặc màn hình terminal có dòng nội dung mới (repaint/spinner giữ nguyên nội dung
+không tính). Mỗi lần như vậy `deadline = min(now + turnTimeoutSeconds, start + 7200s)`; chạm trần
+cứng thì `blocked` với lý do `hard cap 7200s`. Giá trị cấu hình **dưới 600s** được giữ nguyên làm trần
+cứng — đặt `--review-timeout 60` thì không bao giờ chờ quá 60s dù bên kia vẫn chạy. Per-todo ghi đè
+bằng `reviewConfig`, và cờ `intec todo review <id> --review-timeout <giây>` ghi đè cho đúng lần chạy
+đó. Giá trị ngoài 60..7200 hoặc không phải số nguyên làm `todos.yaml` báo lỗi ngay khi đọc queue,
+không âm thầm quay về mặc định. Lỗi đọc thoáng qua (file đang rotate, CLI bận) được thử lại tối đa 3
+lần liên tiếp trước khi `blocked`.
+
+Phiên `pi` kết thúc lượt (`stopReason: "stop"`) mà thiếu khối `<intec-mail nonce="...">` được nhắc lại
+đúng protocol tối đa **2 lần** vào chính terminal của nó (giữ nguyên nonce, vòng và attempt, không bắn
+thêm notify); hết 2 lần vẫn thiếu thì `blocked` **ngay** với `without <intec-mail> after 2 reminders`,
+không chờ hết idle timeout. `stopReason` là `aborted`/`error`/`length`, hoặc terminal đã đóng trước khi
+nhắc được, cũng `blocked` ngay với lý do riêng. Bộ đếm nhắc reset theo từng vòng và từng attempt.
+
+Attempt mới sau `blocked` vẫn launch reviewer sạch, nhưng prompt có thêm mục **Lịch sử từ các attempt
+trước**: tối đa 6.000 ký tự (mới nhất trước, cắt thân mail chứ không cắt header `at`/`from`/`kind`/
+`blocking`, nonce cũ bị ẩn) kèm nhãn cảnh báo rằng đó không phải kết luận hiện tại; protocol và nonce
+hợp lệ của lượt này được in **sau** phần lịch sử. Toàn bộ `review.messages` của các attempt trước vẫn
+nằm trong `todos.yaml` và `intec todo show <id>`.
 
 Thứ tự ưu tiên: `review:` của dự án (`projects.yaml`) > `defaults.review` > giá trị đã resolve của
 worker cho agent/model/effort; riêng `enabled`/`rounds` lấy từ `reviewConfig` per-todo > `defaults.review`
@@ -399,7 +418,11 @@ theo thứ tự: transcript Orca (`orca agent read`) khi agent có transcript �
 (`~/.pi/agent/sessions/--<worktree>--/*.jsonl`, file `.jsonl` mới nhất theo mtime, chỉ lấy lượt
 assistant, đọc 2 MB/500 dòng cuối) → màn hình terminal (`orca terminal read --cursor`). Nhờ vậy
 agent `pi` — thứ Orca không đọc được transcript (`agent_no_transcript`) và có lúc không render đủ
-thẻ mail ra màn hình — vẫn trả lời được bình thường. `intec todo show <id>` in dòng
+thẻ mail ra màn hình — vẫn trả lời được bình thường. Việc chọn file `.jsonl` của từng bên chỉ khớp
+needle trong entry `message.role === "user"` (không khớp `toolResult`/`assistant`/`custom`, nên một
+worker đọc `src/todos.ts` không bao giờ làm file của nó bị nhận nhầm là reviewer) và loại trừ file
+đã nhận của bên đối diện bằng `excludeFiles`; chưa xác định được file thì tiếp tục chờ trong deadline
+thay vì chốt vào file duy nhất, và lần chọn đầu tiên được giữ (sticky) suốt các vòng sau. `intec todo show <id>` in dòng
 `↳ đọc jsonl|transcript|terminal:<nguồn> · trần <giây>s/lượt` để biết lần trước đọc từ đâu. Mỗi lần
 ghi queue đều sau khi gửi xong và dưới `withLock`; lỗi launch/gửi/đọc ⇒ `review.state = blocked`
 cộng một dòng log, lượt `todo run` không hỏng.

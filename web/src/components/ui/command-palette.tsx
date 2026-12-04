@@ -126,14 +126,18 @@ export function CommandPalette({
       },
     ];
 
-    const todoItems: PaletteAction[] = snapshot.todos.slice(0, 40).map((todo) => ({
-      id: `todo-${todo.id}`,
-      group: 'Todos',
-      label: `#${todo.id} ${todo.name}`,
-      hint: `${todo.projects.join(', ')} · ${todo.state}${todo.model ? ` · ${todo.model}` : ''}`,
-      icon: TerminalSquare,
-      run: () => onOpenTodo(todo.id),
-    }));
+    const todoItems: PaletteAction[] = snapshot.todos.slice(0, 40).map((todo) => {
+      // The todo's own snapshot is null on a fresh queue; the resolved runner still names a model.
+      const model = todo.run?.model ?? todo.runner?.model ?? todo.model;
+      return {
+        id: `todo-${todo.id}`,
+        group: 'Todos',
+        label: `#${todo.id} ${todo.name}`,
+        hint: `${todo.projects.join(', ')} · ${todo.state}${model ? ` · ${model}` : ''}`,
+        icon: TerminalSquare,
+        run: () => onOpenTodo(todo.id),
+      };
+    });
 
     const projectItems: PaletteAction[] = snapshot.projects.map((p) => ({
       id: `proj-${p.name}`,
