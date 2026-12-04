@@ -101,16 +101,8 @@ function readTail(file: string, maxBytes: number): string {
   }
 }
 
-/** The text of an assistant message entry, or '' for any other JSONL line. */
-function assistantTextOf(entry: unknown): string {
-  if (!entry || typeof entry !== 'object') return '';
-  const record = entry as Record<string, unknown>;
-  if (record.type !== 'message') return '';
-  const message = record.message;
-  if (!message || typeof message !== 'object') return '';
-  const body = message as Record<string, unknown>;
-  if (body.role !== 'assistant') return '';
-  const content = body.content;
+/** The text of one message body: a plain string, or the text parts of an array. */
+function textOf(content: unknown): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
   const parts: string[] = [];
@@ -122,6 +114,24 @@ function assistantTextOf(entry: unknown): string {
     parts.push(piece.text);
   }
   return parts.join('\n');
+}
+
+/** Wrapping and echo change whitespace only; a comparison ignores that difference. */
+function normalizeText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/** The roles pi writes while a turn runs; only these entries count as activity. */
+const PROGRESS_ROLES: readonly string[] = ['assistant', 'user', 'toolResult'];
+
+/** One `message` entry of a pi session file, as a review needs to see it. */
+export interface PiSessionMessage {
+  /** Position among the parsed message entries, oldest first. */
+  index: number;
+  role: string;
+  /** Text parts joined; '' for a tool result or a thinking-only turn. */
+  text: string;
+  stopReason: string | null;
 }
 
 export interface PiSessionOptions {
@@ -139,21 +149,16 @@ export function piSessionTail(file: string, options: PiSessionOptions = {}): str
   }
 }
 
-/** Whether the tail of a session file mentions `needle`, which is how one party's file is found. */
-export function piSessionHasText(file: string, needle: string, options: PiSessionOptions = {}): boolean {
-  if (!needle) return false;
-  return piSessionTail(file, options).includes(needle);
-}
-
 /**
- * The assistant turns of one session file, oldest first. A broken or torn line (a file being
- * written, or the truncated first line of the tail) is skipped instead of throwing.
+ * Every parseable `message` entry of the tail, oldest first. A broken or torn line (a file being
+ * written, or the truncated first line of the tail) is skipped instead of throwing; a line of any
+ * other type (`session`, `model_change`, `custom_message`, …) carries no turn and is skipped too.
  */
-export function piAssistantText(file: string, options: PiSessionOptions = {}): string {
+export function piSessionMessages(file: string, options: PiSessionOptions = {}): PiSessionMessage[] {
   const tail = piSessionTail(file, options);
-  if (!tail) return '';
+  if (!tail) return [];
   const lines = tail.split('\n').slice(-(options.maxLines ?? PI_SESSION_TAIL_LINES));
-  const texts: string[] = [];
+  const messages: PiSessionMessage[] = [];
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -163,16 +168,122 @@ export function piAssistantText(file: string, options: PiSessionOptions = {}): s
     } catch {
       continue;
     }
-    const text = assistantTextOf(entry);
-    if (text) texts.push(text);
+    if (!entry || typeof entry !== 'object') continue;
+    const record = entry as Record<string, unknown>;
+    if (record.type !== 'message') continue;
+    const message = record.message;
+    if (!message || typeof message !== 'object') continue;
+    const body = message as Record<string, unknown>;
+    const role = typeof body.role === 'string' ? body.role : '';
+    messages.push({
+      index: messages.length,
+      role,
+      text: textOf(body.content),
+      stopReason: typeof body.stopReason === 'string' ? body.stopReason : null,
+    });
   }
-  return texts.join('\n');
+  return messages;
 }
 
-export interface PiSessionRead {
+/** What one poll of a session file can say about the turn that is running in it. */
+export interface PiSessionSnapshot {
+  /** Every parseable `message` entry of the tail, oldest first. */
+  messages: PiSessionMessage[];
+  /** The assistant turns of the whole tail, in order; this is what a review reads as mail. */
+  text: string;
+  /** Every message entry, whatever it contains. */
+  messageCount: number;
+  /** Entries that prove real work: a tool result, a turn with text, or a turn that called a tool. */
+  activityCount: number;
+}
+
+/**
+ * A message entry is activity when it carries text, when it is a tool result, or when it is an
+ * assistant turn that stopped for a tool call. An assistant entry with only thinking parts and no
+ * tool call is a draft, not progress.
+ */
+function isActivity(message: PiSessionMessage): boolean {
+  if (!PROGRESS_ROLES.includes(message.role)) return false;
+  if (message.role !== 'assistant') return true;
+  return Boolean(message.text) || message.stopReason === 'toolUse';
+}
+
+/** One read of the tail: the assistant text plus the entries that prove activity. */
+export function piSessionSnapshot(file: string, options: PiSessionOptions = {}): PiSessionSnapshot {
+  const messages = piSessionMessages(file, options);
+  const texts = messages
+    .filter((message) => message.role === 'assistant' && message.text)
+    .map((message) => message.text);
+  return {
+    messages,
+    text: texts.join('\n'),
+    messageCount: messages.length,
+    activityCount: messages.filter(isActivity).length,
+  };
+}
+
+/**
+ * The assistant turns of one session file, oldest first. A broken or torn line (a file being
+ * written, or the truncated first line of the tail) is skipped instead of throwing.
+ */
+export function piAssistantText(file: string, options: PiSessionOptions = {}): string {
+  return piSessionSnapshot(file, options).text;
+}
+
+/**
+ * Whether one session file carries `needle` as something intec typed into that terminal. Only user
+ * entries count: an assistant turn or a tool result that merely quotes the same text (a worker
+ * reading `src/todos.ts`, for example) must never identify a file as the other party's session.
+ */
+export function piSessionHasText(file: string, needle: string, options: PiSessionOptions = {}): boolean {
+  const wanted = normalizeText(needle);
+  if (!wanted) return false;
+  return piSessionMessages(file, options)
+    .some((message) => message.role === 'user' && normalizeText(message.text).includes(wanted));
+}
+
+/** What one poll can say about the turn that followed a prompt intec typed. */
+export interface PiTurnState {
+  /** Role of the last message entry after the prompt. */
+  role: string;
+  /** `stopReason` of that entry when it is an assistant turn; null otherwise. */
+  stopReason: string | null;
+  /** Assistant text written after the prompt, joined. */
+  text: string;
+}
+
+/**
+ * The turn that follows the newest user entry carrying `anchor` (the marker intec typed for this
+ * round). Anchoring matters: without it, the `stopReason: "stop"` of an earlier turn would be read
+ * as this round's ending. Null when the prompt is not in the tail yet.
+ */
+export function piTurnAfter(messages: PiSessionMessage[], anchor: string): PiTurnState | null {
+  const wanted = normalizeText(anchor);
+  if (!wanted) return null;
+  let at = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role === 'user' && normalizeText(message.text).includes(wanted)) {
+      at = i;
+      break;
+    }
+  }
+  if (at < 0 || at === messages.length - 1) return null;
+  const after = messages.slice(at + 1);
+  const last = after[after.length - 1];
+  return {
+    role: last.role,
+    stopReason: last.role === 'assistant' ? last.stopReason : null,
+    text: after
+      .filter((message) => message.role === 'assistant' && message.text)
+      .map((message) => message.text)
+      .join('\n'),
+  };
+}
+
+export interface PiSessionRead extends PiSessionSnapshot {
   /** Absolute path of the session file the text came from. */
   file: string;
-  text: string;
 }
 
 /** How one party's session file is recognised among the sessions of the same worktree. */
@@ -181,33 +292,43 @@ export interface PiSessionSource {
   sticky?: string | null;
   /** Text intec typed into that party's terminal, which only that party's session carries. */
   needle?: string | null;
+  /** Every needle typed for this party so far, so the sticky file survives a round change. */
+  needles?: string[] | null;
+  /** Session files already resolved as the other party, which this search must never return. */
+  excludeFiles?: string[] | null;
 }
 
 /** Anything beyond this many sessions in one worktree is not worth scanning on every poll. */
 const MAX_CANDIDATES = 8;
 
 /**
- * The session file of one party. The sticky file wins while it exists; a needle (the text typed
- * into that terminal) tells two sessions of the same worktree apart, so a worker's session is never
- * read as the reviewer's reply. Null when no file carries the needle yet: pi may still be starting.
+ * The session file of one party. The sticky file wins while it exists and still carries a needle
+ * typed for this party; a needle tells two sessions of the same worktree apart, so a worker's
+ * session is never read as the reviewer's reply. `excludeFiles` is applied symmetrically before
+ * every step, fallback included. Null when no file is identified yet: pi may still be starting, and
+ * guessing would latch onto the other party's file.
  */
 export function findPiSessionFile(
   home: string,
   worktreePath: string | null | undefined,
   source: PiSessionSource = {},
 ): string | null {
+  const excluded = new Set((source.excludeFiles ?? []).filter((file): file is string => Boolean(file)));
+  const needles = [...new Set([
+    ...(source.needles ?? []),
+    ...(source.needle ? [source.needle] : []),
+  ].filter((needle): needle is string => Boolean(needle)))].map(normalizeText).filter(Boolean);
+  const matches = (file: string): boolean => needles.some((needle) => piSessionHasText(file, needle));
   const sticky = source.sticky ?? null;
-  const needle = source.needle ?? null;
-  if (sticky && isFile(sticky) && (!needle || piSessionHasText(sticky, needle))) return sticky;
+  if (sticky && !excluded.has(sticky) && isFile(sticky) && (needles.length === 0 || matches(sticky))) return sticky;
   const dir = piSessionDir(home, worktreePath);
   if (!dir) return null;
-  const candidates = piSessionFiles(dir).slice(0, MAX_CANDIDATES);
-  if (!needle) return candidates[0] ?? null;
-  const match = candidates.find((file) => piSessionHasText(file, needle));
-  if (match) return match;
-  // A worktree with a single session cannot be confused with another party, so it still answers
-  // when pi stored the typed text differently from what intec sent.
-  return candidates.length === 1 ? candidates[0] : null;
+  const candidates = piSessionFiles(dir).filter((file) => !excluded.has(file)).slice(0, MAX_CANDIDATES);
+  if (needles.length === 0) {
+    // Two sessions of one worktree cannot be told apart without a needle, so none is guessed.
+    return candidates.length === 1 ? candidates[0] : null;
+  }
+  return candidates.find(matches) ?? null;
 }
 
 /** The session file a review reads; kept for callers that only have a sticky path. */
@@ -219,7 +340,7 @@ export function piSessionFile(
   return findPiSessionFile(home, worktreePath, { sticky });
 }
 
-/** Assistant text of one party's session, or null when pi never wrote it there. */
+/** One party's session, or null when pi never wrote a file this party can be identified in. */
 export function readPiSessionMail(
   home: string,
   worktreePath: string | null | undefined,
@@ -228,5 +349,5 @@ export function readPiSessionMail(
 ): PiSessionRead | null {
   const file = findPiSessionFile(home, worktreePath, source);
   if (!file) return null;
-  return { file, text: piAssistantText(file, options) };
+  return { file, ...piSessionSnapshot(file, options) };
 }

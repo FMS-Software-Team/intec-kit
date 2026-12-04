@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  newestPiSessionFile, piAssistantText, piSessionDir, piSessionDirName, piSessionFile, piSessionsRoot,
+  findPiSessionFile, newestPiSessionFile, piAssistantText, piSessionDir, piSessionDirName, piSessionFile,
+  piSessionHasText, piSessionMessages, piSessionSnapshot, piSessionsRoot, piTurnAfter,
   readPiSessionMail,
 } from '../src/pi-session.js';
 
@@ -18,16 +19,29 @@ afterEach(() => {
 });
 
 /** One pi JSONL line: an assistant turn whose text parts are the reply. */
-function assistant(text: string, extra: unknown[] = []): string {
+function assistant(text: string, extra: unknown[] = [], stopReason?: string): string {
   return JSON.stringify({
     type: 'message',
     id: 'x',
-    message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'draft' }, ...extra, { type: 'text', text }] },
+    message: {
+      role: 'assistant',
+      stopReason,
+      content: [{ type: 'thinking', thinking: 'draft' }, ...extra, { type: 'text', text }],
+    },
   });
 }
 
 const user = (text: string): string => JSON.stringify({ type: 'message', message: { role: 'user', content: text } });
+const userParts = (text: string): string => JSON.stringify({
+  type: 'message', message: { role: 'user', content: [{ type: 'text', text }] },
+});
 const tool = (text: string): string => JSON.stringify({ type: 'message', message: { role: 'toolResult', content: text } });
+/** The advisor summary pi writes as a non-message line; it must never count as a turn. */
+const custom = (text: string): string => JSON.stringify({ type: 'custom_message', customType: 'summary', content: text });
+/** An assistant turn with no text part: a thinking-only entry is not progress and carries no mail. */
+const thinkingOnly = (): string => JSON.stringify({
+  type: 'message', message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'thinking', thinking: 'draft' }] },
+});
 
 /** The directory pi would use for a worktree, created under the temp home. */
 function sessionDir(worktreePath: string): string {
@@ -135,8 +149,8 @@ describe('pi session mail', () => {
     fs.utimesSync(reviewer, new Date('2026-12-03T09:00:00Z'), new Date('2026-12-03T09:00:00Z'));
     fs.utimesSync(worker, new Date('2026-12-03T11:00:00Z'), new Date('2026-12-03T11:00:00Z'));
 
-    // Newest wins when nothing identifies the party.
-    expect(readPiSessionMail(home, '/w/job-1')?.file).toBe(worker);
+    // Two sessions with nothing to tell them apart: no file is guessed.
+    expect(readPiSessionMail(home, '/w/job-1')).toBeNull();
     // The needle finds the reviewer's own session even though the worker wrote last.
     expect(readPiSessionMail(home, '/w/job-1', { needle: 'Bạn là reviewer thứ hai trong' })?.file).toBe(reviewer);
     expect(readPiSessionMail(home, '/w/job-1', { needle: 'Bạn là reviewer thứ hai trong' })?.text)
@@ -145,11 +159,90 @@ describe('pi session mail', () => {
     expect(readPiSessionMail(home, '/w/job-1', { needle: 'chưa từng được gõ' })).toBeNull();
   });
 
-  it('uses the only session of a worktree even when the typed text was stored differently', () => {
+  it('matches a needle in a user entry written as a string or as text parts', () => {
+    const dir = sessionDir('/w/parts');
+    const plain = path.join(dir, 'plain.jsonl');
+    const parts = path.join(dir, 'parts.jsonl');
+    fs.writeFileSync(plain, `${user('Chạy /ak-cook cho todo 7')}\n`);
+    fs.writeFileSync(parts, `${userParts('[intec role=reviewer todo=7 attempt=1]')}\n`);
+    expect(piSessionHasText(plain, 'todo 7')).toBe(true);
+    expect(piSessionHasText(parts, '[intec role=reviewer todo=7 attempt=1]')).toBe(true);
+    // Wrapping inside the file is whitespace, not different text.
+    expect(piSessionHasText(parts, '[intec role=reviewer   todo=7')).toBe(true);
+  });
+
+  it('never matches the needle in an assistant, tool result or custom line', () => {
+    const dir = sessionDir('/w/noise');
+    const file = path.join(dir, 'noise.jsonl');
+    const lines = [
+      assistant('[intec role=reviewer todo=9 attempt=1] được đọc lại bởi tool'),
+      tool('[intec role=reviewer todo=9 attempt=1]'),
+      custom('[intec role=reviewer todo=9 attempt=1]'),
+    ];
+    fs.writeFileSync(file, `${lines.join('\n')}\n`);
+    expect(piSessionHasText(file, '[intec role=reviewer todo=9 attempt=1]')).toBe(false);
+    expect(findPiSessionFile(home, '/w/noise', { needle: '[intec role=reviewer todo=9 attempt=1]' })).toBeNull();
+  });
+
+  it('only uses the single session when the needle actually matches it', () => {
     const dir = sessionDir('/w/solo');
     const file = path.join(dir, 'only.jsonl');
     fs.writeFileSync(file, `${user('khác hoàn toàn')}\n${assistant('x')}\n`);
-    expect(readPiSessionMail(home, '/w/solo', { needle: 'không có trong file' })?.file).toBe(file);
+    // pi may still be starting: latching onto a file that does not carry the typing is wrong.
+    expect(findPiSessionFile(home, '/w/solo', { needle: 'chưa được ghi' })).toBeNull();
+    fs.appendFileSync(file, `${user('chưa được ghi trong lần chờ')}\n`);
+    expect(findPiSessionFile(home, '/w/solo', { needle: 'chưa được ghi' })).toBe(file);
+  });
+
+  it('excludes the other party session symmetrically', () => {
+    const dir = sessionDir('/w/job-1');
+    const worker = path.join(dir, 'worker.jsonl');
+    const reviewer = path.join(dir, 'reviewer.jsonl');
+    // Both files carry both needles, as a reused prompt echo would.
+    const both = `${user('[intec role=reviewer todo=1 attempt=1]')}\n${user('[review vòng 1/4] Reviewer gửi findings:')}\n`;
+    fs.writeFileSync(worker, both);
+    fs.writeFileSync(reviewer, both);
+    fs.utimesSync(worker, new Date('2026-12-03T11:00:00Z'), new Date('2026-12-03T11:00:00Z'));
+    fs.utimesSync(reviewer, new Date('2026-12-03T09:00:00Z'), new Date('2026-12-03T09:00:00Z'));
+    expect(findPiSessionFile(home, '/w/job-1', {
+      needles: ['[review vòng 1/4] Reviewer gửi findings:'], excludeFiles: [reviewer],
+    })).toBe(worker);
+    expect(findPiSessionFile(home, '/w/job-1', {
+      needles: ['[review vòng 1/4] Reviewer gửi findings:'], excludeFiles: [worker],
+    })).toBe(reviewer);
+  });
+
+  it('keeps the sticky file across rounds by any needle typed for that party', () => {
+    const dir = sessionDir('/w/job-1');
+    const worker = path.join(dir, 'worker.jsonl');
+    const reviewer = path.join(dir, 'reviewer.jsonl');
+    fs.writeFileSync(worker, `${user('[review vòng 1/4] Reviewer gửi findings:')}\n`);
+    fs.writeFileSync(reviewer, `${user('[intec role=reviewer todo=1 attempt=1]')}\n`);
+    fs.utimesSync(worker, new Date('2026-12-03T11:00:00Z'), new Date('2026-12-03T11:00:00Z'));
+    fs.utimesSync(reviewer, new Date('2026-12-03T09:00:00Z'), new Date('2026-12-03T09:00:00Z'));
+    const needles = ['[intec role=reviewer todo=1 attempt=1]', '[review vòng 1/4] Kiểm lại worktree'];
+    // Round 2 types a new line, yet the file picked in round 1 stays.
+    expect(findPiSessionFile(home, '/w/job-1', { sticky: reviewer, needles })).toBe(reviewer);
+    // A sticky file that no longer exists is re-scanned, never trusted.
+    fs.rmSync(reviewer);
+    expect(findPiSessionFile(home, '/w/job-1', { sticky: reviewer, needles })).toBeNull();
+  });
+
+  it('never returns the other party file when its own session is larger than the tail', () => {
+    const dir = sessionDir('/w/big');
+    const worker = path.join(dir, 'worker.jsonl');
+    const reviewer = path.join(dir, 'reviewer.jsonl');
+    // The worker's needle only appears at the very top of a file the tail window cannot reach.
+    const filler = Array.from({ length: 400 }, () => assistant(`noise ${'x'.repeat(6000)}`)).join('\n');
+    fs.writeFileSync(worker, `${user('Reviewer gửi findings:')}\n${filler}\n`);
+    fs.writeFileSync(reviewer, `${user('[intec role=reviewer todo=1 attempt=1]')}\n${assistant('đang review')}\n`);
+    expect(fs.statSync(worker).size).toBeGreaterThan(2 * 1024 * 1024);
+    const read = readPiSessionMail(home, '/w/big', { needles: ['Reviewer gửi findings:'] });
+    // The oversized file cannot prove the needle from its tail, so it is never latched; the
+    // reviewer's own file answers because it is the one carrying its needle.
+    expect(read).toBeNull();
+    expect(readPiSessionMail(home, '/w/big', { needles: ['[intec role=reviewer todo=1 attempt=1]'] })?.file)
+      .toBe(reviewer);
   });
 
   it('returns the assistant text of the worktree session, plus the file it came from', () => {
@@ -161,5 +254,64 @@ describe('pi session mail', () => {
     expect(read?.text).toContain('kind="verdict"');
     // The prompt example stays in the text; the nonce filter of the review drops it.
     expect(read?.text).toContain('<nonce>');
+  });
+});
+
+describe('pi session progress and turn anchoring', () => {
+  it('counts only message entries of the roles a working turn writes', () => {
+    const file = path.join(home, 'progress.jsonl');
+    const lines = [
+      JSON.stringify({ type: 'session', id: 's' }),
+      custom('advisor summary'),
+      user('một'),
+      thinkingOnly(),
+      assistant('hai', [], 'toolUse'),
+      tool('kết quả'),
+    ];
+    fs.writeFileSync(file, `${lines.join('\n')}\n`);
+    const snapshot = piSessionSnapshot(file);
+    // session/custom lines are not turns; a thinking-only assistant still is one (it has a role).
+    expect(snapshot.messageCount).toBe(4);
+    expect(snapshot.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'assistant', 'toolResult']);
+    expect(snapshot.messages.map((m) => m.stopReason)).toEqual([null, 'toolUse', 'toolUse', null]);
+  });
+
+  it('survives a torn JSON line at the start of the tail', () => {
+    const file = path.join(home, 'torn.jsonl');
+    fs.writeFileSync(file, `${'{"type":"message","message":{"role":"user","content":"cụt'.slice(0, 20)}\n${user('lành')}\n`);
+    const messages = piSessionMessages(file);
+    expect(messages).toHaveLength(1);
+    expect(messages[0].text).toBe('lành');
+  });
+
+  it('reads the turn after the newest prompt carrying the anchor, not an earlier stop', () => {
+    const file = path.join(home, 'turn.jsonl');
+    const marker = '[intec-review vòng 2 nonce 0123456789abcdef]';
+    const lines = [
+      user(`${marker} cũ`),
+      assistant('lượt trước đã xong', [], 'stop'),
+      user(`${marker} mới`),
+      assistant('đang chạy tool', [], 'toolUse'),
+      tool('tool xong'),
+      assistant('đã xong lượt này', [], 'stop'),
+      custom('advisor summary sau lượt'),
+    ];
+    fs.writeFileSync(file, `${lines.join('\n')}\n`);
+    const turn = piTurnAfter(piSessionMessages(file), marker);
+    expect(turn?.role).toBe('assistant');
+    expect(turn?.stopReason).toBe('stop');
+    expect(turn?.text).toContain('đã xong lượt này');
+    expect(turn?.text).not.toContain('lượt trước đã xong');
+  });
+
+  it('reports no turn until the prompt is written, and none after a tool result', () => {
+    const file = path.join(home, 'waiting.jsonl');
+    const marker = '[intec-review vòng 1 nonce ffffffffffffffff]';
+    fs.writeFileSync(file, `${user('prompt khác')}\n`);
+    expect(piTurnAfter(piSessionMessages(file), marker)).toBeNull();
+    fs.appendFileSync(file, `${user(marker)}\n${assistant('gọi tool', [], 'toolUse')}\n${tool('ok')}\n`);
+    const turn = piTurnAfter(piSessionMessages(file), marker);
+    expect(turn?.role).toBe('toolResult');
+    expect(turn?.stopReason).toBeNull();
   });
 });

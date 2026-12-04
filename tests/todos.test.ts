@@ -15,10 +15,12 @@ import {
   type ReviewSpawn,
   findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE,
   updateQueueSettings, waitForTodos, SEND_GRACE_MS, parseMailBlocks, buildReviewPrompt, resolveReview, resolveTurnTimeoutSeconds, reviewTodo, todoShowLines,
-  type AgentRow, type ReviewConfig, type TodoDefaults, type TodoItem, type TodoQueue,
+  REVIEW_HISTORY_BUDGET,
+  type AgentRow, type ReviewConfig, type TodoDefaults, type TodoItem, type TodoMail, type TodoQueue,
 } from '../src/todos.js';
 import { todo as todoCommand } from '../src/commands.js';
 import { piSessionDirName } from '../src/pi-session.js';
+import { readRun, writeRun, type RunState } from '../src/dashboard/runs.js';
 
 let home: string;
 let repoDir: string;
@@ -3403,5 +3405,560 @@ describe('timetable', () => {
     } finally {
       console.log = original;
     }
+  });
+});
+
+describe('review progress, protocol reminders and resume context', () => {
+  const wt = (): string => worktreeFor('job-1');
+  const finished = (overrides: Partial<TodoItem> = {}): TodoItem => baseItem(1, {
+    state: 'done',
+    worktreePath: wt(),
+    branch: 'feat/job-1',
+    orcaSessionId: 's-main',
+    ...overrides,
+  });
+  const seedReview = (items: TodoItem[], review: ReviewConfig = {}): void => seed(
+    items,
+    2,
+    { agent: 'pi', model: 'litellm/m', effort: null, review: { agent: 'pi', ...review } },
+  );
+  const findings = (blocking: number, text = 'thiếu test cho send-id'): string =>
+    `<intec-mail kind="findings" blocking="${blocking}">\n${text}\n</intec-mail>`;
+  const verdict = (pass: boolean): string =>
+    `<intec-mail kind="verdict">\n${pass ? 'pass' : 'fail'}: còn điểm\n</intec-mail>`;
+  const fix = (text = 'đã thêm test'): string => `<intec-mail kind="fix">\n${text}\n</intec-mail>`;
+  const answer = (text = 'đồng ý'): string => `<intec-mail kind="answer">\n${text}\n</intec-mail>`;
+
+  interface PiFake {
+    run: OrcaRun;
+    clock: number;
+    sleeps: number;
+    sends: { terminal: string; text: string }[];
+    launches: string[][];
+    reviewerFile: string;
+    mainFile: string;
+    nonce: () => string;
+    /** The two reminders intec types when a turn ends without a mail block. */
+    reminderSends: () => { terminal: string; text: string }[];
+    reviewer: (text: string, stopReason?: string) => void;
+    worker: (text: string, stopReason?: string) => void;
+    /** A line that is not a turn at all (the advisor summary pi writes as `custom_message`). */
+    custom: () => void;
+    /** An assistant entry with thinking only: a draft, never activity. */
+    thinking: () => void;
+    storedReviewer?: boolean;
+  }
+
+  /**
+   * A pi-shaped review: both sessions answer only in their own session file, and a test drives the
+   * writer from the (virtual) clock, so a poll that shows no activity is deterministic.
+   */
+  function piFake(options: {
+    onSend?: (terminal: string, text: string, fake: PiFake) => void;
+    onSleep?: (n: number, fake: PiFake) => void;
+    /** Terminal screen the harness falls back to when no session file is found. */
+    screen?: (n: number, terminal: string, fake: PiFake) => string[];
+    failReads?: number;
+    noSession?: boolean;
+    storedReviewer?: boolean;
+  } = {}): PiFake {
+    const dir = path.join(home, '.pi', 'agent', 'sessions', piSessionDirName(wt()));
+    if (!options.noSession) fs.mkdirSync(dir, { recursive: true });
+    const reviewerFile = path.join(dir, 'term-rev.jsonl');
+    const mainFile = path.join(dir, 'term-main.jsonl');
+    const terminals: { handle: string; connected: boolean; writable: boolean; agentIdentity: string }[] = [
+      { handle: 'term-main', connected: true, writable: true, agentIdentity: 'pi' },
+      ...(options.storedReviewer
+        ? [{ handle: 'term-rev', connected: true, writable: true, agentIdentity: 'pi' }]
+        : []),
+    ];
+    let nonce = '';
+    let reads = 0;
+    const appendLine = (file: string, line: unknown): void => {
+      if (options.noSession) return;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.appendFileSync(file, `${JSON.stringify(line)}\n`);
+    };
+    const appendAssistant = (file: string, text: string, stopReason?: string): void => {
+      appendLine(file, {
+        type: 'message',
+        message: {
+          role: 'assistant',
+          stopReason,
+          content: [{ type: 'text', text: withNonce(text, nonce) }],
+        },
+      });
+    };
+    const fake: PiFake = {
+      clock: 0,
+      sleeps: 0,
+      sends: [],
+      launches: [],
+      reviewerFile,
+      mainFile,
+      nonce: () => nonce,
+      reminderSends: () => fake.sends.filter((send) => send.text.includes('thiếu khối mail')),
+      reviewer: (text, stopReason = 'stop') => appendAssistant(reviewerFile, text, stopReason),
+      worker: (text, stopReason = 'stop') => appendAssistant(mainFile, text, stopReason),
+      custom: () => appendLine(reviewerFile, {
+        type: 'custom_message', customType: 'summary', content: 'advisor summary',
+      }),
+      thinking: () => appendLine(reviewerFile, {
+        type: 'message', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'draft' }] },
+      }),
+      run: null as unknown as OrcaRun,
+      ...(options.storedReviewer ? { storedReviewer: true } : {}),
+    };
+    fake.run = (_cmd, args) => {
+      const [first, second] = args;
+      if (first === 'repo' && second === 'list') {
+        return JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }] } });
+      }
+      if (first === 'agent' && second === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+      if (first === 'terminal' && second === 'list') {
+        return JSON.stringify({ ok: true, result: { terminals } });
+      }
+      if (first === 'agent' && second === 'read') {
+        return JSON.stringify({ ok: false, error: { code: 'agent_no_transcript', message: 'pi has no transcript' } });
+      }
+      if (first === 'agent' && second === 'launch') {
+        fake.launches.push(args);
+        const prompt = args[args.indexOf('--prompt') + 1];
+        nonce = askedNonce(prompt) || nonce;
+        if (!terminals.some((terminal) => terminal.handle === 'term-rev')) {
+          terminals.push({ handle: 'term-rev', connected: true, writable: true, agentIdentity: 'pi' });
+        }
+        // pi records the delivered prompt as the user turn of the new session.
+        appendLine(reviewerFile, { type: 'message', message: { role: 'user', content: [{ type: 'text', text: prompt }] } });
+        return JSON.stringify({
+          ok: true,
+          result: {
+            launch: {
+              outcome: { kind: 'terminal', handle: 'term-rev', sessionId: null },
+              prompt: { outcome: 'handed-to-terminal' },
+              receipt: { detail: 'started in a terminal' },
+              operationId: 'op-rev',
+            },
+          },
+        });
+      }
+      if (first === 'terminal' && second === 'send') {
+        const terminal = args[args.indexOf('--terminal') + 1];
+        const text = args[args.indexOf('--text') + 1];
+        nonce = askedNonce(text) || nonce;
+        fake.sends.push({ terminal, text });
+        appendLine(terminal === 'term-rev' ? reviewerFile : mainFile, {
+          type: 'message', message: { role: 'user', content: [{ type: 'text', text }] },
+        });
+        options.onSend?.(terminal, text, fake);
+        return JSON.stringify({ ok: true, result: {} });
+      }
+      if (first === 'terminal' && second === 'read') {
+        reads += 1;
+        if (options.failReads !== undefined && reads <= options.failReads) throw new Error('terminal is busy');
+        const terminal = args[args.indexOf('--terminal') + 1];
+        const tail = options.screen?.(reads, terminal, fake) ?? [];
+        return JSON.stringify({ ok: true, result: { terminal: { handle: terminal, status: 'running', tail, nextCursor: reads } } });
+      }
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+    return fake;
+  }
+
+  /** Runs one review against a virtual clock that only moves when the harness waits. */
+  function reviewWithClock(fake: PiFake, options: {
+    timeoutMs?: number;
+    pollMs?: number;
+    onSleep?: (n: number, fake: PiFake) => void;
+  } = {}): TodoItem {
+    return reviewTodo(home, 1, {
+      run: fake.run,
+      cmd: 'orca-ide',
+      reviewSleep: (ms) => {
+        fake.clock += ms;
+        fake.sleeps += 1;
+        options.onSleep?.(fake.sleeps, fake);
+      },
+      reviewPollMs: options.pollMs ?? 10,
+      reviewTimeoutMs: options.timeoutMs ?? 1000,
+      now: () => fake.clock,
+      log: (line) => logs.push(line),
+    });
+  }
+
+  it('blocks on the idle timeout when the reviewer never writes', () => {
+    const fake = piFake();
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => reviewWithClock(fake)).toThrow(/showed no activity within 1s/);
+    expect(fake.clock).toBe(1000);
+    expect(fake.sends).toEqual([]);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.error).toContain('no review mail block');
+  });
+
+  it('renews the wait while the reviewer keeps writing message entries', () => {
+    const fake = piFake({
+      onSend: (terminal, text) => {
+        if (terminal === 'term-main' && text.includes('[review kết luận]')) fake.worker(answer());
+      },
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    const item = reviewWithClock(fake, {
+      timeoutMs: 600_000,
+      pollMs: 100_000,
+      onSleep: (n) => {
+        if (n <= 10) fake.reviewer('đang chạy tool', 'toolUse');
+        else if (n === 11) fake.reviewer(verdict(true));
+      },
+    });
+    // The wait went well past the idle timeout because the session kept moving.
+    expect(fake.clock).toBeGreaterThan(600_000);
+    expect(item.review?.state).toBe('agreed');
+    expect(fake.reminderSends()).toEqual([]);
+  });
+
+  it('does not renew the wait for custom or thinking-only lines', () => {
+    const fake = piFake();
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => reviewWithClock(fake, {
+      onSleep: (n) => {
+        if (n > 60) return;
+        fake.custom();
+        fake.thinking();
+      },
+    })).toThrow(/showed no activity within 1s/);
+    expect(fake.clock).toBe(1000);
+  });
+
+  it('never renews a party wait with the other party activity', () => {
+    const fake = piFake();
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => reviewWithClock(fake, {
+      // The worker keeps writing in its own session while the reviewer is the one being awaited.
+      onSleep: (_n, state) => state.worker('worker vẫn đang chạy tool', 'toolUse'),
+    })).toThrow(/reviewer of todo #1 sent no review mail block with nonce .* showed no activity within 1s/);
+    expect(fake.clock).toBe(1000);
+  });
+
+  it('does not renew the wait for a terminal that only repaints the same screen', () => {
+    const fake = piFake({ noSession: true, screen: () => ['⠋ đang review', '• đọc diff'] });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => reviewWithClock(fake)).toThrow(/showed no activity within 1s/);
+    expect(fake.clock).toBe(1000);
+  });
+
+  it('renews the wait when the terminal shows a genuinely new line', () => {
+    const fake = piFake({
+      noSession: true,
+      screen: (n, terminal, state) => {
+        if (terminal === 'term-main') {
+          const acked = state.sends.some((send) => send.terminal === 'term-main' && send.text.includes('[review kết luận]'));
+          return acked ? [withNonce(answer(), state.nonce())] : [];
+        }
+        if (n >= 10) return [`progress ${n}`, withNonce(verdict(true), state.nonce())];
+        return [`progress ${n}`];
+      },
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    const item = reviewWithClock(fake, { timeoutMs: 600_000, pollMs: 100_000 });
+    expect(fake.clock).toBeGreaterThan(600_000);
+    expect(item.review?.state).toBe('agreed');
+  });
+
+  it('stops at the hard cap even while the reviewer keeps working', () => {
+    const fake = piFake();
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => reviewWithClock(fake, {
+      timeoutMs: 600_000,
+      pollMs: 600_000,
+      onSleep: (_n, state) => state.reviewer('vẫn đang chạy tool', 'toolUse'),
+    })).toThrow(/hard cap 7200s/);
+    expect(fake.clock).toBe(7_200_000);
+  });
+
+  it('never extends a deliberately tiny timeout past its own value', () => {
+    const fake = piFake();
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => reviewWithClock(fake, {
+      timeoutMs: 60_000,
+      pollMs: 10_000,
+      onSleep: (_n, state) => state.reviewer('vẫn đang chạy tool', 'toolUse'),
+    })).toThrow(/within 60s/);
+    expect(fake.clock).toBe(60_000);
+  });
+
+  it('keeps polling through one or two read hiccups instead of blocking', () => {
+    const fake = piFake({
+      noSession: true,
+      failReads: 2,
+      screen: (_n, terminal, state) => {
+        if (terminal === 'term-main') {
+          const acked = state.sends.some((send) => send.terminal === 'term-main' && send.text.includes('[review kết luận]'));
+          return acked ? [withNonce(answer(), state.nonce())] : [];
+        }
+        return [withNonce(verdict(true), state.nonce())];
+      },
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    const item = reviewWithClock(fake);
+    expect(item.review?.state).toBe('agreed');
+  });
+
+  it('reminds twice when a pi turn stops without the mail block, then blocks at once', () => {
+    const fake = piFake();
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => reviewWithClock(fake, {
+      onSleep: (n, state) => {
+        if (n <= 3) state.reviewer('xong rồi, không có mail');
+      },
+    })).toThrow(/without <intec-mail> after 2 reminders/);
+    expect(fake.reminderSends()).toHaveLength(2);
+    // The block came from the protocol, not from the idle window.
+    expect(fake.clock).toBeLessThan(1000);
+    expect(loadTodos(home).items[0].review?.state).toBe('blocked');
+  });
+
+  it('does not remind a turn that ended only because it called a tool', () => {
+    const fake = piFake({
+      onSend: (terminal, text) => {
+        if (terminal === 'term-main' && text.includes('[review kết luận]')) fake.worker(answer());
+      },
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    const item = reviewWithClock(fake, {
+      onSleep: (n, state) => {
+        if (n <= 5) state.reviewer('gọi tool', 'toolUse');
+        if (n === 6) state.reviewer(verdict(true));
+      },
+    });
+    expect(fake.reminderSends()).toEqual([]);
+    expect(item.review?.state).toBe('agreed');
+  });
+
+  it('accepts a block that arrived together with the turn ending', () => {
+    const fake = piFake({
+      onSend: (terminal, text) => {
+        if (terminal === 'term-main' && text.includes('[review kết luận]')) fake.worker(answer());
+      },
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    const item = reviewWithClock(fake, { onSleep: (n, state) => { if (n === 1) state.reviewer(verdict(true)); } });
+    expect(fake.reminderSends()).toEqual([]);
+    expect(item.review?.state).toBe('agreed');
+  });
+
+  it('never reminds on the stop of an earlier turn when the reviewer is reused', () => {
+    const fake = piFake({
+      storedReviewer: true,
+      onSend: (terminal, text) => {
+        if (terminal === 'term-main' && text.includes('[review kết luận]')) fake.worker(answer());
+      },
+    });
+    const previous = [
+      { type: 'message', message: { role: 'user', content: '[intec-review vòng 1 nonce deadbeefdeadbeef]' } },
+      { type: 'message', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'lượt trước đã xong' }] } },
+    ];
+    fs.mkdirSync(path.dirname(fake.reviewerFile), { recursive: true });
+    fs.writeFileSync(fake.reviewerFile, `${previous.map((entry) => JSON.stringify(entry)).join('\n')}\n`);
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      reviewOrcaSessionId: null,
+      review: { state: 'running', round: 1, attempt: 1, messages: [], reviewerTerminal: 'term-rev' },
+    })]);
+    const item = reviewWithClock(fake, { onSleep: (n, state) => { if (n === 1) state.reviewer(verdict(true)); } });
+    expect(fake.reminderSends()).toEqual([]);
+    expect(item.review?.state).toBe('agreed');
+  });
+
+  it('still reads the stopReason when a custom line follows the assistant turn', () => {
+    const fake = piFake({
+      onSend: (terminal, text) => {
+        if (terminal === 'term-main' && text.includes('[review kết luận]')) fake.worker(answer());
+        if (terminal !== 'term-rev' || !text.includes('thiếu khối mail')) return;
+        fake.reviewer(verdict(true));
+      },
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    const item = reviewWithClock(fake, {
+      onSleep: (n, state) => {
+        if (n !== 1) return;
+        state.reviewer('xong mà quên mail');
+        state.custom();
+      },
+    });
+    expect(fake.reminderSends()).toHaveLength(1);
+    expect(item.review?.state).toBe('agreed');
+  });
+
+  it('blocks at once on an abnormal stopReason, without reminding', () => {
+    for (const reason of ['aborted', 'error', 'length']) {
+      const fake = piFake();
+      seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+      expect(() => reviewWithClock(fake, {
+        onSleep: (n, state) => { if (n === 1) state.reviewer('bỏ dở', reason); },
+      })).toThrow(new RegExp(`stopReason "${reason}"`));
+      expect(fake.reminderSends()).toEqual([]);
+      expect(loadTodos(home).items[0].review?.state).toBe('blocked');
+    }
+  });
+
+  it('resets the reminder counter for a new round', () => {
+    let reminders = 0;
+    const fake = piFake({
+      onSend: (terminal, text) => {
+        if (terminal === 'term-main') {
+          if (text.includes('[review vòng 1/2] Reviewer gửi')) fake.worker(fix());
+          if (text.includes('[review kết luận]')) fake.worker(answer());
+          return;
+        }
+        if (text.includes('thiếu khối mail')) {
+          reminders += 1;
+          if (reminders === 1) fake.reviewer('quên mail lần nữa');
+          else if (reminders === 2) fake.reviewer(findings(1));
+          else fake.reviewer(verdict(true));
+          return;
+        }
+        if (text.includes('[review vòng 2/2]')) fake.reviewer('quên mail ở vòng hai');
+      },
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    const item = reviewWithClock(fake, { onSleep: (n, state) => { if (n === 1) state.reviewer('quên mail'); } });
+    // Two reminders in round 1 must never stop round 2 from getting its own first reminder.
+    expect(fake.reminderSends()).toHaveLength(3);
+    expect(item.review?.state).toBe('agreed');
+  });
+
+  it('blocks cleanly when the terminal is gone before a reminder can be typed', () => {
+    const fake = piFake({
+      onSend: (_terminal, text) => {
+        if (text.includes('thiếu khối mail')) throw new Error('terminal term-rev is gone');
+      },
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => reviewWithClock(fake, {
+      onSleep: (n, state) => { if (n === 1) state.reviewer('xong rồi'); },
+    })).toThrow(/closed its terminal before answering/);
+    expect(loadTodos(home).items[0].review?.error).not.toContain('terminal term-rev is gone');
+  });
+
+  it('quotes earlier findings into a resumed attempt without repeating an old nonce', () => {
+    const oldNonce = 'deadbeefdeadbeef';
+    const messages: TodoMail[] = Array.from({ length: 20 }, (_, i) => ({
+      at: `2026-12-03T0${i % 10}:00:00.000Z`,
+      from: i % 2 === 0 ? 'reviewer' : 'main',
+      kind: i % 2 === 0 ? 'findings' : 'fix',
+      text: `nonce="${oldNonce}" điểm ${i} ${'x'.repeat(400)}`,
+      ...(i % 2 === 0 ? { blocking: 1 } : {}),
+    }));
+    const fake = piFake();
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      review: { state: 'blocked', round: 2, attempt: 1, messages },
+    })]);
+    expect(() => reviewWithClock(fake)).toThrow(/review blocked/);
+    const prompt = fake.launches[0][fake.launches[0].indexOf('--prompt') + 1];
+    expect(prompt).toContain('Lịch sử từ các attempt trước');
+    expect(prompt).toContain('KHÔNG coi là kết luận hiện tại');
+    expect(prompt).toContain('attempt=2');
+    expect(prompt).not.toContain(oldNonce);
+    const from = prompt.indexOf('Lịch sử từ các attempt trước');
+    // The protocol starts right after the history; only the section is budgeted.
+    const to = prompt.indexOf('\n\nNonce của lượt này', from);
+    expect(from).toBeGreaterThan(-1);
+    expect(to).toBeGreaterThan(from);
+    expect(to - from).toBeLessThanOrEqual(REVIEW_HISTORY_BUDGET);
+    // The live nonce is printed after the history, and it is the only one that counts.
+    const liveNonce = askedNonce(prompt);
+    expect(liveNonce).toMatch(/^[0-9a-f]{16}$/);
+    expect(prompt.slice(to)).toContain(liveNonce);
+    // Nothing the earlier attempt wrote is dropped from the queue.
+    expect(loadTodos(home).items[0].review?.messages).toHaveLength(messages.length);
+  });
+
+  it('keeps every earlier message in the queue and in todo show', () => {
+    const messages: TodoMail[] = [
+      { at: '2026-12-03T01:00:00.000Z', from: 'reviewer', kind: 'findings', blocking: 2, text: 'thiếu test A' },
+      { at: '2026-12-03T01:01:00.000Z', from: 'main', kind: 'fix', text: 'đã thêm test A' },
+      { at: '2026-12-03T01:02:00.000Z', from: 'reviewer', kind: 'verdict', text: 'fail: còn điểm B' },
+    ];
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      review: { state: 'blocked', round: 2, attempt: 1, messages },
+    })]);
+    expect(() => reviewWithClock(piFake())).toThrow(/review blocked/);
+    expect(loadTodos(home).items[0].review?.messages).toHaveLength(3);
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, {}, ['show', '1']);
+    } finally {
+      console.log = original;
+    }
+    const shown = out.join('\n');
+    for (const mail of messages) expect(shown).toContain(mail.text);
+    expect(shown).toContain('attempt 2');
+  });
+
+  it('resets the worker run record when a follow-up is typed into its terminal', () => {
+    const startedAt = '2026-12-01T00:00:00.000Z';
+    const oldRun: RunState = {
+      version: 1,
+      runner: 'pi',
+      todoId: 1,
+      role: 'worker',
+      attempt: null,
+      phase: 'done',
+      model: null,
+      effort: null,
+      sessionId: 's-main',
+      workspace: { worktreePath: wt(), worktrees: [] },
+      startedAt,
+      updatedAt: startedAt,
+      lastActivity: null,
+      tokens: null,
+      checklist: [],
+      report: { status: 'done', summary: 'lượt trước', doneMeans: [], reportedAt: startedAt },
+      reportMissing: false,
+      violations: [],
+    };
+    writeRun(home, oldRun);
+    seed([finished()]);
+    const sends: string[][] = [];
+    const run: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return JSON.stringify({
+          ok: true,
+          result: { terminals: [{ handle: 'term_pi', connected: true, writable: true, agentIdentity: 'pi' }] },
+        });
+      }
+      if (args[0] === 'terminal' && args[1] === 'send') {
+        sends.push(args);
+        return JSON.stringify({ ok: true, result: {} });
+      }
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+    const sentAt = Date.parse('2026-12-04T00:00:00.000Z');
+    const result = sendTodo(home, 1, 'làm tiếp', { run, cmd: 'orca-ide', now: () => sentAt });
+    expect(result.via).toBe('terminal');
+    expect(sends).toHaveLength(1);
+    const runState = readRun(home, 1);
+    // The finished turn is not the answer to the request that was just typed.
+    expect(runState?.phase).toBe('working');
+    expect(runState?.report).toBeNull();
+    expect(runState?.reportMissing).toBe(false);
+    // The session, workspace and start time are kept: the guard still recognises the worker.
+    expect(runState?.sessionId).toBe('s-main');
+    expect(runState?.workspace.worktreePath).toBe(wt());
+    expect(runState?.startedAt).toBe(startedAt);
+    // The next status pass cannot read it as finished within the send grace window.
+    const doneAgent: AgentRow[] = [{ worktreeId: `repo-be::${wt()}`, state: 'done' }];
+    const agentsOnly: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: doneAgent } });
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+    reconcileQueue(home, { run: agentsOnly, cmd: 'orca-ide', now: () => sentAt + 30_000 });
+    expect(stateOf(1)).toBe('running');
   });
 });
