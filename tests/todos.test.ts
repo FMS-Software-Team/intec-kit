@@ -3632,6 +3632,37 @@ describe('review progress, protocol reminders and resume context', () => {
     expect(fake.clock).toBe(1000);
   });
 
+  it('renews past the tail window with the activity fingerprint, not the entry count', () => {
+    const fake = piFake({
+      onSend: (terminal, text) => {
+        if (terminal === 'term-main' && text.includes('[review kết luận]')) fake.worker(answer());
+      },
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    // A session already longer than the tail window: the count inside it saturates, so only the
+    // fingerprint of the newest activity can still tell that this party keeps working.
+    const activity = (id: string, at: string, text: string): string => JSON.stringify({
+      type: 'message',
+      id,
+      timestamp: at,
+      message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text }] },
+    });
+    fs.mkdirSync(path.dirname(fake.reviewerFile), { recursive: true });
+    const filler = Array.from({ length: 520 }, (_unused, i) => activity(`old-${i}`, `2026-12-04T00:00:00.${String(i).padStart(3, '0')}Z`, `việc cũ ${i}`));
+    fs.appendFileSync(fake.reviewerFile, `${filler.join('\n')}\n`);
+    const item = reviewWithClock(fake, {
+      timeoutMs: 600_000,
+      pollMs: 100_000,
+      onSleep: (n) => {
+        fs.appendFileSync(fake.reviewerFile, `${activity(`new-${n}`, `2026-12-04T01:00:00.${String(n).padStart(3, '0')}Z`, `việc mới ${n}`)}\n`);
+        if (n === 10) fake.reviewer(verdict(true));
+      },
+    });
+    // Ten renewals can only happen if the fingerprint moved while the window stayed full.
+    expect(fake.clock).toBeGreaterThan(600_000);
+    expect(item.review?.state).toBe('agreed');
+  });
+
   it('never renews a party wait with the other party activity', () => {
     const fake = piFake();
     seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
@@ -4077,5 +4108,141 @@ describe('review slots and stale claims', () => {
     );
     expect(blocked).toEqual([1]);
     expect(queue.items[0].review?.state).toBe('blocked');
+  });
+});
+
+describe('review cleanup on a settled todo', () => {
+  const mail = (): TodoMail => ({ at: '2026-12-04T00:00:00.000Z', from: 'reviewer', kind: 'findings', text: 'thiếu test' });
+  const openReview = (state: 'queued' | 'running'): TodoItem['review'] => ({
+    state,
+    round: 3,
+    attempt: 2,
+    messages: [mail()],
+    pid: 4242,
+    error: 'boom',
+    logPath: '/tmp/review.log',
+    startedAt: '2026-12-04T00:00:00.000Z',
+  });
+  const reviewOn = (): TodoDefaults => ({
+    agent: 'pi', model: 'litellm/m', effort: null, review: { agent: 'pi', enabled: true },
+  });
+
+  it('closes a queued or running review when the todo is approved or cancelled', () => {
+    seed([
+      baseItem(1, { state: 'done', review: openReview('queued') }),
+      baseItem(2, { state: 'done', review: openReview('running') }),
+      baseItem(3, { state: 'done', review: { ...openReview('queued'), state: 'agreed', error: undefined } }),
+      baseItem(4, { state: 'done', review: { ...openReview('running'), state: 'blocked' } }),
+    ]);
+    const approved = approveTodo(home, 1).item;
+    // The record keeps its history but stops looking like a review in flight.
+    expect(approved.review).toMatchObject({ state: 'idle', round: 3, attempt: 2, logPath: '/tmp/review.log' });
+    expect(approved.review?.messages).toHaveLength(1);
+    expect(approved.review?.pid).toBeUndefined();
+    expect(approved.review?.error).toBeUndefined();
+
+    const cancelled = cancelTodo(home, 2);
+    expect(cancelled.review).toMatchObject({ state: 'idle', round: 3, attempt: 2 });
+    expect(cancelled.review?.messages).toHaveLength(1);
+    expect(cancelled.review?.pid).toBeUndefined();
+    expect(cancelled.review?.error).toBeUndefined();
+
+    // A concluded review is a verdict, not an open conversation: it is left exactly as it was.
+    expect(approveTodo(home, 3).item.review?.state).toBe('agreed');
+    expect(cancelTodo(home, 4).review).toMatchObject({ state: 'blocked', pid: 4242, error: 'boom' });
+  });
+
+  it('closes a review left open on an approved or cancelled todo quietly', () => {
+    seed([
+      baseItem(1, { state: 'approved', worktreePath: worktreeFor('job-1'), notifyThread: 'thread-1', review: openReview('running') }),
+      baseItem(2, { state: 'cancelled', worktreePath: worktreeFor('job-2'), review: openReview('queued') }),
+    ], 2, reviewOn());
+    const queue = loadTodos(home);
+    // A dead pid would block an unfinished todo; a settled one is history instead.
+    const blocked = reconcileReviewChildren(
+      queue,
+      Date.parse('2026-12-04T00:00:00.000Z'),
+      (line) => logs.push(line),
+      () => false,
+      home,
+    );
+    expect(blocked).toEqual([]);
+    expect(queue.items.map((item) => item.review?.state)).toEqual(['idle', 'idle']);
+    expect(queue.items[0].review?.pid).toBeUndefined();
+    // Nothing is reported: a settled todo has no news, and a closed review is not a lost child.
+    expect(pendingNotifications(queue)).toEqual([]);
+    expect(logs.join('\n')).toContain('review running → idle');
+    expect(logs.join('\n')).toContain('review queued → idle');
+  });
+});
+
+describe('legacy model field warnings', () => {
+  const legacyItem = (): TodoItem => baseItem(1, {
+    model: 'litellm/legacy',
+    effort: 'low',
+    reviewConfig: { model: 'litellm/legacy-review', agent: 'pi' },
+  });
+  const reviewOn = (): TodoDefaults => ({
+    agent: 'pi', model: 'litellm/m', effort: null, review: { agent: 'pi', enabled: true, rounds: 1 },
+  });
+  /** Every Orca call a review makes before it gives up, so the log is the only thing under test. */
+  const noTerminals: OrcaRun = (_cmd, args) => {
+    if (args[0] === 'terminal' && args[1] === 'list') return JSON.stringify({ ok: true, result: { terminals: [] } });
+    throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+  };
+  const legacyLines = (): string[] => logs.filter((line) => line.includes('(legacy)'));
+
+  it('keeps the three-argument call and scopes the line to the runner or the review', () => {
+    const item = legacyItem();
+    const all: string[] = [];
+    warnLegacyModelFields(home, item, (line) => all.push(line));
+    expect(all).toHaveLength(1);
+    expect(all[0]).toContain('bỏ qua model, effort, reviewConfig.model, reviewConfig.agent (legacy)');
+
+    const runner: string[] = [];
+    warnLegacyModelFields(home, item, (line) => runner.push(line), 'runner');
+    warnLegacyModelFields(home, item, (line) => runner.push(line), 'runner');
+    expect(runner).toHaveLength(1);
+    expect(runner[0]).toContain('bỏ qua model, effort (legacy)');
+    expect(runner[0]).not.toContain('reviewConfig');
+
+    const review: string[] = [];
+    warnLegacyModelFields(home, item, (line) => review.push(line), 'review');
+    warnLegacyModelFields(home, item, (line) => review.push(line), 'review');
+    expect(review).toHaveLength(1);
+    expect(review[0]).toContain('bỏ qua reviewConfig.model, reviewConfig.agent (legacy)');
+  });
+
+  it('names only the review fields in a review log, never the worker side', () => {
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: worktreeFor('job-1'),
+      model: 'litellm/legacy',
+      effort: 'low',
+      reviewConfig: { model: 'litellm/legacy-review' },
+    })], 2, reviewOn());
+    // The review cannot start without a terminal, which is exactly the log this test reads.
+    expect(() => reviewTodo(home, 1, {
+      run: noTerminals, cmd: 'orca-ide', attempt: 1, log: (line) => logs.push(line),
+    })).toThrow(/review blocked/);
+    const warnings = legacyLines();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('reviewConfig.model');
+    expect(warnings[0]).not.toContain('bỏ qua model');
+  });
+
+  it('does not repeat the warning on a resumed review attempt', () => {
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: worktreeFor('job-1'),
+      model: 'litellm/legacy',
+      reviewConfig: { model: 'litellm/legacy-review' },
+      review: { state: 'running', round: 1, attempt: 2, messages: [] },
+    })], 2, reviewOn());
+    expect(() => reviewTodo(home, 1, {
+      run: noTerminals, cmd: 'orca-ide', attempt: 2, log: (line) => logs.push(line),
+    })).toThrow(/review blocked/);
+    expect(logs.join('\n')).toContain('no live terminal');
+    expect(legacyLines()).toEqual([]);
   });
 });

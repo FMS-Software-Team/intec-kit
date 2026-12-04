@@ -132,6 +132,10 @@ export interface PiSessionMessage {
   /** Text parts joined; '' for a tool result or a thinking-only turn. */
   text: string;
   stopReason: string | null;
+  /** Entry id pi wrote, when the line carries one; part of the progress fingerprint. */
+  id: string | null;
+  /** Entry timestamp (or the message body's), normalised to a string; also part of the fingerprint. */
+  timestamp: string | null;
 }
 
 export interface PiSessionOptions {
@@ -147,6 +151,13 @@ export function piSessionTail(file: string, options: PiSessionOptions = {}): str
     // The file vanished between listing and reading; the caller falls back to the next channel.
     return '';
   }
+}
+
+/** A timestamp pi may write as an ISO string or as epoch milliseconds; both become a string. */
+function timestampOf(value: unknown): string | null {
+  if (typeof value === 'string' && value) return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return null;
 }
 
 /**
@@ -180,6 +191,8 @@ export function piSessionMessages(file: string, options: PiSessionOptions = {}):
       role,
       text: textOf(body.content),
       stopReason: typeof body.stopReason === 'string' ? body.stopReason : null,
+      id: typeof record.id === 'string' && record.id ? record.id : null,
+      timestamp: timestampOf(record.timestamp) ?? timestampOf(body.timestamp),
     });
   }
   return messages;
@@ -195,6 +208,12 @@ export interface PiSessionSnapshot {
   messageCount: number;
   /** Entries that prove real work: a tool result, a turn with text, or a turn that called a tool. */
   activityCount: number;
+  /**
+   * Fingerprint of the newest entry that proves real work; stable when a `custom_message` or a
+   * thinking-only turn is appended, so a growing file is never mistaken for progress. Null when
+   * the tail holds no activity at all.
+   */
+  lastActivityKey: string | null;
 }
 
 /**
@@ -214,12 +233,37 @@ export function piSessionSnapshot(file: string, options: PiSessionOptions = {}):
   const texts = messages
     .filter((message) => message.role === 'assistant' && message.text)
     .map((message) => message.text);
+  const activityCount = messages.filter(isActivity).length;
   return {
     messages,
     text: texts.join('\n'),
     messageCount: messages.length,
-    activityCount: messages.filter(isActivity).length,
+    activityCount,
+    lastActivityKey: activityKey(lastActivity(messages), activityCount),
   };
+}
+
+/** The newest entry that proves work; the tail is short, so a backwards walk is enough. */
+function lastActivity(messages: readonly PiSessionMessage[]): PiSessionMessage | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isActivity(messages[i])) return messages[i];
+  }
+  return null;
+}
+
+/**
+ * A fingerprint of one activity entry. `id`/`timestamp` identify the entry itself, so appending
+ * lines that are not activity (a `custom_message`, a thinking-only turn) cannot change the key.
+ * A fixture without either falls back to the activity count plus the entry's own shape and tail,
+ * which still moves when a genuinely new turn appears and holds still when only noise is added.
+ */
+function activityKey(message: PiSessionMessage | null, activityCount: number): string | null {
+  if (!message) return null;
+  const stop = message.stopReason ?? '';
+  if (message.id || message.timestamp) {
+    return [message.id ?? '', message.timestamp ?? '', message.role, stop, String(message.text.length)].join('\u0000');
+  }
+  return [String(activityCount), message.role, stop, String(message.text.length), message.text.slice(-120)].join('\u0000');
 }
 
 /**

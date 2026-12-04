@@ -315,3 +315,77 @@ describe('pi session progress and turn anchoring', () => {
     expect(turn?.stopReason).toBeNull();
   });
 });
+
+describe('pi session activity fingerprint', () => {
+  /** One message line with the entry id/timestamp pi normally writes beside it. */
+  const entry = (
+    body: Record<string, unknown>,
+    extra: Record<string, unknown> = {},
+  ): string => JSON.stringify({ type: 'message', ...extra, message: body });
+  const turn = (text: string, extra: Record<string, unknown>, stopReason = 'stop'): string =>
+    entry({ role: 'assistant', stopReason, content: [{ type: 'text', text }] }, extra);
+  /** An assistant entry holding only a thinking part: a draft, never activity. */
+  const draft = (): string => entry({ role: 'assistant', content: [{ type: 'thinking', thinking: 'draft' }] });
+
+  it('ignores a summary and a draft appended after the newest real activity', () => {
+    const file = path.join(home, 'fingerprint.jsonl');
+    fs.writeFileSync(file, `${turn('đọc xong diff', { id: 'a1', timestamp: '2026-12-04T00:00:00.000Z' })}\n`);
+    const before = piSessionSnapshot(file);
+    expect(before.lastActivityKey).not.toBeNull();
+    expect(before.activityCount).toBe(1);
+    fs.appendFileSync(file, `${custom('advisor summary')}\n${draft()}\n`);
+    const after = piSessionSnapshot(file);
+    // The count of real activity is the same, and so is the fingerprint of the newest one.
+    expect(after.activityCount).toBe(1);
+    expect(after.lastActivityKey).toBe(before.lastActivityKey);
+  });
+
+  it('moves the fingerprint when a genuinely new activity entry appears', () => {
+    const file = path.join(home, 'fingerprint-move.jsonl');
+    fs.writeFileSync(file, `${turn('gọi tool', { id: 'a1', timestamp: '2026-12-04T00:00:00.000Z' }, 'toolUse')}\n`);
+    const before = piSessionSnapshot(file).lastActivityKey;
+    fs.appendFileSync(file, `${entry({ role: 'toolResult', content: 'kết quả' }, { id: 'a2', timestamp: '2026-12-04T00:00:01.000Z' })}\n`);
+    expect(piSessionSnapshot(file).lastActivityKey).not.toBe(before);
+  });
+
+  it('stays stable while the tail window slides, because the key never names a line index', () => {
+    const file = path.join(home, 'fingerprint-window.jsonl');
+    const lines = [
+      entry({ role: 'user', content: 'một' }, { id: 'u1', timestamp: '2026-12-04T00:00:00.000Z' }),
+      turn('hai', { id: 'a1', timestamp: '2026-12-04T00:00:01.000Z' }),
+      entry({ role: 'toolResult', content: 'kết quả tool' }, { id: 't1', timestamp: '2026-12-04T00:00:02.000Z' }),
+      turn('bốn', { id: 'a2', timestamp: '2026-12-04T00:00:03.000Z' }),
+    ];
+    fs.writeFileSync(file, `${lines.join('\n')}\n`);
+    const before = piSessionSnapshot(file, { maxLines: 4 });
+    // Appending noise pushes the oldest line out of a four-line window: a count would move, a
+    // fingerprint of the newest activity must not.
+    fs.appendFileSync(file, `${custom('summary')}\n${draft()}\n`);
+    const after = piSessionSnapshot(file, { maxLines: 4 });
+    expect(after.lastActivityKey).toBe(before.lastActivityKey);
+    expect(after.activityCount).not.toBe(before.activityCount);
+  });
+
+  it('falls back to the activity count and the entry itself when pi wrote no id or timestamp', () => {
+    const file = path.join(home, 'fingerprint-plain.jsonl');
+    const plain = (role: string, text: string, stopReason?: string): string => JSON.stringify({
+      type: 'message', message: { role, content: text, ...(stopReason ? { stopReason } : {}) },
+    });
+    fs.writeFileSync(file, `${plain('assistant', 'đang chạy tool', 'toolUse')}\n`);
+    const before = piSessionSnapshot(file);
+    expect(before.lastActivityKey).toContain('đang chạy tool');
+    fs.appendFileSync(file, `${custom('summary')}\n${draft()}\n`);
+    expect(piSessionSnapshot(file).lastActivityKey).toBe(before.lastActivityKey);
+    fs.appendFileSync(file, `${plain('toolResult', 'xong')}\n`);
+    expect(piSessionSnapshot(file).lastActivityKey).not.toBe(before.lastActivityKey);
+  });
+
+  it('reports no fingerprint at all when the tail holds no activity', () => {
+    const file = path.join(home, 'fingerprint-empty.jsonl');
+    fs.writeFileSync(file, `${custom('summary')}\n${draft()}\n`);
+    const snapshot = piSessionSnapshot(file);
+    expect(snapshot.activityCount).toBe(0);
+    expect(snapshot.lastActivityKey).toBeNull();
+    expect(piSessionSnapshot(path.join(home, 'missing.jsonl')).lastActivityKey).toBeNull();
+  });
+});
