@@ -8,6 +8,8 @@ export type TodoState =
 
 export type RunPhase = 'starting' | 'working' | 'waiting' | 'done' | 'failed' | 'unreported';
 
+export type RunRole = 'worker' | 'reviewer';
+
 export interface ChecklistItem {
   key: string;
   subject: string;
@@ -38,11 +40,17 @@ export interface RunState {
   version: number;
   runner: string;
   todoId: number;
+  role: RunRole;
+  /** Reviewer attempt; null for the worker. */
+  attempt: number | null;
   phase: RunPhase;
   model: string | null;
   effort: string | null;
   configuredModel?: string | null;
   configuredEffort?: string | null;
+  nonce?: string | null;
+  terminalHandle?: string | null;
+  oracleSessionId?: string | null;
   sessionId: string | null;
   workspace: { worktreePath: string | null; worktrees: string[] };
   startedAt: string;
@@ -61,7 +69,7 @@ export interface TodoFollowUp {
   via: 'terminal' | 'launch';
 }
 
-export type ReviewState = 'idle' | 'running' | 'agreed' | 'blocked';
+export type ReviewState = 'idle' | 'queued' | 'running' | 'agreed' | 'blocked';
 
 export type TodoMailKind = 'findings' | 'question' | 'answer' | 'fix' | 'verdict';
 
@@ -76,10 +84,15 @@ export interface TodoMail {
 export interface TodoReview {
   state: ReviewState;
   round: number;
+  /** Monotonic attempt; the detached child claims the next one. */
+  attempt: number;
   messages: TodoMail[];
   error?: string;
   mainTerminal?: string;
   reviewerTerminal?: string;
+  pid?: number;
+  startedAt?: string;
+  logPath?: string;
 }
 
 export interface ReviewConfig {
@@ -127,7 +140,13 @@ export interface TodoView {
   reviewOrcaSessionId?: string | null;
   reviewConfig?: ReviewConfig;
   review?: TodoReview;
+  /** The worker's run record. */
   run: RunState | null;
+  /** The reviewer's newest attempt, labelled with role and attempt. */
+  reviewRun: RunState | null;
+  /** Effective models of the next dispatch and the next review. */
+  runner: { agent: string; model: string | null; effort: string | null };
+  reviewer: { agent: string; model: string | null; effort: string | null };
   stale: boolean;
   staleMinutes: number | null;
   agentState: string | null;

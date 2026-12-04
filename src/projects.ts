@@ -5,10 +5,24 @@ import YAML from 'yaml';
 import { expandHome } from './paths.js';
 import { parseCapacity, parseVerifyConfig, type Capacity, type VerifyConfig } from './verify.js';
 
+/**
+ * How one project runs an agent: `runner:` for the worker, `review:` for the reviewer that
+ * checks the worker's result. Every field is optional, so a project only names what it pins.
+ */
+export interface AgentModelConfig {
+  agent?: string;
+  model?: string;
+  effort?: string;
+}
+
 export interface ProjectEntry {
   name: string;
   cwd: string;
   role: string;
+  /** Worker agent/model/effort for this project; absent falls back to `todos.yaml defaults`. */
+  runner?: AgentModelConfig;
+  /** Reviewer agent/model/effort; absent falls back to `defaults.review`, then to the runner. */
+  review?: AgentModelConfig;
   /** How this project proves a change works; absent means the verify step is skipped entirely. */
   verify?: VerifyConfig;
 }
@@ -36,6 +50,22 @@ export interface ResolvedProject {
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
 
+/** Only the fields the YAML actually carries; a blank string is a typo, not "unset". */
+function parseAgentModelConfig(raw: unknown, where: string): AgentModelConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${where} must be a mapping`);
+  const o = raw as Record<string, unknown>;
+  const out: AgentModelConfig = {};
+  for (const key of ['agent', 'model', 'effort'] as const) {
+    if (o[key] === undefined) continue;
+    const value = o[key];
+    if (typeof value !== 'string' || !value.trim()) {
+      throw new Error(`${where}.${key} must be a non-empty string`);
+    }
+    out[key] = value.trim();
+  }
+  return out;
+}
+
 /** Per-machine registry; it holds personal paths, so it never lives in the kit repo. */
 export function registryPath(home: string): string {
   return path.join(home, '.config', 'intec', 'projects.yaml');
@@ -60,6 +90,12 @@ export function loadRegistry(home: string): ProjectRegistry | null {
     if (seen.has(e.name)) throw new Error(`${where}: duplicate name "${e.name}"`);
     seen.add(e.name);
     const entry: ProjectEntry = { name: e.name, cwd: e.cwd, role: typeof e.role === 'string' && e.role ? e.role : 'dev' };
+    if (e.runner !== undefined && e.runner !== null) {
+      entry.runner = parseAgentModelConfig(e.runner, `${where}.runner`);
+    }
+    if (e.review !== undefined && e.review !== null) {
+      entry.review = parseAgentModelConfig(e.review, `${where}.review`);
+    }
     if (e.verify !== undefined && e.verify !== null) {
       entry.verify = parseVerifyConfig(e.verify, `${where}.verify`, e.name);
     }
@@ -70,8 +106,8 @@ export function loadRegistry(home: string): ProjectRegistry | null {
 
 /**
  * Writes the registry back without losing anything the reader does not own: `capacity:` and every
- * session's `verify:` block (plus any other key a person added) survive `project add`/`remove`.
- * Only the keys `name`, `cwd` and `role` are rewritten.
+ * session's `runner:`/`review:`/`verify:` blocks (plus any other key a person added) survive
+ * `project add`/`remove`. Only the keys `name`, `cwd` and `role` are rewritten.
  */
 export function saveRegistry(home: string, reg: ProjectRegistry): string {
   const file = registryPath(home);

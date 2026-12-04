@@ -3,9 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import intecStatus from '../extensions/intec-status/index.js';
-import intecGuard, { MAX_REMINDERS } from '../extensions/intec-guard/index.js';
-import { saveTodos, type TodoQueue, type TodoItem } from '../src/todos.js';
-import { readRun } from '../src/dashboard/runs.js';
+import intecGuard, { MAX_REMINDERS, loadRunForCwd } from '../extensions/intec-guard/index.js';
+import { loadTodos, saveTodos, type TodoQueue, type TodoItem } from '../src/todos.js';
+import { readRun, runPath as runFile, reviewRunPath, writeReviewerRun } from '../src/dashboard/runs.js';
 
 /**
  * Drives both extensions through a fake pi host: the same events pi emits, the same
@@ -332,5 +332,214 @@ describe('intec-guard', () => {
     expect(blocked.block).toBe(true);
     expect(blocked.reason).toMatch(/model-guard/);
     expect(readRun(home, 4)?.phase).toBe('failed');
+  });
+});
+describe('worker and reviewer roles', () => {
+  const reviewerCtx = (overrides: Record<string, unknown> = {}) => ({
+    ...ctx(),
+    model: { provider: 'litellm', id: 'reviewer-b' },
+    thinkingLevel: 'high',
+    sessionManager: {
+      getSessionId: () => 'pi-rev-1',
+      getBranch: () => [{ role: 'user', content: '[intec role=reviewer todo=4 attempt=2]' }],
+    },
+    ...overrides,
+  });
+
+  function claimReviewer(model = 'litellm/reviewer-b'): void {
+    writeReviewerRun(home, {
+      todoId: 4,
+      attempt: 2,
+      configuredModel: model,
+      configuredEffort: 'low',
+      worktreePath: worktree,
+      worktrees: [],
+      nonce: 'deadbeefdeadbeef',
+    });
+  }
+
+  /** Writes the worker record the way intec-status does at session start. */
+  async function workerRecord(model = 'litellm/worker-a'): Promise<void> {
+    seedTodo({ model, effort: 'high' });
+    const status = fakePi();
+    intecStatus(status.pi);
+    await status.emit('session_start', { reason: 'startup' }, ctx());
+  }
+
+  /** A review starts only after the worker ends, so the queue must say `done` by then. */
+  function finishWorker(): void {
+    const queue = loadTodos(home);
+    queue.items[0].state = 'done';
+    saveTodos(home, queue);
+  }
+
+  it('keeps the reviewer on its own model and blocks its writes in its own file', async () => {
+    await workerRecord();
+    claimReviewer();
+    const switched: unknown[] = [];
+    const guard = fakePi({ setModel: async (model) => { switched.push(model); return true; } });
+    intecGuard(guard.pi);
+
+    expect(await guard.emit('before_agent_start', {}, reviewerCtx())).toBeUndefined();
+    // Already on model B, so no switch and never a switch back to the worker's model A.
+    expect(switched).toEqual([]);
+
+    const blocked = (await guard.emit('tool_call', {
+      toolName: 'write',
+      input: { path: path.join(worktree, 'src', 'ok.ts'), content: 'x' },
+    }, reviewerCtx())) as { block?: boolean; reason?: string };
+    expect(blocked.block).toBe(true);
+    expect(blocked.reason).toMatch(/read-only/);
+
+    const reviewerFile = reviewRunPath(home, 4, 2);
+    const reviewerRun = JSON.parse(fs.readFileSync(reviewerFile, 'utf-8')) as {
+      role: string; attempt: number; sessionId: string; violations: unknown[];
+    };
+    expect(reviewerRun.role).toBe('reviewer');
+    expect(reviewerRun.attempt).toBe(2);
+    expect(reviewerRun.sessionId).toBe('pi-rev-1');
+    expect(reviewerRun.violations).toHaveLength(1);
+    // The worker's record is untouched: same phase, same model, no violation.
+    const worker = readRun(home, 4);
+    expect(worker?.phase).not.toBe('failed');
+    expect(worker?.violations).toEqual([]);
+  });
+
+  it('switches a drifted reviewer to B, never to the worker model A', async () => {
+    await workerRecord();
+    claimReviewer();
+    const switched: unknown[] = [];
+    const guard = fakePi({ setModel: async (model) => { switched.push(model); return true; } });
+    intecGuard(guard.pi);
+    const drifted = reviewerCtx({
+      model: { provider: 'litellm', id: 'pi-default' },
+      modelRegistry: { getAvailable: () => [{ provider: 'litellm', id: 'reviewer-b' }] },
+    });
+    await guard.emit('before_agent_start', {}, drifted);
+    expect(switched).toEqual([{ provider: 'litellm', id: 'reviewer-b' }]);
+    const worker = readRun(home, 4);
+    expect(worker?.phase).not.toBe('failed');
+  });
+
+  it('allows read-only bash and refuses every mutating command', async () => {
+    await workerRecord({ model: 'litellm/reviewer-b' });
+    claimReviewer();
+    const guard = fakePi();
+    intecGuard(guard.pi);
+    await guard.emit('before_agent_start', {}, reviewerCtx());
+
+    const allowed = await guard.emit('tool_call', { toolName: 'bash', input: { command: 'git diff origin/dev...HEAD' } }, reviewerCtx());
+    expect(allowed).toBeUndefined();
+    const test = await guard.emit('tool_call', { toolName: 'bash', input: { command: 'npm test' } }, reviewerCtx());
+    expect(test).toBeUndefined();
+
+    for (const command of ['git commit -am "x"', 'git push', `echo leak > ${path.join(worktree, 'f')}`, 'rm -rf src', 'npm install left-pad']) {
+      const blocked = (await guard.emit('tool_call', { toolName: 'bash', input: { command } }, reviewerCtx())) as { block?: boolean; reason?: string };
+      expect(blocked?.block, command).toBe(true);
+    }
+  });
+
+  it('never demands intec_report from a reviewer', async () => {
+    await workerRecord();
+    claimReviewer();
+    const guard = fakePi();
+    intecGuard(guard.pi);
+    expect(await guard.emit('agent_before_settle', { entries: [] }, reviewerCtx())).toBeUndefined();
+    const reviewerFile = JSON.parse(fs.readFileSync(reviewRunPath(home, 4, 2), 'utf-8')) as { reportMissing: boolean };
+    expect(reviewerFile.reportMissing).toBe(false);
+  });
+
+  it('resolves two records in one workspace by session, not by readdir order', async () => {
+    await workerRecord();
+    finishWorker();
+    claimReviewer();
+    // Bind the reviewer record to its own session, as its status extension does.
+    const status = fakePi();
+    intecStatus(status.pi);
+    await status.emit('session_start', { reason: 'startup' }, reviewerCtx());
+
+    const byWorker = loadRunForCwd(home, worktree, { sessionId: 'pi-session-1', role: null, todoId: null, attempt: null });
+    expect(byWorker?.run.role).toBe('worker');
+    const byReviewer = loadRunForCwd(home, worktree, { sessionId: 'pi-rev-1', role: null, todoId: null, attempt: null });
+    expect(byReviewer?.run.role).toBe('reviewer');
+    expect(byReviewer?.run.attempt).toBe(2);
+    // Without a session id the marker decides; without either, only the single worker is used.
+    expect(loadRunForCwd(home, worktree, { role: 'reviewer', todoId: 4, attempt: 2 })?.run.role).toBe('reviewer');
+    expect(loadRunForCwd(home, worktree)?.run.role).toBe('worker');
+  });
+
+  it('guards a record that appears after session_start instead of trusting the negative cache', async () => {
+    const guard = fakePi();
+    intecGuard(guard.pi);
+    // No runs file yet: the session sees nothing and caches the miss.
+    expect(await guard.emit('session_start', { reason: 'startup' }, ctx())).toBeUndefined();
+    await workerRecord({ model: 'litellm/real-model' });
+    // The record appeared immediately; the next tool call must still be guarded.
+    const blocked = (await guard.emit('tool_call', {
+      toolName: 'write',
+      input: { path: path.join(outside, 'leak.txt'), content: 'x' },
+    }, ctx())) as { block?: boolean };
+    expect(blocked?.block).toBe(true);
+  });
+
+  it('never reads another INTEC_HOME state directory', async () => {
+    const otherHome = fs.mkdtempSync(path.join(os.tmpdir(), 'intec-other-'));
+    const otherWorktree = path.join(otherHome, 'wt', 'job');
+    fs.mkdirSync(otherWorktree, { recursive: true });
+    try {
+      await workerRecord();
+      const guard = fakePi();
+      intecGuard(guard.pi);
+      process.env.INTEC_HOME = otherHome;
+      // Nothing is published for the other home, so the guard is a no-op there.
+      expect(await guard.emit('tool_call', {
+        toolName: 'write',
+        input: { path: path.join(otherWorktree, 'src', 'x.ts'), content: 'x' },
+      }, { ...ctx(), cwd: path.join(otherWorktree, 'src') })).toBeUndefined();
+
+      fs.mkdirSync(path.dirname(runFile(otherHome, 9)), { recursive: true });
+      fs.writeFileSync(runFile(otherHome, 9), JSON.stringify({
+        version: 1, runner: 'pi', todoId: 9, role: 'worker', attempt: null, phase: 'working',
+        model: 'litellm/o', effort: null, configuredModel: 'litellm/o', configuredEffort: null,
+        sessionId: 'pi-other', workspace: { worktreePath: otherWorktree, worktrees: [] },
+        startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+        lastActivity: null, tokens: null, checklist: [], report: null, reportMissing: false, violations: [],
+      }));
+      const blocked = (await guard.emit('tool_call', {
+        toolName: 'write',
+        input: { path: path.join(otherWorktree, 'src', 'x.ts'), content: 'x' },
+      }, {
+        ...ctx(),
+        cwd: path.join(otherWorktree, 'src'),
+        sessionManager: { getSessionId: () => 'pi-other' },
+      })) as { block?: boolean };
+      // The reviewer claim of the other home is guarded as a reviewer: writes are refused.
+      expect(blocked?.block).toBe(true);
+      // The home it started in is untouched by this session.
+      expect(readRun(home, 4)?.violations).toEqual([]);
+    } finally {
+      fs.rmSync(otherHome, { recursive: true, force: true });
+    }
+  });
+
+  it('publishes a reviewer session into the reviewer file, never the worker file', async () => {
+    await workerRecord();
+    finishWorker();
+    const before = fs.readFileSync(runFile(home, 4), 'utf-8');
+    claimReviewer();
+    const status = fakePi();
+    intecStatus(status.pi);
+    await status.emit('session_start', { reason: 'startup' }, reviewerCtx());
+    await status.emit('tool_execution_start', { toolName: 'read' }, reviewerCtx());
+
+    const reviewer = JSON.parse(fs.readFileSync(reviewRunPath(home, 4, 2), 'utf-8')) as {
+      role: string; attempt: number; configuredModel: string; workspace: { worktreePath: string };
+    };
+    expect(reviewer.role).toBe('reviewer');
+    expect(reviewer.attempt).toBe(2);
+    expect(reviewer.configuredModel).toBe('litellm/reviewer-b');
+    expect(reviewer.workspace.worktreePath).toBe(worktree);
+    // The worker record was not rewritten by the reviewer's ticks.
+    expect(fs.readFileSync(runFile(home, 4), 'utf-8')).toBe(before);
   });
 });

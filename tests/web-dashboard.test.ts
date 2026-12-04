@@ -13,6 +13,8 @@ function run(overrides: Partial<RunState> = {}): RunState {
     version: 1,
     runner: 'pi',
     todoId: 1,
+    role: 'worker',
+    attempt: null,
     phase: 'working',
     model: 'litellm/m',
     effort: null,
@@ -47,6 +49,9 @@ function todo(overrides: Partial<TodoView> & { id: number }): TodoView {
     branch: null,
     error: null,
     run: null,
+    reviewRun: null,
+    runner: { agent: 'pi', model: null, effort: null },
+    reviewer: { agent: 'pi', model: null, effort: null },
     stale: false,
     staleMinutes: null,
     agentState: null,
@@ -175,7 +180,11 @@ describe('small table helpers', () => {
     expect(jiraKey({ name: 'x', branch: 'feat/FMS-189' })).toBe('FMS-189');
     expect(jiraKey({ name: 'x', branch: null })).toBeNull();
     expect(reviewLabelOf(todo({ id: 1 }))).toBeNull();
-    expect(reviewLabelOf(todo({ id: 1, review: { state: 'blocked', round: 4, messages: [], error: 'stuck' } })))
+    expect(reviewLabelOf(todo({ id: 1, review: { state: 'blocked', round: 4, attempt: 1, messages: [], error: 'stuck' } })))
       .toMatchObject({ label: 'Chặn', tone: 'danger', title: 'stuck' });
+    expect(reviewLabelOf(todo({ id: 1, review: { state: 'queued', round: 0, attempt: 2, messages: [] } })))
+      .toMatchObject({ label: 'Chờ review', tone: 'progress', title: 'Đã xếp review attempt 2' });
+    expect(reviewLabelOf(todo({ id: 1, review: { state: 'agreed', round: 2, attempt: 1, messages: [] } })))
+      .toMatchObject({ label: 'Đã chốt', tone: 'accent' });
   });
 });

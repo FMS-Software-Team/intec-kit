@@ -1,14 +1,16 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
 import { acquireFileLock } from './flock.js';
+import { patchReviewerRun, writeReviewerRun } from './dashboard/runs.js';
 import { readPiSessionMail } from './pi-session.js';
 import {
   execOrca, findOnPath, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolveProjects,
-  type OrcaRepo, type OrcaRun, type ProjectRegistry,
+  type OrcaRepo, type OrcaRun, type ProjectEntry, type ProjectRegistry,
 } from './projects.js';
 import {
   VERIFY_COST_DEFAULTS, capacityOf, pickVerifySlot,
@@ -62,9 +64,10 @@ export interface TodoFollowUp {
 }
 
 /** Where one review conversation stands; `idle` only appears on a queue that names it explicitly. */
-export type ReviewState = 'idle' | 'running' | 'agreed' | 'blocked';
+export type ReviewState = 'idle' | 'queued' | 'running' | 'agreed' | 'blocked';
 
-export const REVIEW_STATES: readonly ReviewState[] = ['idle', 'running', 'agreed', 'blocked'];
+/** `queued` is claimed by a pass before the detached child starts; `agreed`/`blocked` are terminal. */
+export const REVIEW_STATES: readonly ReviewState[] = ['idle', 'queued', 'running', 'agreed', 'blocked'];
 
 /** Only these five kinds travel over the review mail, so the tree and the web drawer can name them. */
 export type TodoMailKind = 'findings' | 'question' | 'answer' | 'fix' | 'verdict';
@@ -87,12 +90,20 @@ export interface TodoReview {
   state: ReviewState;
   /** Round reached by the review that is running (or last ran). */
   round: number;
+  /** Monotonic attempt number; `intec todo review` opens the next one. 0 only on old records. */
+  attempt: number;
   messages: TodoMail[];
   /** Why the review stopped at `blocked`; one short line. */
   error?: string;
   /** Handles of the two sessions, so a later round types into the right terminal. */
   mainTerminal?: string;
   reviewerTerminal?: string;
+  /** Pid of the detached `intec todo review` child that owns this attempt. */
+  pid?: number;
+  /** When this attempt was claimed (or started by hand). */
+  startedAt?: string;
+  /** stdout/stderr of the detached child, so a crash explains itself. */
+  logPath?: string;
 }
 
 /** Where a party's reply can be read: pi's own session file, the Orca transcript, or the terminal. */
@@ -122,6 +133,8 @@ export interface ReviewConfig {
   effort?: string | null;
   /** Ceiling of one review turn in seconds; 60..7200, default 1800. */
   turnTimeoutSeconds?: number;
+  /** How many reviews may run at once; 1..10, default 2. */
+  maxParallel?: number;
 }
 
 export interface TodoItem {
@@ -180,6 +193,8 @@ export interface TodoItem {
    * later pass stops calling the chat CLI for it, because retrying forever only floods the log.
    */
   notifyGaveUp?: string;
+  /** `<thread>|<event key>` that gave up; a new attempt or a new thread re-arms the send. */
+  notifyGaveUpKey?: string;
 }
 
 /** How many failed sends one event may cost before the queue stops retrying it. */
@@ -260,12 +275,20 @@ export const REVIEW_MAX_TURN_TIMEOUT_S = 7200;
 export const REVIEW_TERMINAL_ROWS = 400;
 export const REVIEW_TRANSCRIPT_LIMIT = 40;
 export const REVIEW_ERROR_MAX = 300;
+/** How many reviews run at once when neither the queue nor a caller names a cap. */
+export const REVIEW_DEFAULT_MAX_PARALLEL = 2;
+export const REVIEW_MIN_MAX_PARALLEL = 1;
+export const REVIEW_MAX_MAX_PARALLEL = 10;
+/** A queued claim with no live child for this long is a lost review, not a waiting one. */
+export const REVIEW_QUEUED_TIMEOUT_MS = 120_000;
+/** How many trailing log lines a blocked review quotes as its reason. */
+export const REVIEW_LOG_TAIL_LINES = 5;
 /** Prompt outcomes that prove the brief reached the agent. */
 export const DELIVERED_OUTCOMES = ['handed-to-terminal', 'journaled'];
 /** A launched follow-up agent needs time to appear in `orca agent list` before it reads as done. */
 export const SEND_GRACE_MS = 60_000;
 export const MISSING_MODEL_ERROR =
-  'Chưa cấu hình model: hãy đặt model mặc định tại intec web (Cài đặt) hoặc truyền --model <provider/id> trước khi chạy agent';
+  'Chưa cấu hình model: hãy đặt model mặc định tại intec web (Cài đặt) hoặc khai runner.model/review.model cho dự án trong ~/.config/intec/projects.yaml';
 
 export function normalizeOptional(value: string | null | undefined): string | null {
   if (typeof value !== 'string') return null;
@@ -273,6 +296,93 @@ export function normalizeOptional(value: string | null | undefined): string | nu
   return trimmed ? trimmed : null;
 }
 
+/** Agent/model/effort a run will actually use; resolved from config every time it is needed. */
+export interface EffectiveModel {
+  agent: string;
+  model: string | null;
+  effort: string | null;
+}
+
+/** The project that hosts the worker; the first alias is always the main repo. */
+export function projectOf(
+  registry: ProjectRegistry | null | undefined,
+  item: Pick<TodoItem, 'projects'>,
+): ProjectEntry | null {
+  if (!registry) return null;
+  return registry.sessions.find((entry) => entry.name === item.projects[0]) ?? null;
+}
+
+/**
+ * Worker resolution, read at run time: `project.runner` → `todos.yaml defaults` → pi.
+ * The item's own `model`/`effort` are only a trace of the last run and never lock a new one.
+ */
+export function resolveRunner(
+  registry: ProjectRegistry | null | undefined,
+  item: Pick<TodoItem, 'projects'>,
+  queue: Pick<TodoQueue, 'defaults'>,
+): EffectiveModel {
+  const runner = projectOf(registry, item)?.runner ?? {};
+  const defaults = queue.defaults ?? DEFAULT_DEFAULTS;
+  return {
+    agent: normalizeOptional(runner.agent) ?? normalizeOptional(defaults.agent) ?? DEFAULT_AGENT,
+    model: normalizeOptional(runner.model) ?? normalizeOptional(defaults.model),
+    effort: normalizeOptional(runner.effort) ?? normalizeOptional(defaults.effort),
+  };
+}
+
+/**
+ * Reviewer resolution: `project.review` → `defaults.review` → the worker's own resolved values.
+ * A project that pins only `runner.model` therefore still reviews with that model.
+ */
+export function resolveReviewer(
+  registry: ProjectRegistry | null | undefined,
+  item: Pick<TodoItem, 'projects'>,
+  queue: Pick<TodoQueue, 'defaults'>,
+): EffectiveModel {
+  const review = projectOf(registry, item)?.review ?? {};
+  const shared = queue.defaults?.review ?? {};
+  const worker = resolveRunner(registry, item, queue);
+  return {
+    agent: normalizeOptional(review.agent) ?? normalizeOptional(shared.agent) ?? worker.agent,
+    model: normalizeOptional(review.model) ?? normalizeOptional(shared.model) ?? worker.model,
+    effort: normalizeOptional(review.effort) ?? normalizeOptional(shared.effort) ?? worker.effort,
+  };
+}
+
+/**
+ * The one error shape for a run with no model: it names the project and every key that could
+ * have supplied one, so a person knows exactly which line of `projects.yaml` is missing.
+ */
+export function missingModelError(projectName: string | undefined, keys: readonly string[]): string {
+  const where = projectName ? `dự án "${projectName}"` : 'todo';
+  return `${MISSING_MODEL_ERROR} (${where} thiếu ${keys.join(' hoặc ')})`;
+}
+
+const LEGACY_MODEL_WARNED = new Set<string>();
+
+/**
+ * `model`/`effort` used to be copied onto the todo and onto `reviewConfig`; both are ignored now.
+ * One line per todo and role, because a queue full of old items must not flood every pass.
+ */
+export function warnLegacyModelFields(
+  home: string,
+  item: TodoItem,
+  log: (line: string) => void,
+): void {
+  const fields: string[] = [];
+  if (normalizeOptional(item.model)) fields.push('model');
+  if (normalizeOptional(item.effort)) fields.push('effort');
+  if (normalizeOptional(item.reviewConfig?.model)) fields.push('reviewConfig.model');
+  if (normalizeOptional(item.reviewConfig?.effort)) fields.push('reviewConfig.effort');
+  if (normalizeOptional(item.reviewConfig?.agent)) fields.push('reviewConfig.agent');
+  if (fields.length === 0) return;
+  const key = `${home}\u0000${item.id}`;
+  if (LEGACY_MODEL_WARNED.has(key)) return;
+  LEGACY_MODEL_WARNED.add(key);
+  log(`todo #${item.id}: bỏ qua ${fields.join(', ')} (legacy) — model/effort đọc từ projects.yaml (runner:/review:) và defaults lúc chạy`);
+}
+
+/** Kept for callers that only need the trace; resolution reads config, never the item. */
 export function resolveItemModel(
   item: Pick<TodoItem, 'model'>,
   queue: Pick<TodoQueue, 'defaults'>,
@@ -287,7 +397,7 @@ export function resolveItemEffort(
   return normalizeOptional(item.effort) ?? normalizeOptional(queue.defaults?.effort);
 }
 
-/** The effective review settings of one todo after the flag → defaults → hardcoded fallbacks. */
+/** The effective review settings of one todo after project → defaults → runner → hardcoded fallbacks. */
 export interface ResolvedReview {
   enabled: boolean;
   rounds: number;
@@ -296,16 +406,24 @@ export interface ResolvedReview {
   effort: string | null;
 }
 
-/** Per-todo flags win, then `queue.defaults.review`, then the todo's own agent/model/effort. */
-export function resolveReview(item: TodoItem, queue: Pick<TodoQueue, 'defaults'>): ResolvedReview {
+/**
+ * Review enablement and rounds stay on the queue (`--review` / `defaults.review`); the model side
+ * reads `projects.yaml` first, then the queue defaults, then whatever the worker resolved.
+ */
+export function resolveReview(
+  item: TodoItem,
+  queue: Pick<TodoQueue, 'defaults'>,
+  registry?: ProjectRegistry | null,
+): ResolvedReview {
   const own = item.reviewConfig ?? {};
   const shared = queue.defaults?.review ?? {};
+  const effective = resolveReviewer(registry, item, queue);
   return {
     enabled: own.enabled ?? shared.enabled ?? false,
     rounds: own.rounds ?? shared.rounds ?? REVIEW_DEFAULT_ROUNDS,
-    agent: normalizeOptional(own.agent) ?? normalizeOptional(shared.agent) ?? item.agent,
-    model: normalizeOptional(own.model) ?? normalizeOptional(shared.model) ?? resolveItemModel(item, queue),
-    effort: normalizeOptional(own.effort) ?? normalizeOptional(shared.effort) ?? resolveItemEffort(item, queue),
+    agent: effective.agent,
+    model: effective.model,
+    effort: effective.effort,
   };
 }
 
@@ -436,7 +554,19 @@ function parseReviewConfig(raw: unknown, where: string): ReviewConfig {
   if (o.turnTimeoutSeconds !== undefined) {
     out.turnTimeoutSeconds = parseTurnTimeoutSeconds(o.turnTimeoutSeconds, `${where}.turnTimeoutSeconds`);
   }
+  if (o.maxParallel !== undefined) {
+    out.maxParallel = parseMaxParallelReviews(o.maxParallel, `${where}.maxParallel`);
+  }
   return out;
+}
+
+/** A review concurrency outside 1..10 is a typo, so it is rejected instead of clamped. */
+function parseMaxParallelReviews(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)
+    || value < REVIEW_MIN_MAX_PARALLEL || value > REVIEW_MAX_MAX_PARALLEL) {
+    throw new Error(`${where} must be an integer between ${REVIEW_MIN_MAX_PARALLEL} and ${REVIEW_MAX_MAX_PARALLEL}`);
+  }
+  return value;
 }
 
 function parseMail(raw: unknown, where: string): TodoMail {
@@ -470,6 +600,8 @@ function parseReview(raw: unknown, where: string): TodoReview {
   }
   // 0 means no round has run yet, so a review that never started still loads.
   const round = o.round === undefined ? 0 : parseReviewRounds(o.round, `${where}.round`, 0);
+  // 0 means the record was written before attempts existed; it is still readable.
+  const attempt = o.attempt === undefined ? 0 : optionalCount(o.attempt, `${where}.attempt`);
   if (o.messages !== undefined && !Array.isArray(o.messages)) {
     throw new Error(`${where}.messages must be a list of mail`);
   }
@@ -477,13 +609,20 @@ function parseReview(raw: unknown, where: string): TodoReview {
   const error = optionalString(o.error);
   const mainTerminal = optionalString(o.mainTerminal);
   const reviewerTerminal = optionalString(o.reviewerTerminal);
+  const pid = o.pid === undefined ? undefined : optionalCount(o.pid, `${where}.pid`);
+  const startedAt = optionalString(o.startedAt);
+  const logPath = optionalString(o.logPath);
   return {
     state,
     round,
+    attempt: attempt ?? 0,
     messages,
     ...(error ? { error } : {}),
     ...(mainTerminal ? { mainTerminal } : {}),
     ...(reviewerTerminal ? { reviewerTerminal } : {}),
+    ...(pid === undefined ? {} : { pid }),
+    ...(startedAt ? { startedAt } : {}),
+    ...(logPath ? { logPath } : {}),
   };
 }
 
@@ -539,6 +678,7 @@ function parseItem(raw: unknown, where: string): TodoItem {
   const notifyAttempts = optionalCount(o.notifyAttempts, `${where}.notifyAttempts`);
   const lastNotifyAt = optionalString(o.lastNotifyAt);
   const notifyGaveUp = optionalString(o.notifyGaveUp);
+  const notifyGaveUpKey = optionalString(o.notifyGaveUpKey);
   const verify = o.verify === undefined ? null : parseVerifyResult(o.verify, `${where}.verify`);
   const verifySlot = o.verifySlot === undefined ? undefined : optionalCount(o.verifySlot, `${where}.verifySlot`);
   const verifyOut = optionalString(o.verifyOut);
@@ -567,6 +707,7 @@ function parseItem(raw: unknown, where: string): TodoItem {
     ...(notifyAttempts === undefined ? {} : { notifyAttempts }),
     ...(lastNotifyAt ? { lastNotifyAt } : {}),
     ...(notifyGaveUp ? { notifyGaveUp } : {}),
+    ...(notifyGaveUpKey ? { notifyGaveUpKey } : {}),
     ...(reviewOrcaSessionId ? { reviewOrcaSessionId } : {}),
     ...(reviewConfig && Object.keys(reviewConfig).length ? { reviewConfig } : {}),
     ...(review ? { review } : {}),
@@ -704,6 +845,7 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.notifyAttempts ? { notifyAttempts: item.notifyAttempts } : {}),
     ...(item.lastNotifyAt ? { lastNotifyAt: item.lastNotifyAt } : {}),
     ...(item.notifyGaveUp ? { notifyGaveUp: item.notifyGaveUp } : {}),
+    ...(item.notifyGaveUpKey ? { notifyGaveUpKey: item.notifyGaveUpKey } : {}),
     ...(item.reviewOrcaSessionId ? { reviewOrcaSessionId: item.reviewOrcaSessionId } : {}),
     ...(item.reviewConfig && Object.keys(item.reviewConfig).length ? { reviewConfig: item.reviewConfig } : {}),
     ...(item.review ? { review: serializeReview(item.review) } : {}),
@@ -718,6 +860,7 @@ function serializeReview(review: TodoReview): Record<string, unknown> {
   return {
     state: review.state,
     round: review.round,
+    attempt: review.attempt,
     messages: review.messages.map((mail) => ({
       at: mail.at,
       from: mail.from,
@@ -728,6 +871,9 @@ function serializeReview(review: TodoReview): Record<string, unknown> {
     ...(review.error ? { error: review.error } : {}),
     ...(review.mainTerminal ? { mainTerminal: review.mainTerminal } : {}),
     ...(review.reviewerTerminal ? { reviewerTerminal: review.reviewerTerminal } : {}),
+    ...(review.pid === undefined ? {} : { pid: review.pid }),
+    ...(review.startedAt ? { startedAt: review.startedAt } : {}),
+    ...(review.logPath ? { logPath: review.logPath } : {}),
   };
 }
 
@@ -902,8 +1048,12 @@ export function defaultName(brief: string, id: number): string {
 export interface AddTodoInput {
   projects: string[];
   brief: string;
-  /** Absent fields fall back to the queue defaults, so the web Settings page drives both. */
+  /** Only `pi` runs todo work; absent falls back to the queue defaults. */
   agent?: string;
+  /**
+   * Legacy: accepted but never stored. A model is chosen from `projects.yaml` and the queue
+   * defaults at run time, so an old caller cannot freeze one onto a new todo.
+   */
   model?: string | null;
   effort?: string | null;
   name?: string | null;
@@ -985,6 +1135,9 @@ function mergeReviewConfig(current: ReviewConfig | undefined, patch: ReviewConfi
   }
   if ('turnTimeoutSeconds' in patch && patch.turnTimeoutSeconds !== undefined) {
     next.turnTimeoutSeconds = parseTurnTimeoutSeconds(patch.turnTimeoutSeconds, 'review.turnTimeoutSeconds');
+  }
+  if ('maxParallel' in patch && patch.maxParallel !== undefined) {
+    next.maxParallel = parseMaxParallelReviews(patch.maxParallel, 'review.maxParallel');
   }
   return Object.keys(next).length ? next : undefined;
 }
@@ -1068,19 +1221,15 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
       ? normalizeOptional(defaults.notifyThread)
       : requireNotifyThread(input.notifyThread);
     const id = nextId(queue.items);
-    const model = input.model === undefined
-      ? normalizeOptional(defaults.model)
-      : normalizeOptional(input.model);
-    const effort = input.effort === undefined
-      ? normalizeOptional(defaults.effort)
-      : normalizeOptional(input.effort);
+    // The effective agent/model/effort is resolved at dispatch time from projects.yaml and
+    // defaults; nothing is frozen onto the todo, so editing either file changes the next run.
     const reviewConfig = buildReviewConfig(input.review);
     const item: TodoItem = {
       id,
       projects,
       agent,
-      model,
-      effort,
+      model: null,
+      effort: null,
       name: input.name?.trim() || defaultName(brief, id),
       brief,
       after: input.after ?? [],
@@ -1357,6 +1506,10 @@ export interface RunOptions {
   gitStatus?: (worktree: string) => string;
   /** Test seam / L2 override: where the run log and evidence of a verify live. */
   verifyOutDir?: (home: string, id: number, at: Date) => string;
+  /** Test seam: starts the detached child that runs one review attempt. */
+  spawnReview?: ReviewSpawn;
+  /** Test seam: whether a pid is still alive (the reconcile decides by this). */
+  pidAlive?: (pid: number) => boolean;
 }
 
 function makeContext(home: string, options: RunOptions): DispatchContext {
@@ -1610,16 +1763,18 @@ function launchWithReplay(ctx: Pick<DispatchContext, 'cmd' | 'run'>, args: strin
 
 /** One dispatch path for both `run` and `--now`. Throws after recording a failure. */
 function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): void {
-  const model = resolveItemModel(item, queue);
-  const effort = resolveItemEffort(item, queue);
-  if (!model) {
+  const effective = resolveRunner(ctx.registry, item, queue);
+  if (!effective.model) {
+    const error = missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model']);
     item.state = 'failed';
-    item.error = MISSING_MODEL_ERROR;
+    item.error = error;
     saveTodos(ctx.home, queue);
-    throw new Error(`todo #${item.id}: ${MISSING_MODEL_ERROR}`);
+    throw new Error(`todo #${item.id}: ${error}`);
   }
+  const model = effective.model;
+  // A trace of the run that is starting; the next run resolves again, so this never locks it.
   item.model = model;
-  item.effort = effort;
+  item.effort = effective.effort;
   item.state = 'dispatching';
   item.error = null;
   saveTodos(ctx.home, queue);
@@ -1651,7 +1806,7 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
       '--agent', item.agent,
       '--model', model,
     ];
-    if (effort) args.push('--effort', effort);
+    if (effective.effort) args.push('--effort', effective.effort);
     args.push('--prompt', buildStartPrompt(item.brief, extras), '--json');
 
     const launched = launchWithReplay(ctx, args, 'worktree create');
@@ -1822,10 +1977,14 @@ function fillSlots(
   if (free <= 0) return;
   const eligible = queue.items.filter((item) => isEligible(item, queue.items));
   if (eligible.length === 0) return;
-  const ctx = eligible.some((item) => Boolean(resolveItemModel(item, queue))) ? makeContext(home, options) : null;
+  const read = registryFor(home, log);
+  const ctx = eligible.some((item) => Boolean(resolveRunner(read.registry, item, queue).model))
+    ? makeContext(home, options)
+    : null;
   const capacity = capacityContext(home, options, log);
   for (const item of eligible) {
     if (free <= 0) break;
+    warnLegacyModelFields(home, item, log);
     const admission = admissionFor(capacity, queue, item);
     if (!admission.ok) {
       // A full slot list just stops this pass; a cpu or disk shortfall is a wait state that the
@@ -1834,11 +1993,12 @@ function fillSlots(
       queueAsWaiting(home, queue, item, admission, log);
       continue;
     }
-    if (!resolveItemModel(item, queue)) {
+    if (!resolveRunner(read.registry, item, queue).model) {
+      const error = missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model']);
       item.state = 'failed';
-      item.error = MISSING_MODEL_ERROR;
+      item.error = error;
       saveTodos(home, queue);
-      log(`todo #${item.id}: ${MISSING_MODEL_ERROR}`);
+      log(`todo #${item.id}: ${error}`);
       continue;
     }
     try {
@@ -1865,22 +2025,201 @@ function queueAsWaiting(
   log(`todo #${item.id} verify-queued: ${admission.detail}`);
 }
 
+/** Where a detached review child writes its stdout/stderr, so a crash explains itself. */
+export function reviewLogPath(home: string, id: number, attempt: number): string {
+  return path.join(home, '.local', 'state', 'intec', 'logs', `review-${id}-${attempt}.log`);
+}
+
+/** How many reviews may run at once: `defaults.review.maxParallel`, else 2. */
+export function maxParallelReviews(queue: Pick<TodoQueue, 'defaults'>): number {
+  return queue.defaults?.review?.maxParallel ?? REVIEW_DEFAULT_MAX_PARALLEL;
+}
+
+function reviewsInFlight(queue: Pick<TodoQueue, 'items'>): number {
+  return queue.items.filter((item) => item.review
+    && (item.review.state === 'queued' || item.review.state === 'running')).length;
+}
+
 /**
- * Automatic review only starts the first time a todo completes, and only after a passed verify:
- * a blocked or agreed review is left for a person (`intec todo review <id>`), and a `work-done`
- * todo has nothing reviewed yet (R12).
+ * Automatic review starts for any `done` todo that has a worktree and review enabled but no
+ * review yet — never only for the todo that finished in this tick, because a restart between the
+ * worker finishing and the tick that follows must still start its review (R8).
  */
-function reviewsToStart(queue: TodoQueue, completed: number[]): number[] {
+export function reviewsToStart(queue: TodoQueue): number[] {
+  const slots = Math.max(0, maxParallelReviews(queue) - reviewsInFlight(queue));
   const out: number[] = [];
-  for (const id of new Set(completed)) {
-    const item = queue.items.find((i) => i.id === id);
-    if (!item || !item.worktreePath) continue;
+  if (slots === 0) return out;
+  for (const item of queue.items) {
+    if (out.length >= slots) break;
+    if (!item.worktreePath) continue;
     if (item.state !== 'done') continue;
     if (!resolveReview(item, queue).enabled) continue;
     if (item.review) continue;
-    out.push(id);
+    out.push(item.id);
   }
   return out;
+}
+
+export interface ReviewJob {
+  id: number;
+  attempt: number;
+  logPath: string;
+}
+
+export interface ReviewSpawnResult {
+  pid: number | null;
+  error?: string;
+}
+
+/** Test seam: starts the detached child that runs one review attempt. */
+export type ReviewSpawn = (job: ReviewJob & { home: string }) => ReviewSpawnResult;
+
+/** Starts `intec todo review <id> --attempt <n>` detached, with its output in the review log. */
+function defaultSpawnReview(job: ReviewJob & { home: string }): ReviewSpawnResult {
+  fs.mkdirSync(path.dirname(job.logPath), { recursive: true });
+  const fd = fs.openSync(job.logPath, 'a');
+  try {
+    const cli = process.argv[1];
+    if (!cli) throw new Error('cannot locate the intec CLI to start a review child');
+    const args = [cli, 'todo', 'review', String(job.id), '--attempt', String(job.attempt)];
+    // The queue is per-machine, so a service for another home must name it explicitly.
+    if (path.resolve(job.home) !== path.resolve(os.homedir())) args.push('--home', job.home);
+    const child = spawn(process.execPath, args, {
+      cwd: process.cwd(),
+      detached: true,
+      stdio: ['ignore', fd, fd],
+      env: { ...process.env, INTEC_HOME: job.home },
+    });
+    child.unref();
+    return { pid: child.pid ?? null };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Queue-lock claim of every review this pass may start; nothing is spawned while holding it. */
+function claimReviews(home: string, now: number, log: (line: string) => void): ReviewJob[] {
+  // A pass with nothing to review must not touch the lock: another command may hold it while
+  // recording a notification, and waiting there would only delay this pass for nothing.
+  if (reviewsToStart(loadTodos(home)).length === 0) return [];
+  return withLock(home, () => {
+    const queue = loadTodos(home);
+    const jobs: ReviewJob[] = [];
+    for (const id of reviewsToStart(queue)) {
+      const item = requireTodo(queue, id);
+      const attempt = (item.review?.attempt ?? 0) + 1;
+      const logPath = reviewLogPath(home, id, attempt);
+      item.review = {
+        state: 'queued',
+        round: 0,
+        attempt,
+        messages: [],
+        startedAt: new Date(now).toISOString(),
+        logPath,
+      };
+      jobs.push({ id, attempt, logPath });
+      log(`todo #${id}: xếp review attempt ${attempt} (chạy nền, log ${logPath})`);
+    }
+    if (jobs.length) saveTodos(home, queue);
+    return jobs;
+  }, log);
+}
+
+/** Blocks a claim whose child never started; the next pass reports it exactly once. */
+function blockReviewJob(home: string, job: ReviewJob, reason: string, log: (line: string) => void): void {
+  const message = shorten(reason, REVIEW_ERROR_MAX);
+  patchReview(home, job.id, { state: 'blocked', error: message, attempt: job.attempt, pid: null });
+  log(`todo #${job.id}: review blocked — ${message}`);
+}
+
+/** Runs the claimed attempts outside the queue lock, so `todo run` returns in under two seconds. */
+function spawnReviews(home: string, jobs: ReviewJob[], options: RunOptions, log: (line: string) => void): void {
+  if (jobs.length === 0) return;
+  const spawnReview = options.spawnReview ?? defaultSpawnReview;
+  for (const job of jobs) {
+    let result: ReviewSpawnResult;
+    try {
+      result = spawnReview({ ...job, home });
+    } catch (e) {
+      result = { pid: null, error: errorText(e) };
+    }
+    if (!result.pid) {
+      blockReviewJob(home, job, result.error ?? 'không spawn được tiến trình review', log);
+      // The review never started, so nothing else will report it; say it now instead of starving.
+      flushReviewNotifications(home, job.id, options, log);
+      continue;
+    }
+    const pid = result.pid;
+    withLock(home, () => {
+      const queue = loadTodos(home);
+      const item = queue.items.find((i) => i.id === job.id);
+      if (!item?.review || item.review.attempt !== job.attempt) return;
+      item.review.pid = pid;
+      saveTodos(home, queue);
+    }, log);
+    log(`todo #${job.id}: review attempt ${job.attempt} chạy nền (pid ${pid})`);
+  }
+}
+
+/** `process.kill(pid, 0)`: a reviewer child that no longer exists cannot finish its attempt. */
+export function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** The last lines the child wrote, quoted so `blocked` says why instead of only "it died". */
+function reviewLogTail(logPath: string | undefined): string {
+  if (!logPath) return '';
+  try {
+    const lines = fs.readFileSync(logPath, 'utf-8')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    return lines.slice(-REVIEW_LOG_TAIL_LINES).join(' / ');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * A claimed review whose child died would stay `queued` forever, so every pass checks the pid:
+ * a dead child, or a queued claim that never got one, ends at `blocked` with its log tail.
+ */
+export function reconcileReviewChildren(
+  queue: TodoQueue,
+  now: number,
+  log: (line: string) => void,
+  alive: (pid: number) => boolean = pidAlive,
+): number[] {
+  const blocked: number[] = [];
+  for (const item of queue.items) {
+    const review = item.review;
+    if (!review || (review.state !== 'queued' && review.state !== 'running')) continue;
+    // A person already settled the todo; the next `reviewTodo` exits quietly instead.
+    if (item.state === 'approved' || item.state === 'cancelled') continue;
+    let reason: string | null = null;
+    if (typeof review.pid === 'number') {
+      if (!alive(review.pid)) reason = `tiến trình review (pid ${review.pid}) đã dừng trước khi kết luận`;
+    } else if (review.state === 'queued') {
+      const startedAt = Date.parse(review.startedAt ?? '');
+      if (!Number.isFinite(startedAt) || now - startedAt > REVIEW_QUEUED_TIMEOUT_MS) {
+        reason = 'review đã xếp hàng nhưng không có tiến trình nào nhận';
+      }
+    }
+    if (!reason) continue;
+    const tail = reviewLogTail(review.logPath);
+    review.state = 'blocked';
+    review.error = shorten(tail ? `${reason} — log: ${tail}` : reason, REVIEW_ERROR_MAX);
+    delete review.pid;
+    blocked.push(item.id);
+    log(`todo #${item.id}: review blocked — ${review.error}`);
+  }
+  return blocked;
 }
 
 /**
@@ -1903,11 +2242,15 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
       maxParallel: queue.maxParallel, active: 0, completed: [], interrupted: [], blocked: [], dispatched: [],
     };
     const finish = finishContext(home, options, log);
-    clearStaleVerifyMarkers(home, queue, finish.verifyOf, (options.now ?? Date.now)(), log);
+    const now = (options.now ?? Date.now)();
+    clearStaleVerifyMarkers(home, queue, finish.verifyOf, now, log);
     reconcileRunning(
       queue, options.cmd ?? orcaCommand(), options.run ?? execOrca,
-      report, (options.now ?? Date.now)(), finish,
+      report, now, finish,
     );
+    // A child that died leaves a `queued`/`running` claim behind; settle it before notifications.
+    const lost = reconcileReviewChildren(queue, now, log, options.pidAlive ?? pidAlive);
+    for (const id of lost) if (!report.blocked.includes(id)) report.blocked.push(id);
     blockDependents(queue, report);
     saveTodos(home, queue);
     fillSlots(home, queue, options, report, log);
@@ -1918,23 +2261,17 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
   notifyThreads(home, pass.pending, options, log, new Date((options.now ?? Date.now)()).toISOString());
 
   // Verify first, review second (R12); a verify never holds the queue lock while commands run.
-  const completed = [...pass.report.completed];
   for (const id of pass.toVerify) {
     try {
       const outcome = verifyTodo(home, id, { ...options, log });
-      if (outcome.ran && outcome.item.state === 'done') completed.push(id);
+      if (outcome.ran && outcome.item.state === 'done') pass.report.completed.push(id);
     } catch (e) {
       log(`todo #${id}: verify lỗi: ${errorText(e)}`);
     }
   }
-  for (const id of reviewsToStart(loadTodos(home), completed)) {
-    // A review never holds the queue lock and never breaks the pass; it records its own stop reason.
-    try {
-      reviewTodo(home, id, { ...options, log });
-    } catch {
-      // reviewTodo already logged one line and set review.state = blocked.
-    }
-  }
+  // A review runs in a detached child: `todo run` claims it, spawns it, and returns immediately.
+  const jobs = claimReviews(home, (options.now ?? Date.now)(), log);
+  spawnReviews(home, jobs, options, log);
   return pass.report;
 }
 
@@ -2123,11 +2460,13 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
       queueAsWaiting(home, queue, item, admission, log);
       return item;
     }
-    if (!resolveItemModel(item, queue)) {
+    warnLegacyModelFields(home, item, log);
+    if (!resolveRunner(capacity.registry, item, queue).model) {
+      const error = missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model']);
       item.state = 'failed';
-      item.error = MISSING_MODEL_ERROR;
+      item.error = error;
       saveTodos(home, queue);
-      throw new Error(`todo #${id}: ${MISSING_MODEL_ERROR}`);
+      throw new Error(`todo #${id}: ${error}`);
     }
     dispatchItem(queue, item, makeContext(home, options));
     log(`dispatched #${id} via --now`);
@@ -2180,12 +2519,20 @@ function shortHash(value: string, chars = 8): string {
 }
 
 /**
- * `done#<n>` / `failed#<n>` / `ask#<n>:<hash>`; `<n>` counts follow-ups, so work handed
- * to a finished worker by `todo send` reports its next ending too.
+ * `done#<n>` / `failed#<n>` / `ask#<n>:<hash>` / `review-agreed#<attempt>`; `<n>` counts
+ * follow-ups, so work handed to a finished worker by `todo send` reports its next ending too.
  */
-function eventKey(item: TodoItem, kind: 'done' | 'failed' | 'ask', question: string | null): string {
+type NotifyKind = 'done' | 'failed' | 'ask' | 'review-agreed' | 'review-blocked';
+
+function eventKey(item: TodoItem, kind: NotifyKind, question: string | null): string {
+  if (kind === 'review-agreed' || kind === 'review-blocked') return `${kind}#${item.review?.attempt ?? 1}`;
   const round = item.followUps?.length ?? 0;
   return kind === 'ask' ? `ask#${round}:${shortHash(question ?? '')}` : `${kind}#${round}`;
+}
+
+/** Review enablement stays on the queue, so notifications read the same source as the dispatcher. */
+function reviewEnabled(item: TodoItem, queue: Pick<TodoQueue, 'defaults'>): boolean {
+  return item.reviewConfig?.enabled ?? queue.defaults?.review?.enabled ?? false;
 }
 
 function doneLine(item: TodoItem): string {
@@ -2203,22 +2550,50 @@ function askLine(item: TodoItem): string {
   return `#${item.id} cần trả lời: "${shorten(item.question ?? '', NOTIFY_QUESTION_MAX)}"`;
 }
 
-/** Events this pass would report; nothing is remembered until a send succeeds. */
+function reviewAgreedLine(item: TodoItem): string {
+  const branch = item.branch ? ` · branch ${item.branch}` : '';
+  const worktree = item.worktreePath ? ` · worktree ${item.worktreePath}` : '';
+  return `#${item.id} review agreed · ${item.projects.join(',')}${branch}${worktree}`;
+}
+
+function reviewBlockedLine(item: TodoItem): string {
+  const why = item.review?.error ? `: ${shorten(item.review.error, NOTIFY_ERROR_MAX)}` : '';
+  return `#${item.id} review blocked · ${item.projects.join(',')}${why}`;
+}
+
+/**
+ * Events this pass would report; nothing is remembered until a send succeeds.
+ *
+ * With review enabled, `done` is not news yet: the message waits for `agreed` or `blocked`, so a
+ * chat never sees "done" for work that a reviewer is about to reject.
+ */
 export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
   const out: TodoNotification[] = [];
   for (const item of queue.items) {
-    const thread = normalizeOptional(item.notifyThread);
+    // The thread is resolved now, so a new `defaults.notifyThread` reaches an old todo too.
+    const thread = normalizeOptional(item.notifyThread) ?? normalizeOptional(queue.defaults?.notifyThread);
     if (!thread) continue;
     const reported = new Set(item.notified ?? []);
-    const add = (kind: 'done' | 'failed' | 'ask', line: string): void => {
+    const add = (kind: NotifyKind, line: string): void => {
       const key = eventKey(item, kind, kind === 'ask' ? item.question ?? null : null);
       if (reported.has(key)) return;
+      // A gave-up event stays unsent until the attempt (or the thread) changes; a record written
+      // before the key existed keeps the old behaviour of stopping every event of that todo.
+      if (item.notifyGaveUp && (item.notifyGaveUpKey === undefined
+        || item.notifyGaveUpKey === `${thread}|${key}`)) return;
       out.push({ item, thread, key, line });
     };
-    // A person has to look: the send already used its whole retry budget.
-    if (item.notifyGaveUp) continue;
-    if (item.state === 'done') add('done', doneLine(item));
-    else if (NOTIFY_FAILED_STATES.includes(item.state)) add('failed', failedLine(item));
+    if (item.state === 'done') {
+      if (!reviewEnabled(item, queue)) {
+        add('done', doneLine(item));
+        continue;
+      }
+      // `queued`/`running` mean the news is not final yet; a failed review reports its own line.
+      if (item.review?.state === 'agreed') add('review-agreed', reviewAgreedLine(item));
+      else if (item.review?.state === 'blocked') add('review-blocked', reviewBlockedLine(item));
+      continue;
+    }
+    if (NOTIFY_FAILED_STATES.includes(item.state)) add('failed', failedLine(item));
     else if (item.state === 'running' && item.needsInput && item.question) add('ask', askLine(item));
   }
   return out;
@@ -2250,8 +2625,10 @@ export function notificationSendId(events: TodoNotification[]): string {
     : `${SEND_ID_PREFIX}${joined}`;
 }
 
-/** `22-done-r0` / `22-failed-r1` / `22-ask-r0-<hash6>`; the round is the `todo send` count. */
+/** `22-done-r0` / `22-ask-r0-<hash6>` / `22-review-agreed-a2`; deterministic per event. */
 function eventSendIdPart(event: TodoNotification): string {
+  const review = /^review-(agreed|blocked)#(\d+)$/.exec(event.key);
+  if (review) return `${event.item.id}-review-${review[1]}-a${review[2]}`;
   const match = /^(done|failed|ask)#(\d+)(?::([0-9a-f]+))?$/.exec(event.key);
   if (!match) return `${event.item.id}-event-${shortHash(event.key, 6)}`;
   const [, kind, round, questionHash] = match;
@@ -2417,14 +2794,24 @@ function recordNotifyFailure(
       const item = queue.items.find((i) => i.id === event.item.id);
       if (!item) continue;
       const previous = item.notifyError ?? null;
-      const next = (item.notifyAttempts ?? 0) + 1;
+      const tag = `${event.thread}|${event.key}`;
+      // A new attempt or a new thread is a new message: its retry budget starts over, otherwise
+      // the cap reached by the previous one would swallow it on the very first failure.
+      const rearmed = item.notifyGaveUp !== undefined && item.notifyGaveUpKey !== undefined
+        && item.notifyGaveUpKey !== tag;
+      if (rearmed) {
+        item.notifyGaveUp = undefined;
+        item.notifyGaveUpKey = undefined;
+      }
+      const next = rearmed ? 1 : (item.notifyAttempts ?? 0) + 1;
       item.notifyError = text;
       item.notifyAttempts = next;
       item.lastNotifyAt = nowIso;
       attempts = Math.max(attempts, next);
       if (previous !== text || next === 1) log = true;
-      if (next >= maxAttempts && !item.notifyGaveUp) {
+      if (next >= maxAttempts && item.notifyGaveUp === undefined) {
         item.notifyGaveUp = nowIso;
+        item.notifyGaveUpKey = tag;
         gaveUp = true;
       }
     }
@@ -2833,9 +3220,10 @@ export function sendTodo(home: string, id: number, request: string, options: Run
       return { item, via: 'terminal', terminal: own[0], agentHandle: own[0] };
     }
 
-    const model = resolveItemModel(item, queue);
-    const effort = resolveItemEffort(item, queue);
-    if (!model) throw new Error(`todo #${id}: ${MISSING_MODEL_ERROR}`);
+    warnLegacyModelFields(home, item, log);
+    const effective = resolveRunner(capacity.registry, item, queue);
+    const model = effective.model;
+    if (!model) throw new Error(`todo #${id}: ${missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model'])}`);
     const args = [
       'agent', 'launch',
       '--agent', item.agent,
@@ -2843,12 +3231,12 @@ export function sendTodo(home: string, id: number, request: string, options: Run
       '--surface', 'terminal',
       '--model', model,
     ];
-    if (effort) args.push('--effort', effort);
+    if (effective.effort) args.push('--effort', effective.effort);
     args.push('--prompt', buildContinuePrompt(item, text), '--json');
     const launched = launchWithReplay({ cmd, run }, args, 'agent launch');
     requireDelivered(launched, 'Orca started the agent but the request');
     item.model = model;
-    item.effort = effort;
+    item.effort = effective.effort;
     item.orcaSessionId = launched.orcaSessionId;
     item.operationId = launched.operationId;
     recordSend(item, text, 'launch', now);
@@ -2915,9 +3303,19 @@ const REVIEW_ONLY_NOTE = [
 ].join('\n');
 
 /** Only the lead lines of the diff are quoted: the reviewer reads the rest itself. */
-export function buildReviewPrompt(item: TodoItem, config: ResolvedReview, nonce?: string): string {
+export function buildReviewPrompt(
+  item: TodoItem,
+  config: ResolvedReview,
+  nonce?: string,
+  attempt?: number,
+): string {
+  // The marker lets each session state its role from its own prompt text, without guessing.
+  const role = attempt === undefined
+    ? '[intec role=reviewer]'
+    : `[intec role=reviewer todo=${item.id} attempt=${attempt}]`;
   return [
     '/ak-cook', '',
+    role, '',
     ...(nonce ? [reviewMarker(1, nonce), ''] : []),
     REVIEW_ONLY_NOTE, '',
     `Review thay đổi của worker cho todo #${item.id} (${item.name}).`,
@@ -3272,11 +3670,25 @@ function partyTerminal(item: TodoItem, exclude: string | null, cmd: string, run:
 export interface ReviewPatch {
   state?: ReviewState;
   round?: number;
+  attempt?: number;
   /** Empty string clears the last error. */
   error?: string | null;
   mainTerminal?: string;
   reviewerTerminal?: string;
   reviewerSessionId?: string | null;
+  pid?: number | null;
+  startedAt?: string | null;
+  logPath?: string;
+}
+
+/** An empty review record; `attempt` 0 means no run has claimed it yet. */
+function blankReview(state: ReviewState = 'idle'): TodoReview {
+  return { state, round: 0, attempt: 0, messages: [] };
+}
+
+/** `agreed`/`blocked` are terminal for their attempt; only a new attempt may move them. */
+function isTerminalReview(review: Pick<TodoReview, 'state'>): boolean {
+  return review.state === 'agreed' || review.state === 'blocked';
 }
 
 /** One short lock per queue change, never around an Orca call. */
@@ -3284,9 +3696,14 @@ function patchReview(home: string, id: number, patch: ReviewPatch): TodoReview {
   return withLock(home, () => {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id);
-    const review: TodoReview = item.review ?? { state: 'idle', round: 0, messages: [] };
-    if (patch.state) review.state = patch.state;
+    const review: TodoReview = item.review ?? blankReview();
+    const sameAttempt = patch.attempt === undefined || patch.attempt === review.attempt;
+    // A terminal attempt must never reopen as `running`; moving between terminal states
+    // (`blocked` → `agreed` after a manual re-run) is a real conclusion, not a downgrade.
+    const downgrade = sameAttempt && isTerminalReview(review) && patch.state === 'running';
+    if (patch.state && !downgrade) review.state = patch.state;
     if (patch.round !== undefined) review.round = patch.round;
+    if (patch.attempt !== undefined) review.attempt = patch.attempt;
     if (patch.error !== undefined) {
       if (patch.error) review.error = patch.error;
       else delete review.error;
@@ -3297,27 +3714,42 @@ function patchReview(home: string, id: number, patch: ReviewPatch): TodoReview {
       if (patch.reviewerSessionId) item.reviewOrcaSessionId = patch.reviewerSessionId;
       else delete item.reviewOrcaSessionId;
     }
+    if (patch.pid !== undefined) {
+      if (patch.pid === null) delete review.pid;
+      else review.pid = patch.pid;
+    }
+    if (patch.startedAt !== undefined) {
+      if (patch.startedAt === null) delete review.startedAt;
+      else review.startedAt = patch.startedAt;
+    }
+    if (patch.logPath) review.logPath = patch.logPath;
     item.review = review;
     saveTodos(home, queue);
     return review;
   });
 }
 
-/** Appends one mail and moves the review state in the same lock, so a tree is never half-written. */
+/**
+ * Appends one mail and moves the review state in the same lock, so a tree is never half-written.
+ * Mail from another attempt, or arriving after this attempt reached `agreed`/`blocked`, is dropped:
+ * a late reply must never reopen a review that already concluded.
+ */
 function appendReviewMail(
   home: string,
   id: number,
   mail: TodoMail,
   round: number,
+  attempt: number,
   read?: { via: ReviewVia; source: string | null },
 ): TodoReview {
   return withLock(home, () => {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id);
-    const review: TodoReview = item.review ?? { state: 'running', round, messages: [] };
+    const review: TodoReview = item.review ?? blankReview('running');
+    if (review.attempt !== attempt || isTerminalReview(review)) return review;
     review.messages = [...review.messages, mail];
     review.round = round;
-    if (review.state !== 'agreed') review.state = 'running';
+    review.state = 'running';
     delete review.error;
     if (read) item.reviewChannel = { via: read.via, source: read.source };
     item.review = review;
@@ -3327,10 +3759,10 @@ function appendReviewMail(
 }
 
 /** Records the stop reason and still throws, so `todo run` can move on to the next item. */
-function failReview(home: string, id: number, raw: unknown, log: (line: string) => void): never {
+function failReview(home: string, id: number, raw: unknown, log: (line: string) => void, attempt?: number): never {
   const message = shorten(errorText(raw), REVIEW_ERROR_MAX);
   try {
-    patchReview(home, id, { state: 'blocked', error: message });
+    patchReview(home, id, { state: 'blocked', error: message, attempt });
   } catch (e) {
     log(`todo #${id}: could not record the review failure: ${errorText(e)}`);
   }
@@ -3360,26 +3792,36 @@ function assertReviewable(item: TodoItem, verify: VerifyConfig | null): void {
   }
 }
 
+/** The keys a reviewer model may come from, named when none of them has a value. */
+export const REVIEW_MODEL_KEYS: readonly string[] = [
+  'review.model (projects.yaml)', 'defaults.review.model', 'runner.model (projects.yaml)', 'defaults.model',
+];
+
 /** One launch for the whole conversation: same worktree, terminal surface, read-only brief. */
 function launchReviewer(item: TodoItem, config: ResolvedReview, cmd: string, run: OrcaRun, prompt: string): WorktreeLaunch {
+  // Never launch with an empty `--model`: an unset model is a config error, not a default run.
+  if (!config.model) throw new Error(missingModelError(item.projects[0], REVIEW_MODEL_KEYS));
   const args = [
     'agent', 'launch',
     '--agent', config.agent,
     '--worktree', `path:${item.worktreePath}`,
     '--surface', 'terminal',
-    '--model', config.model ?? '',
+    '--model', config.model,
   ];
   if (config.effort) args.push('--effort', config.effort);
   args.push('--prompt', prompt, '--json');
   const launched = launchWithReplay({ cmd, run }, args, 'agent launch');
   requireDelivered(launched, 'Orca started the reviewer but the review brief');
   if (!launched.agentHandle) {
-    throw new Error('the reviewer started without a terminal handle; set --review-agent to an agent that opens a terminal');
+    throw new Error('the reviewer started without a terminal handle; set review.agent to an agent that opens a terminal');
   }
   return launched;
 }
 
-export interface ReviewOptions extends RunOptions {}
+export interface ReviewOptions extends RunOptions {
+  /** Attempt a detached child was spawned for; absent opens the next attempt (manual review). */
+  attempt?: number;
+}
 
 /** One nonce per review run; the marker typed before each request carries it too. */
 function reviewNonce(): string {
@@ -3387,10 +3829,85 @@ function reviewNonce(): string {
 }
 
 /**
+ * Claims (or resumes) one attempt under the queue lock. `null` means another attempt already owns
+ * this todo, so a late child does nothing instead of reopening a concluded review.
+ */
+function claimReviewAttempt(
+  home: string,
+  id: number,
+  requested: number | undefined,
+  now: number,
+): { item: TodoItem; attempt: number } | null {
+  return withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id);
+    const previous = item.review;
+    if (requested !== undefined && previous && previous.attempt !== requested) return null;
+    // A child that arrives after its attempt already concluded must not reopen it.
+    if (requested !== undefined && previous && previous.attempt === requested && isTerminalReview(previous)) {
+      return null;
+    }
+    const attempt = requested ?? (previous?.attempt ?? 0) + 1;
+    const review: TodoReview = previous ?? blankReview();
+    review.attempt = attempt;
+    review.round = 0;
+    review.startedAt = new Date(now).toISOString();
+    // A new attempt is running by definition, even when the previous attempt ended blocked/agreed.
+    review.state = 'running';
+    delete review.error;
+    delete review.pid;
+    item.review = review;
+    // A new attempt gets a fresh notify budget, so a gave-up event can report its new ending.
+    item.notifyGaveUp = undefined;
+    item.notifyGaveUpKey = undefined;
+    item.notifyAttempts = undefined;
+    item.notifyError = undefined;
+    saveTodos(home, queue);
+    return { item, attempt };
+  });
+}
+
+/** Marks the attempt `idle` when a person already approved or cancelled the todo. */
+function settleSkippedReview(home: string, id: number, log: (line: string) => void): TodoItem {
+  const item = withLock(home, () => {
+    const queue = loadTodos(home);
+    const current = requireTodo(queue, id);
+    if (current.review && !isTerminalReview(current.review)) {
+      current.review.state = 'idle';
+      delete current.review.pid;
+      delete current.review.error;
+      saveTodos(home, queue);
+    }
+    return current;
+  });
+  log(`todo #${id}: review bỏ qua — todo đã ${item.state}`);
+  return item;
+}
+
+/** Sends whatever the review just made reportable, without waiting for the next 90s pass. */
+function flushReviewNotifications(
+  home: string,
+  id: number,
+  options: ReviewOptions,
+  log: (line: string) => void,
+): void {
+  try {
+    const queue = loadTodos(home);
+    const events = pendingNotifications(queue).filter((event) => event.item.id === id);
+    if (events.length === 0) return;
+    const nowIso = new Date((options.now ?? Date.now)()).toISOString();
+    notifyThreads(home, events, options, log, nowIso);
+  } catch (e) {
+    log(`todo #${id}: không gửi được notify review ngay: ${errorText(e)} — lượt sau thử lại`);
+  }
+}
+
+/**
  * Runs one review conversation for a done todo: the reviewer is launched once, then the two
  * sessions exchange mail until the reviewer passes and the worker confirms, or the round limit
  * is reached. Every failure ends at `review.state = blocked` with one short line, and never
- * touches the todo's own state.
+ * touches the todo's own state. Returns quietly when a person already settled the todo or when
+ * another attempt (or another process) owns the review.
  */
 export function reviewTodo(home: string, id: number, options: ReviewOptions = {}): TodoItem {
   const log = options.log ?? (() => {});
@@ -3404,27 +3921,68 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
     now,
     nonce: reviewNonce(),
   };
-  const release = acquireFileLock(reviewLockPath(home, id), {
-    label: `intec todo review #${id}`,
-    hint: 'delete the file only if that review crashed',
-    stealIfDead: true,
-  });
+  let release: () => void;
+  try {
+    release = acquireFileLock(reviewLockPath(home, id), {
+      label: `intec todo review #${id}`,
+      hint: 'delete the file only if that review crashed',
+      stealIfDead: true,
+    });
+  } catch (e) {
+    // A second review of the same todo is expected (manual re-run beside a child): report it and
+    // leave the queue untouched instead of throwing out of a detached child.
+    const current = loadTodos(home).items.find((i) => i.id === id) ?? null;
+    if (current && e instanceof Error && e.message.startsWith('another ')) {
+      log(`todo #${id}: review đang chạy ở tiến trình khác — bỏ qua lần này`);
+      return current;
+    }
+    throw e;
+  }
   try {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id);
+    if (item.state === 'approved' || item.state === 'cancelled') return settleSkippedReview(home, id, log);
     assertReviewable(item, verifyConfigOf(registryFor(home, log).registry, item));
-    const config = resolveReview(item, queue);
+    const config = resolveReview(item, queue, registryFor(home, log).registry);
+    warnLegacyModelFields(home, item, log);
     // The queue is read on every start, so an edited ceiling applies to the next review run.
     turn.timeoutMs = resolveReviewTimeoutMs(item, queue, options.reviewTimeoutMs);
+    const claimed = claimReviewAttempt(home, id, options.attempt, now());
+    if (!claimed) {
+      log(`todo #${id}: attempt ${options.attempt} đã bị thay bằng attempt khác — bỏ qua`);
+      return item;
+    }
     try {
-      if (!item.worktreePath) throw new Error('no worktree to review; the worker never created one');
-      if (!config.model) throw new Error(MISSING_MODEL_ERROR);
-      return runReview(home, item, config, turn, cmd, run, now);
+      if (!claimed.item.worktreePath) throw new Error('no worktree to review; the worker never created one');
+      if (!config.model) throw new Error(missingModelError(claimed.item.projects[0], REVIEW_MODEL_KEYS));
+      return runReview(home, claimed.item, config, turn, cmd, run, now, claimed.attempt);
     } catch (e) {
-      failReview(home, id, e, log);
+      failReview(home, id, e, log, claimed.attempt);
     }
   } finally {
     release();
+    // `agreed` and `blocked` both report immediately; a failed send stays queued for the next pass.
+    flushReviewNotifications(home, id, options, log);
+  }
+}
+
+/**
+ * The reviewer's own run record, written before the launch so the reviewer session can find its
+ * role, configured model and workspace without parsing the project registry.
+ */
+function writeReviewerClaim(home: string, item: TodoItem, config: ResolvedReview, attempt: number, nonce: string): void {
+  try {
+    writeReviewerRun(home, {
+      todoId: item.id,
+      attempt,
+      configuredModel: config.model,
+      configuredEffort: config.effort,
+      worktreePath: item.worktreePath,
+      worktrees: item.worktrees ?? [],
+      nonce,
+    });
+  } catch {
+    // The queue still owns the review; a missing claim only costs the reviewer its own badge.
   }
 }
 
@@ -3436,6 +3994,7 @@ function runReview(
   cmd: string,
   run: OrcaRun,
   now: () => number,
+  attempt: number,
 ): TodoItem {
   const at = (): string => new Date(now()).toISOString();
   const previous = item.review;
@@ -3447,7 +4006,7 @@ function runReview(
   const reuse = Boolean(storedReviewer && handles.includes(storedReviewer));
   // The reviewer's terminal never counts as a candidate for the worker, reused or not.
   const mainTerminal = partyTerminal(item, storedReviewer, cmd, run, 'worker (main)');
-  patchReview(home, item.id, { state: 'running', round: 1, error: null, mainTerminal });
+  patchReview(home, item.id, { state: 'running', round: 1, error: null, mainTerminal, attempt });
 
   const target = (sessionId: string | null, terminal: string | null): ReviewTarget => ({
     sessionId, terminal, home, worktreePath: item.worktreePath, cursor: null, seen: 0,
@@ -3456,7 +4015,8 @@ function runReview(
   if (reuse) {
     reviewer = target(storedSession, storedReviewer);
   } else {
-    const prompt = buildReviewPrompt(item, config, turn.nonce);
+    const prompt = buildReviewPrompt(item, config, turn.nonce, attempt);
+    writeReviewerClaim(home, item, config, attempt, turn.nonce);
     const launched = launchReviewer(item, config, cmd, run, prompt);
     reviewer = target(launched.orcaSessionId, launched.agentHandle);
     // The launch prompt is the text only this session carries, so it identifies its file later.
@@ -3464,6 +4024,11 @@ function runReview(
     patchReview(home, item.id, {
       reviewerTerminal: launched.agentHandle ?? undefined,
       reviewerSessionId: launched.orcaSessionId,
+      attempt,
+    });
+    patchReviewerRun(home, item.id, attempt, {
+      terminalHandle: launched.agentHandle ?? null,
+      oracleSessionId: launched.orcaSessionId ?? null,
     });
   }
   const main: ReviewTarget = target(item.orcaSessionId, mainTerminal);
@@ -3480,7 +4045,7 @@ function runReview(
   // A reused reviewer must be told this run's nonce before its first answer counts.
   let needRequest = reuse;
   for (let round = 1; round <= config.rounds; round++) {
-    patchReview(home, item.id, { state: 'running', round });
+    patchReview(home, item.id, { state: 'running', round, attempt });
     if (needRequest) {
       const request = buildReviewRequest(item, config, round, turn.nonce);
       reviewer.text = request;
@@ -3488,7 +4053,7 @@ function runReview(
     }
     needRequest = true;
     const reply = awaitReviewMail(item, reviewer, 'reviewer', turn, cmd, run, round);
-    appendReviewMail(home, item.id, { at: at(), from: 'reviewer', ...reply }, round, readInfo(reviewer));
+    appendReviewMail(home, item.id, { at: at(), from: 'reviewer', ...reply }, round, attempt, readInfo(reviewer));
 
     if (verdictPassed(reply)) {
       if (!answered) {
@@ -3496,11 +4061,11 @@ function runReview(
         main.text = ackRequest;
         typeInto(item, mainTerminal_, ackRequest, cmd, run, 'the review verdict');
         const ack = awaitReviewMail(item, main, 'worker (main)', turn, cmd, run, round);
-        appendReviewMail(home, item.id, { at: at(), from: 'main', ...ack }, round, readInfo(main));
+        appendReviewMail(home, item.id, { at: at(), from: 'main', ...ack }, round, attempt, readInfo(main));
         answered = ack.kind === 'answer';
       }
       if (answered) {
-        patchReview(home, item.id, { state: 'agreed', round, error: null });
+        patchReview(home, item.id, { state: 'agreed', round, error: null, attempt });
         return requireTodo(loadTodos(home), item.id);
       }
       continue;
@@ -3510,7 +4075,7 @@ function runReview(
     main.text = findingsRequest;
     typeInto(item, mainTerminal_, findingsRequest, cmd, run, 'the review findings');
     const fix = awaitReviewMail(item, main, 'worker (main)', turn, cmd, run, round);
-    appendReviewMail(home, item.id, { at: at(), from: 'main', ...fix }, round, readInfo(main));
+    appendReviewMail(home, item.id, { at: at(), from: 'main', ...fix }, round, attempt, readInfo(main));
     if (fix.kind === 'answer') answered = true;
   }
   throw new Error(`review did not agree within ${config.rounds} round(s)`);
@@ -3524,12 +4089,29 @@ export function reviewReadChannel(item: TodoItem): ReviewChannel | null {
 }
 
 /** The tree `intec todo show` prints: the todo line, its worktree, notify, then the mail. */
-export function todoShowLines(item: TodoItem, queue?: Pick<TodoQueue, 'defaults'>): string[] {
+/** Human label for a review state; `queued` reads as waiting, the rest keep their name. */
+export function reviewStateLabel(state: ReviewState): string {
+  return state === 'queued' ? 'Chờ review' : state;
+}
+
+/** The tree `intec todo show` prints: the todo line, its worktree, models, notify, then the mail. */
+export function todoShowLines(
+  item: TodoItem,
+  queue?: Pick<TodoQueue, 'defaults'>,
+  registry?: ProjectRegistry | null,
+): string[] {
   const branch = item.branch ? `  branch ${item.branch}` : '';
   const lines = [
     `#${item.id}  ${item.name}  ${item.state}${branch}`,
     `     worktree ${item.worktreePath ?? '-'}`,
   ];
+  // The models this todo would run with right now, not a snapshot taken when it was queued.
+  const defaults = queue ?? {};
+  const worker = resolveRunner(registry, item, defaults);
+  const reviewer = resolveReviewer(registry, item, defaults);
+  const effortOf = (value: string | null): string => (value ? ` effort ${value}` : '');
+  lines.push(`     model   runner ${worker.model ?? '(chưa cấu hình)'}${effortOf(worker.effort)}`
+    + `  ·  reviewer ${reviewer.model ?? '(chưa cấu hình)'}${effortOf(reviewer.effort)}`);
   if (item.verify) {
     const slot = item.verifySlot === undefined ? '' : `  slot ${item.verifySlot}`;
     const why = item.verify.reason ? `  — ${shorten(item.verify.reason, 120)}` : '';
@@ -3546,9 +4128,11 @@ export function todoShowLines(item: TodoItem, queue?: Pick<TodoQueue, 'defaults'
     lines.push('     review: -');
     return lines;
   }
-  const resolved = resolveReview(item, queue ?? {});
+  const resolved = resolveReview(item, defaults, registry);
   const who = ` · reviewer ${resolved.agent}${resolved.model ? `/${resolved.model}` : ''}`;
-  lines.push(`     └─ review  ${review.state}  (${review.round} lượt${who})`);
+  const attempt = `attempt ${review.attempt}`;
+  lines.push(`     └─ review  ${reviewStateLabel(review.state)}  (${attempt}, ${review.round} lượt${who})`);
+  if (review.logPath) lines.push(`        log ${review.logPath}${review.pid === undefined ? '' : `  ·  pid ${review.pid}`}`);
   const timeout = resolveTurnTimeoutSeconds(item, queue);
   const channel = reviewReadChannel(item);
   if (channel) {
@@ -3564,6 +4148,8 @@ export function todoShowLines(item: TodoItem, queue?: Pick<TodoQueue, 'defaults'
     lines.push(`        ${time} ${mail.from.padEnd(9)}${mail.kind.padEnd(9)}${blocking}${shorten(mail.text, 120)}`);
   }
   if (review.error) lines.push(`        ✗ ${review.error}`);
+  if (review.state === 'queued') lines.push('        ⇒ chờ tiến trình review nền chạy');
+  if (review.state === 'running') lines.push('        ⇒ reviewer đang chạy trong worktree của worker');
   if (review.state === 'agreed') lines.push('        ⇒ reviewer pass + worker xác nhận');
   if (review.state === 'blocked') lines.push('        ⇒ dừng: chạm trần vòng hoặc lỗi, cần người xem');
   return lines;

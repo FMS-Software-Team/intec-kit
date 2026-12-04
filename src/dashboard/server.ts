@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   ALLOWED_RUNNERS, approveTodo, cancelTodo, findAgent, listAgents, loadTodos, normalizeOptional,
-  resolveTimer, retryTodo, updateQueueSettings, TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
+  resolveReviewer, resolveRunner, resolveTimer, retryTodo, updateQueueSettings,
+  TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
   type AgentRow, type ReviewConfig, type TimerPatch, type TodoDefaults, type TodoItem, type TodoQueue,
 } from '../todos.js';
 import {
@@ -371,7 +372,13 @@ export interface SettingsSnapshot {
 }
 
 export interface TodoView extends TodoItem {
+  /** The worker's run record; a reviewer writes its own file and never this one. */
   run: RunState | null;
+  /** The reviewer record of the latest attempt, labelled by role and attempt. */
+  reviewRun: RunState | null;
+  /** Models the next dispatch and the next review would use right now. */
+  runner: { agent: string; model: string | null; effort: string | null };
+  reviewer: { agent: string; model: string | null; effort: string | null };
   /** True when a working run went quiet for longer than the stale window. */
   stale: boolean;
   staleMinutes: number | null;
@@ -520,8 +527,14 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     } catch (e) {
       errors.queue = e instanceof Error ? e.message : String(e);
     }
-    const { runs, broken } = listRuns(options.home);
+    const { runs, reviewRuns, broken } = listRuns(options.home);
     const runById = new Map(runs.map((r) => [r.todoId, r]));
+    // Only the newest attempt is shown; an older reviewer record is history, not current state.
+    const reviewRunById = new Map<number, RunState>();
+    for (const run of reviewRuns) {
+      const current = reviewRunById.get(run.todoId);
+      if (!current || (run.attempt ?? 0) > (current.attempt ?? 0)) reviewRunById.set(run.todoId, run);
+    }
     const settings: SettingsSnapshot = {
       maxParallel: queue?.maxParallel ?? 2,
       defaults: queue?.defaults ?? { agent: 'pi', model: null, effort: null },
@@ -529,6 +542,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
       runner: 'pi',
       allowedRunners: ALLOWED_RUNNERS,
     };
+    const reg = loadRegistry(options.home);
     const todos: TodoView[] = (queue?.items ?? []).map((item) => {
       const run = runById.get(item.id) ?? null;
       const agent = item.worktreePath ? findAgent(agents, item.worktreePath) : undefined;
@@ -536,12 +550,14 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
       return {
         ...item,
         run,
+        reviewRun: reviewRunById.get(item.id) ?? null,
+        runner: resolveRunner(reg, item, queue ?? { defaults: undefined }),
+        reviewer: resolveReviewer(reg, item, queue ?? { defaults: undefined }),
         stale: run ? isStale(run, now()) : false,
         staleMinutes: last ? Math.round(minutesSince(last, now())) : null,
         agentState: agent?.state ?? null,
       };
     });
-    const reg = loadRegistry(options.home);
     return {
       generatedAt: new Date(now()).toISOString(),
       settings,

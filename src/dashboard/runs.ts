@@ -45,15 +45,27 @@ export interface RunWorkspace {
   worktrees: string[];
 }
 
+/** Worker and reviewer of one todo write different files, so neither can overwrite the other. */
+export type RunRole = 'worker' | 'reviewer';
+
 export interface RunState {
   version: 1;
   runner: string;
   todoId: number;
+  role: RunRole;
+  /** Reviewer attempt this record belongs to; null for the worker. */
+  attempt: number | null;
   phase: RunPhase;
   model: string | null;
   effort: string | null;
   configuredModel?: string | null;
   configuredEffort?: string | null;
+  /** Reviewer only: the nonce of the attempt that owns this record. */
+  nonce?: string | null;
+  /** Reviewer only: the terminal the reviewer session runs in. */
+  terminalHandle?: string | null;
+  /** Reviewer only: the Orca session id returned by the launch, when there is one. */
+  oracleSessionId?: string | null;
   sessionId: string | null;
   workspace: RunWorkspace;
   startedAt: string;
@@ -79,6 +91,14 @@ export function runsDir(home: string): string {
 export function runPath(home: string, todoId: number): string {
   return path.join(runsDir(home), `${todoId}.json`);
 }
+
+/** The reviewer's own record, keyed by todo and attempt, so it can never collide with the worker. */
+export function reviewRunPath(home: string, todoId: number, attempt: number): string {
+  return path.join(runsDir(home), `${todoId}.review-${attempt}.json`);
+}
+
+const WORKER_FILE = /^(\d+)\.json$/;
+const REVIEW_FILE = /^(\d+)\.review-(\d+)\.json$/;
 
 function asRecord(value: unknown, where: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${where} must be an object`);
@@ -167,11 +187,16 @@ export function parseRun(raw: unknown, where: string): RunState {
     version: RUN_VERSION,
     runner: typeof o.runner === 'string' && o.runner ? o.runner : 'pi',
     todoId,
+    role: o.role === 'reviewer' ? 'reviewer' : 'worker',
+    attempt: Number.isInteger(o.attempt) && (o.attempt as number) > 0 ? (o.attempt as number) : null,
     phase,
     model: text(o.model),
     effort: text(o.effort),
     configuredModel: text(o.configuredModel),
     configuredEffort: text(o.configuredEffort),
+    nonce: text(o.nonce),
+    terminalHandle: text(o.terminalHandle),
+    oracleSessionId: text(o.oracleSessionId),
     sessionId: text(o.sessionId),
     workspace: {
       worktreePath: text(workspace.worktreePath),
@@ -209,23 +234,36 @@ export function readRun(home: string, todoId: number): RunState | null {
   return parseRun(JSON.parse(fs.readFileSync(file, 'utf-8')), file);
 }
 
-/** Every parseable runs file; unreadable ones are reported separately instead of breaking the list. */
-export function listRuns(home: string): { runs: RunState[]; broken: { file: string; error: string }[] } {
+/** Every parseable runs file, worker and reviewer kept apart; broken ones are reported. */
+export function listRuns(home: string): {
+  runs: RunState[];
+  reviewRuns: RunState[];
+  broken: { file: string; error: string }[];
+} {
   const dir = runsDir(home);
-  if (!fs.existsSync(dir)) return { runs: [], broken: [] };
+  if (!fs.existsSync(dir)) return { runs: [], reviewRuns: [], broken: [] };
   const runs: RunState[] = [];
+  const reviewRuns: RunState[] = [];
   const broken: { file: string; error: string }[] = [];
   for (const name of fs.readdirSync(dir).sort()) {
-    if (!name.endsWith('.json')) continue;
+    const worker = WORKER_FILE.exec(name);
+    const reviewer = REVIEW_FILE.exec(name);
+    if (!worker && !reviewer) continue;
     const file = path.join(dir, name);
     try {
-      runs.push(parseRun(JSON.parse(fs.readFileSync(file, 'utf-8')), file));
+      const parsed = parseRun(JSON.parse(fs.readFileSync(file, 'utf-8')), file);
+      if (reviewer) {
+        reviewRuns.push({ ...parsed, role: 'reviewer', attempt: Number(reviewer[2]) });
+      } else {
+        runs.push({ ...parsed, role: 'worker', attempt: null });
+      }
     } catch (e) {
       broken.push({ file, error: e instanceof Error ? e.message : String(e) });
     }
   }
   runs.sort((a, b) => a.todoId - b.todoId);
-  return { runs, broken };
+  reviewRuns.sort((a, b) => a.todoId - b.todoId || (a.attempt ?? 0) - (b.attempt ?? 0));
+  return { runs, reviewRuns, broken };
 }
 
 /** Temp file + rename, so a reader never sees a half-written run. */
@@ -242,6 +280,85 @@ export function writeRun(home: string, run: RunState): string {
 /** Drops the runs file of a todo that no longer runs (approve/cancel/retry). */
 export function clearRun(home: string, todoId: number): void {
   fs.rmSync(runPath(home, todoId), { force: true });
+  // Reviewer records of that todo go too, so a retried todo never shows a stale reviewer badge.
+  const dir = runsDir(home);
+  if (!fs.existsSync(dir)) return;
+  for (const name of fs.readdirSync(dir)) {
+    const match = REVIEW_FILE.exec(name);
+    if (match && Number(match[1]) === todoId) fs.rmSync(path.join(dir, name), { force: true });
+  }
+}
+
+/** Fields the CLI writes into a fresh reviewer record before it launches anything. */
+export interface ReviewerClaim {
+  todoId: number;
+  attempt: number;
+  configuredModel: string | null;
+  configuredEffort: string | null;
+  worktreePath: string | null;
+  worktrees: string[];
+  nonce: string;
+  startedAt?: string;
+}
+
+/**
+ * The reviewer record exists before the launch: the reviewer session finds its role, model and
+ * workspace without parsing the project registry, and the dashboard can label the run.
+ */
+export function writeReviewerRun(home: string, claim: ReviewerClaim): string {
+  const now = claim.startedAt ?? new Date().toISOString();
+  const run: RunState = {
+    version: RUN_VERSION,
+    runner: 'pi',
+    todoId: claim.todoId,
+    role: 'reviewer',
+    attempt: claim.attempt,
+    phase: 'starting',
+    model: null,
+    effort: null,
+    configuredModel: claim.configuredModel,
+    configuredEffort: claim.configuredEffort,
+    nonce: claim.nonce,
+    terminalHandle: null,
+    oracleSessionId: null,
+    sessionId: null,
+    workspace: { worktreePath: claim.worktreePath, worktrees: claim.worktrees },
+    startedAt: now,
+    updatedAt: now,
+    lastActivity: null,
+    tokens: null,
+    checklist: [],
+    report: null,
+    reportMissing: false,
+    violations: [],
+  };
+  const file = reviewRunPath(home, claim.todoId, claim.attempt);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`;
+  fs.writeFileSync(tmp, `${JSON.stringify(run, null, 2)}\n`);
+  fs.renameSync(tmp, file);
+  return file;
+}
+
+/** Updates the reviewer record in place; a missing record is not an error for the caller. */
+export function patchReviewerRun(
+  home: string,
+  todoId: number,
+  attempt: number,
+  patch: Partial<Pick<RunState, 'terminalHandle' | 'oracleSessionId' | 'sessionId'>>,
+): RunState | null {
+  const file = reviewRunPath(home, todoId, attempt);
+  if (!fs.existsSync(file)) return null;
+  try {
+    const run = parseRun(JSON.parse(fs.readFileSync(file, 'utf-8')), file);
+    const next: RunState = { ...run, role: 'reviewer', attempt, ...patch, updatedAt: new Date().toISOString() };
+    const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`;
+    fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`);
+    fs.renameSync(tmp, file);
+    return next;
+  } catch {
+    return null;
+  }
 }
 
 export function minutesSince(iso: string, now = Date.now()): number {
