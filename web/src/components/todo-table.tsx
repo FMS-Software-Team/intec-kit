@@ -271,7 +271,8 @@ const STICKY_HEAD = 'sticky top-0 z-10 bg-panel-2';
  * The provider prefix is dropped from the dense column; the full ref stays in `title`.
  */
 function ModelCell({ todo, compact = false }: { todo: TodoView; compact?: boolean }) {
-  const configured = todo.run?.configuredModel ?? todo.model;
+  // A fresh todo has no model snapshot any more; the resolved runner is what will actually run.
+  const configured = todo.run?.configuredModel ?? todo.runner?.model ?? todo.model;
   const actual = todo.run?.model ?? null;
   if (!configured && !actual) {
     return (

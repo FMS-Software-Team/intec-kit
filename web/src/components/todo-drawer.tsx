@@ -59,7 +59,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
       : null;
   const dependents = todos.filter((item) => item.after.includes(todo.id));
   const canSend = (todo.state === 'done' || todo.state === 'failed') && Boolean(todo.worktreePath);
-  const configuredModel = run?.configuredModel ?? todo.model;
+  const configuredModel = run?.configuredModel ?? todo.runner?.model ?? todo.model;
   const actualModel = run?.model ?? null;
   const modelDrift = Boolean(configuredModel && actualModel && configuredModel !== actualModel);
   const key = jiraKey(todo);
@@ -266,7 +266,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
           </section>
 
           <section className="grid grid-cols-2 gap-x-4 gap-y-3 text-xs">
-            <Field label="Effort">{todo.effort ?? run?.effort ?? 'mặc định'}</Field>
+            <Field label="Effort">{run?.effort ?? todo.runner?.effort ?? todo.effort ?? 'mặc định'}</Field>
             <Field label="Runner">
               <Badge tone="accent">{run?.runner ?? todo.agent}</Badge>
             </Field>

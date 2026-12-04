@@ -6,8 +6,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
 import { acquireFileLock } from './flock.js';
-import { patchReviewerRun, writeReviewerRun } from './dashboard/runs.js';
-import { readPiSessionMail } from './pi-session.js';
+import { clearRun, patchReviewerRun, resetWorkerRun, writeReviewerRun } from './dashboard/runs.js';
+import {
+  piTurnAfter, readPiSessionMail,
+  type PiSessionMessage,
+} from './pi-session.js';
 import {
   execOrca, findOnPath, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolveProjects,
   type OrcaRepo, type OrcaRun, type ProjectEntry, type ProjectRegistry,
@@ -272,6 +275,18 @@ export const REVIEW_TURN_TIMEOUT_MS = 600_000;
 export const REVIEW_DEFAULT_TURN_TIMEOUT_S = 1800;
 export const REVIEW_MIN_TURN_TIMEOUT_S = 60;
 export const REVIEW_MAX_TURN_TIMEOUT_S = 7200;
+/**
+ * The per-turn wait is an idle timeout: real activity extends it, and this ceiling stops a session
+ * that keeps working forever. A caller that deliberately set a shorter timeout keeps its own value.
+ */
+export const REVIEW_HARD_CAP_MS = 7_200_000;
+export const REVIEW_MIN_HARD_CAP_MS = 600_000;
+/** Consecutive read hiccups (a rotating file, a busy CLI) a turn tolerates before it blocks. */
+export const REVIEW_READ_RETRIES = 3;
+/** Reminders sent when a pi turn ends without the mail block; then the review blocks at once. */
+export const REVIEW_PROTOCOL_REMINDERS = 2;
+/** Characters of an earlier attempt's mail quoted into a resumed review prompt. */
+export const REVIEW_HISTORY_BUDGET = 6_000;
 export const REVIEW_TERMINAL_ROWS = 400;
 export const REVIEW_TRANSCRIPT_LIMIT = 40;
 export const REVIEW_ERROR_MAX = 300;
@@ -427,6 +442,14 @@ export function resolveReviewTimeoutMs(
 ): number {
   if (overrideMs !== undefined && Number.isFinite(overrideMs) && overrideMs > 0) return Math.trunc(overrideMs);
   return resolveTurnTimeoutSeconds(item, queue) * 1000;
+}
+
+/**
+ * The furthest a turn may be extended by activity. A timeout below the small-timeout threshold is
+ * kept as its own ceiling: a caller who asked for 60s never gets an hour of renewals.
+ */
+export function reviewHardCapMs(timeoutMs: number, capMs = REVIEW_HARD_CAP_MS): number {
+  return timeoutMs < REVIEW_MIN_HARD_CAP_MS ? timeoutMs : Math.max(timeoutMs, capMs);
 }
 
 export function todosPath(home: string): string {
@@ -2021,7 +2044,8 @@ export function maxParallelReviews(queue: Pick<TodoQueue, 'defaults'>): number {
 }
 
 function reviewsInFlight(queue: Pick<TodoQueue, 'items'>): number {
-  return queue.items.filter((item) => item.review
+  return queue.items.filter((item) => item.state === 'done'
+    && item.review
     && (item.review.state === 'queued' || item.review.state === 'running')).length;
 }
 
@@ -2172,14 +2196,59 @@ function reviewLogTail(logPath: string | undefined): string {
 }
 
 /**
+ * Whether a live `intec todo review` still holds this todo's review lock. The lock file names the
+ * holder pid and exists for the whole run, so it is the only proof that a `running` record with no
+ * pid still has a child behind it.
+ */
+function reviewLockAlive(home: string, id: number, alive: (pid: number) => boolean): boolean {
+  try {
+    const pid = Number(fs.readFileSync(reviewLockPath(home, id), 'utf-8').trim());
+    return Number.isInteger(pid) && pid > 0 && alive(pid);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Why a claimed review can no longer finish, or null while it still has a live child. A `running`
+ * record without a pid has no child to wait for: its review lock is the only proof of life, and a
+ * manual `intec todo review` holds that lock for the whole run.
+ */
+function reviewLossReason(
+  home: string,
+  item: TodoItem,
+  review: TodoReview,
+  now: number,
+  alive: (pid: number) => boolean,
+): string | null {
+  if (typeof review.pid === 'number') {
+    return alive(review.pid) ? null : `tiến trình review (pid ${review.pid}) đã dừng trước khi kết luận`;
+  }
+  if (review.state === 'queued') {
+    const startedAt = Date.parse(review.startedAt ?? '');
+    return !Number.isFinite(startedAt) || now - startedAt > REVIEW_QUEUED_TIMEOUT_MS
+      ? 'review đã xếp hàng nhưng không có tiến trình nào nhận'
+      : null;
+  }
+  // A record left by an older version (or a child that died before writing its pid) would hold a
+  // review slot forever, so a lock nobody holds settles it as blocked.
+  if (item.state !== 'done') return null;
+  return reviewLockAlive(home, item.id, alive)
+    ? null
+    : 'review đang chạy nhưng không còn tiến trình giữ lock review (bản ghi cũ hoặc child dừng trước khi ghi pid)';
+}
+
+/**
  * A claimed review whose child died would stay `queued` forever, so every pass checks the pid:
- * a dead child, or a queued claim that never got one, ends at `blocked` with its log tail.
+ * a dead child, a queued claim that never got one, or a `running` record with no live lock ends at
+ * `blocked` with its log tail, which frees its review slot for the next todo.
  */
 export function reconcileReviewChildren(
   queue: TodoQueue,
   now: number,
   log: (line: string) => void,
   alive: (pid: number) => boolean = pidAlive,
+  home: string = os.homedir(),
 ): number[] {
   const blocked: number[] = [];
   for (const item of queue.items) {
@@ -2187,15 +2256,7 @@ export function reconcileReviewChildren(
     if (!review || (review.state !== 'queued' && review.state !== 'running')) continue;
     // A person already settled the todo; the next `reviewTodo` exits quietly instead.
     if (item.state === 'approved' || item.state === 'cancelled') continue;
-    let reason: string | null = null;
-    if (typeof review.pid === 'number') {
-      if (!alive(review.pid)) reason = `tiến trình review (pid ${review.pid}) đã dừng trước khi kết luận`;
-    } else if (review.state === 'queued') {
-      const startedAt = Date.parse(review.startedAt ?? '');
-      if (!Number.isFinite(startedAt) || now - startedAt > REVIEW_QUEUED_TIMEOUT_MS) {
-        reason = 'review đã xếp hàng nhưng không có tiến trình nào nhận';
-      }
-    }
+    const reason = reviewLossReason(home, item, review, now, alive);
     if (!reason) continue;
     const tail = reviewLogTail(review.logPath);
     review.state = 'blocked';
@@ -2272,7 +2333,7 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
       report, now, finish,
     );
     // A child that died leaves a `queued`/`running` claim behind; settle it before notifications.
-    const lost = reconcileReviewChildren(queue, now, log, options.pidAlive ?? pidAlive);
+    const lost = reconcileReviewChildren(queue, now, log, options.pidAlive ?? pidAlive, home);
     for (const id of lost) if (!report.blocked.includes(id)) report.blocked.push(id);
     // A review that cannot start is blocked now, so its one report leaves in this same pass.
     const unstartable = blockUnstartableReviews(home, queue, now, log);
@@ -3242,6 +3303,9 @@ export function sendTodo(home: string, id: number, request: string, options: Run
     if (own.length === 1) {
       typeInto(item, own[0], text, cmd, run, 'the request');
       recordSend(item, text, 'terminal', now);
+      // The old conclusion is not this turn's answer: a stale `done`/report would read as finished
+      // on the very next status tick, before the worker has done anything at all.
+      resetWorkerRun(home, item.id, now);
       saveTodos(home, queue);
       return { item, via: 'terminal', terminal: own[0], agentHandle: own[0] };
     }
@@ -3266,6 +3330,8 @@ export function sendTodo(home: string, id: number, request: string, options: Run
     item.orcaSessionId = launched.orcaSessionId;
     item.operationId = launched.operationId;
     recordSend(item, text, 'launch', now);
+    // A fresh session starts its own record; the concluded one must not be shown against it.
+    clearRun(home, item.id);
     saveTodos(home, queue);
     return { item, via: 'launch', terminal: null, agentHandle: launched.agentHandle };
   });
@@ -3339,6 +3405,8 @@ export function buildReviewPrompt(
   const role = attempt === undefined
     ? '[intec role=reviewer]'
     : `[intec role=reviewer todo=${item.id} attempt=${attempt}]`;
+  // A resumed attempt gets the earlier findings, clearly labelled as history, never as a conclusion.
+  const history = attempt !== undefined && attempt > 1 ? reviewHistorySection(item.review?.messages ?? []) : '';
   return [
     '/ak-cook', '',
     role, '',
@@ -3355,8 +3423,43 @@ export function buildReviewPrompt(
     'Brief gốc:',
     item.brief.trim(),
     '',
+    ...(history ? [history, ''] : []),
     reviewMailProtocol(nonce),
   ].join('\n');
+}
+
+/**
+ * Earlier mail quoted into a resumed review prompt. The budget stays small on purpose: the head of
+ * each mail is kept intact and only the body is cut, so the reviewer can tell what was already
+ * reported without treating a blocked attempt as the current verdict. Old nonces are hidden, and
+ * the live nonce is printed only after this section.
+ */
+export function reviewHistorySection(mails: readonly TodoMail[], budget = REVIEW_HISTORY_BUDGET): string {
+  if (mails.length === 0) return '';
+  const head = [
+    'Lịch sử từ các attempt trước (attempt trước đã `blocked` — chỉ để đối chiếu ngữ cảnh, KHÔNG coi là kết luận hiện tại; hãy tự kiểm tra lại worktree).',
+    'Không dùng lại nonce nào trong lịch sử: chỉ nonce của lượt hiện tại (in ở cuối prompt) mới hợp lệ.',
+  ].join('\n');
+  const entries: string[] = [];
+  // The budget covers the whole section, header included; the head of each mail is never cut.
+  // `used` mirrors the rendered length: header, blank line, then one newline before each entry.
+  let used = head.length + 2;
+  // Newest first, so a tight budget keeps what the resumed reviewer most needs to know.
+  for (let i = mails.length - 1; i >= 0; i--) {
+    const mail = mails[i];
+    const blocking = mail.blocking === undefined ? '' : ` (blocking=${mail.blocking})`;
+    const label = `${mail.at} ${mail.from} ${mail.kind}${blocking}: `;
+    const body = mail.text.replace(/nonce\s*=\s*"[^"]*"/g, 'nonce="[…đã ẩn…]"').replace(/\s+/g, ' ').trim();
+    const separator = entries.length > 0 ? 1 : 0;
+    const room = budget - used - separator - label.length;
+    // Not even this mail's header fits: skip it, so a header is never the part that is cut.
+    if (room < 0) continue;
+    const kept = body.length <= room ? body : `${body.slice(0, Math.max(0, room - 1))}…`;
+    entries.push(`${label}${kept}`);
+    used += separator + label.length + kept.length;
+  }
+  if (entries.length === 0) return head;
+  return [head, '', ...entries.reverse()].join('\n');
 }
 
 /** Asked of the reviewer from round 2 on, and whenever an existing reviewer is reused. */
@@ -3457,6 +3560,8 @@ interface ReviewTarget {
   jsonl?: string | null;
   /** Text intec typed into this party's terminal, which identifies its session file. */
   text?: string | null;
+  /** Every needle typed for this party, so its file stays identified after a round changes the text. */
+  needles?: string[];
   /** Mail blocks already seen in that session file. */
   jsonlSeen?: number;
   /** Channel and source of the last read, recorded so `todo show` can name them. */
@@ -3471,6 +3576,10 @@ interface MailRead {
   /** Transcript session id, pi session file, or terminal handle the text came from. */
   source: string | null;
   cursor: number | null;
+  /** JSONL only: message entries in the tail; a higher count than the last poll is real progress. */
+  progress?: number;
+  /** JSONL only: every parsed entry, so the turn after the current prompt can be examined. */
+  messages?: PiSessionMessage[];
 }
 
 /**
@@ -3552,13 +3661,28 @@ function readTerminalMail(terminal: string, cursor: number | null, cmd: string, 
  * The assistant turns of the worktree's pi session, which is the only readable channel for an agent
  * Orca has no transcript for. Null when pi never ran there, so the terminal stays the fallback.
  */
-function readPiJsonlMail(target: ReviewTarget): MailRead | null {
+/**
+ * The assistant turns of the worktree's pi session, which is the only readable channel for an agent
+ * Orca has no transcript for. Null when no session file of this party is identified yet, so the
+ * terminal stays the fallback instead of the other party's file being read by mistake.
+ */
+function readPiJsonlMail(target: ReviewTarget, peers: readonly ReviewTarget[] = []): MailRead | null {
   const read = readPiSessionMail(target.home, target.worktreePath, {
     sticky: target.jsonl ?? null,
+    needles: target.needles ?? [],
     needle: target.text ? promptNeedle(target.text) : null,
+    excludeFiles: peers.map((peer) => peer.jsonl ?? null).filter((file): file is string => Boolean(file)),
   });
   if (!read) return null;
-  return { text: read.text, state: null, via: 'jsonl', source: read.file, cursor: null };
+  return {
+    text: read.text,
+    state: null,
+    via: 'jsonl',
+    source: read.file,
+    cursor: null,
+    progress: read.activityCount,
+    messages: read.messages,
+  };
 }
 
 /**
@@ -3567,14 +3691,24 @@ function readPiJsonlMail(target: ReviewTarget): MailRead | null {
  * worktree apart, so a worker's answer is never read as the reviewer's.
  */
 function promptNeedle(text: string): string | null {
+  const candidates: string[] = [];
   for (const line of text.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (trimmed === '/ak-cook' || trimmed.startsWith('[intec-review vòng')) continue;
     if (trimmed.startsWith('Nonce của lượt này')) continue;
-    return trimmed.slice(0, 80);
+    candidates.push(trimmed.slice(0, 80));
   }
-  return null;
+  // The role/round line names the party or the round itself, so it outranks any other line.
+  const named = candidates.find((line) => line.startsWith('[intec role=') || line.startsWith('[review '));
+  return named ?? candidates[0] ?? null;
+}
+
+/** Records the text typed into a party and every needle it has carried, so its file stays pinned. */
+function noteTyped(target: ReviewTarget, text: string): void {
+  target.text = text;
+  const needle = promptNeedle(text);
+  if (needle) target.needles = [...new Set([...(target.needles ?? []), needle])];
 }
 
 /**
@@ -3582,12 +3716,17 @@ function promptNeedle(text: string): string | null {
  * session file, then the terminal screen. A channel that has nothing to show moves on instead of
  * failing, so a pi review needs neither a transcript nor a readable screen.
  */
-function readReviewMail(target: ReviewTarget, cmd: string, run: OrcaRun): MailRead {
+function readReviewMail(
+  target: ReviewTarget,
+  cmd: string,
+  run: OrcaRun,
+  peers: readonly ReviewTarget[] = [],
+): MailRead {
   if (target.sessionId) {
     const transcript = readTranscriptMail(target.sessionId, cmd, run);
     if (transcript) return transcript;
   }
-  const jsonl = readPiJsonlMail(target);
+  const jsonl = readPiJsonlMail(target, peers);
   if (jsonl) return jsonl;
   if (!target.terminal) throw new Error('no readable session file, no transcript and no terminal handle for this agent');
   return readTerminalMail(target.terminal, target.cursor, cmd, run);
@@ -3600,7 +3739,10 @@ function sleepSync(ms: number): void {
 
 interface ReviewTurn {
   pollMs: number;
+  /** Idle ceiling of one wait: real activity of the waiting party pushes it forward. */
   timeoutMs: number;
+  /** The furthest that extension may go, so a busy turn still ends. */
+  hardCapMs: number;
   sleep: (ms: number) => void;
   now: () => number;
   /** Nonce of this review run: only a block carrying it counts as an answer. */
@@ -3615,12 +3757,56 @@ function afterMarker(text: string, marker: string): string {
   return lineEnd < 0 ? '' : text.slice(lineEnd + 1);
 }
 
+/** Colour and cursor control change on a repaint without new content; they never count. */
+function stripAnsi(text: string): string {
+  const esc = String.fromCharCode(27);
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== esc) {
+      out += text[i];
+      continue;
+    }
+    i += 1;
+    if (text[i] !== '[') continue;
+    i += 1;
+    while (i < text.length && !/[@-~]/.test(text[i])) i += 1;
+  }
+  return out;
+}
+
+/**
+ * The set of lines on screen, order-insensitive: a repaint of the same lines is the same screen, so
+ * it never renews the idle deadline the way a genuinely new line does.
+ */
+function terminalSignature(text: string): string {
+  return [...new Set(stripAnsi(text).split('\n').map((line) => line.trim()).filter(Boolean))].sort().join('\n');
+}
+
 /**
  * The mail of one round: only a block carrying this run's nonce counts, so a repainted or
  * partially scrolled prompt can never pass for an answer.
  */
 function roundMail(text: string, nonce: string): ParsedMail[] {
   return parseMailBlocks(text, { nonce });
+}
+
+/** Whether the turn after the prompt already wrote this run's block, whatever its kind. */
+function mailAfterPrompt(turnText: string, nonce: string): boolean {
+  return roundMail(turnText, nonce).length > 0;
+}
+
+/**
+ * The protocol reminder typed into a terminal whose turn ended without a mail block. It names the
+ * live nonce but keeps the block shape as a placeholder, so an echo of this line can never be
+ * parsed as an answer.
+ */
+function protocolReminder(nonce: string): string {
+  return [
+    `[intec] Bạn đã kết thúc lượt mà thiếu khối mail. Nonce hợp lệ của lượt này là ${nonce}.`,
+    'Trả lời lại ngay bằng đúng MỘT khối, thay <nonce> bằng nonce trên:',
+    `<intec-mail nonce="<nonce>" kind="findings|verdict|fix|answer">tóm tắt</intec-mail>`,
+    'verdict phải bắt đầu bằng pass hoặc fail. Không thêm khối thứ hai.',
+  ].join('\n');
 }
 
 /** Blocks not consumed by an earlier poll; a terminal read is a screen, so it has none. */
@@ -3640,7 +3826,12 @@ function freshBlocks(target: ReviewTarget, read: MailRead, blocks: ParsedMail[])
   return fresh;
 }
 
-/** Polls one agent until it prints a mail block, ignoring a transcript turn that is still working. */
+/**
+ * Polls one agent until it prints a mail block. The wait is an idle timeout: only activity of this
+ * party renews it, up to the turn's hard cap. A `pi` turn that ends with `stopReason: "stop"` and
+ * no mail block is reminded of the protocol twice; an abnormal stop blocks at once, so a wrong turn
+ * never costs the whole idle window.
+ */
 function awaitReviewMail(
   item: TodoItem,
   target: ReviewTarget,
@@ -3649,11 +3840,47 @@ function awaitReviewMail(
   cmd: string,
   run: OrcaRun,
   round: number,
+  peers: readonly ReviewTarget[] = [],
 ): ParsedMail {
   const marker = reviewMarker(round, turn.nonce);
-  const deadline = turn.now() + turn.timeoutMs;
+  const idleMs = turn.timeoutMs;
+  const start = turn.now();
+  const hardDeadline = start + turn.hardCapMs;
+  let idleDeadline = start + idleMs;
+  let progressSeen: number | null = null;
+  let screenSeen: string | null = null;
+  let reminders = 0;
+  let failures = 0;
+  const idleError = (): Error => new Error(
+    `${who} of todo #${item.id} sent no review mail block with nonce ${turn.nonce} and showed no activity within`
+    + ` ${Math.round(idleMs / 1000)}s (terminal ${target.terminal ?? 'none'}, round ${round})`,
+  );
+  const hardCapError = (): Error => new Error(
+    `${who} of todo #${item.id} kept working until the hard cap ${Math.round(turn.hardCapMs / 1000)}s`
+    + ` without a usable review mail (nonce ${turn.nonce}, round ${round})`,
+  );
+  /** A hard cap only has its own message when it is a real ceiling above the idle timeout. */
+  const deadlineReached = (): Error | null => {
+    const at = turn.now();
+    if (turn.hardCapMs > idleMs && at >= hardDeadline) return hardCapError();
+    return at >= idleDeadline ? idleError() : null;
+  };
   for (;;) {
-    const read = readReviewMail(target, cmd, run);
+    let read: MailRead;
+    try {
+      read = readReviewMail(target, cmd, run, peers);
+    } catch (e) {
+      // A rotating file or a busy CLI is transient; only a run of failures is a blocked reason.
+      failures += 1;
+      if (failures >= REVIEW_READ_RETRIES) {
+        throw new Error(`${who} of todo #${item.id} could not be read ${failures} times in a row: ${errorText(e)}`);
+      }
+      turn.sleep(turn.pollMs);
+      const expired = deadlineReached();
+      if (expired) throw expired;
+      continue;
+    }
+    failures = 0;
     target.cursor = read.cursor;
     target.via = read.via;
     target.source = read.source;
@@ -3664,12 +3891,72 @@ function awaitReviewMail(
       const fresh = freshBlocks(target, read, blocks);
       if (fresh.length) return fresh[fresh.length - 1];
     }
-    if (turn.now() >= deadline) {
-      throw new Error(
-        `${who} of todo #${item.id} sent no review mail block with nonce ${turn.nonce} within`
-        + ` ${Math.round(turn.timeoutMs / 1000)}s (terminal ${target.terminal ?? 'none'}, round ${round})`,
-      );
+
+    // Only this party's own activity renews its wait; a long tool-run or a new message counts.
+    let progressed = false;
+    if (read.via === 'jsonl') {
+      const count = read.progress ?? 0;
+      if (progressSeen === null || count < progressSeen) progressSeen = count;
+      else if (count > progressSeen) {
+        progressSeen = count;
+        progressed = true;
+      }
+    } else if (read.via === 'transcript') {
+      progressed = read.state === 'working';
+    } else {
+      const screen = terminalSignature(body);
+      if (screenSeen !== null && screen !== screenSeen) progressed = true;
+      screenSeen = screen;
     }
+    if (progressed) idleDeadline = Math.min(turn.now() + idleMs, hardDeadline);
+
+    // A pi turn can end without the block: tell it so, instead of waiting out the whole idle window.
+    if (read.via === 'jsonl' && read.messages) {
+      const turnState = piTurnAfter(read.messages, marker);
+      if (turnState && turnState.role === 'assistant') {
+        const reason = turnState.stopReason;
+        if (reason === 'aborted' || reason === 'error' || reason === 'length') {
+          throw new Error(
+            `${who} of todo #${item.id} ended its turn with stopReason "${reason}" before answering`
+            + ` (nonce ${turn.nonce}, round ${round})`,
+          );
+        }
+        if (reason === 'stop' && !mailAfterPrompt(turnState.text, turn.nonce)) {
+          // The file can be a poll behind the screen: read once more before deciding.
+          try {
+            const again = readReviewMail(target, cmd, run, peers);
+            target.cursor = again.cursor;
+            target.via = again.via;
+            target.source = again.source;
+            const againBody = again.via === 'terminal' ? afterMarker(again.text, marker) : again.text;
+            const againBusy = again.via === 'transcript' && again.state === 'working';
+            const againFresh = againBusy ? [] : freshBlocks(target, again, roundMail(againBody, turn.nonce));
+            if (againFresh.length) return againFresh[againFresh.length - 1];
+          } catch {
+            // A failing re-read changes nothing: the reminder below is still the right next step.
+          }
+          if (reminders >= REVIEW_PROTOCOL_REMINDERS) {
+            throw new Error(
+              `${who} of todo #${item.id} ended its turn without <intec-mail> after ${REVIEW_PROTOCOL_REMINDERS} reminders`
+              + ` (nonce ${turn.nonce}, round ${round})`,
+            );
+          }
+          reminders += 1;
+          if (!target.terminal) {
+            throw new Error(`${who} of todo #${item.id} has no terminal to remind (nonce ${turn.nonce}, round ${round})`);
+          }
+          try {
+            typeInto(item, target.terminal, protocolReminder(turn.nonce), cmd, run, 'the protocol reminder');
+          } catch {
+            throw new Error(`${who} of todo #${item.id} closed its terminal before answering (nonce ${turn.nonce}, round ${round})`);
+          }
+          idleDeadline = Math.min(turn.now() + idleMs, hardDeadline);
+        }
+      }
+    }
+
+    const expired = deadlineReached();
+    if (expired) throw expired;
     turn.sleep(turn.pollMs);
   }
 }
@@ -3948,6 +4235,7 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
   const turn: ReviewTurn = {
     pollMs: Math.max(1, options.reviewPollMs ?? REVIEW_POLL_MS),
     timeoutMs: Math.max(1, options.reviewTimeoutMs ?? REVIEW_TURN_TIMEOUT_MS),
+    hardCapMs: REVIEW_HARD_CAP_MS,
     sleep: options.reviewSleep ?? sleepSync,
     now,
     nonce: reviewNonce(),
@@ -3978,6 +4266,7 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
     warnLegacyModelFields(home, item, log);
     // The queue is read on every start, so an edited ceiling applies to the next review run.
     turn.timeoutMs = resolveReviewTimeoutMs(item, queue, options.reviewTimeoutMs);
+    turn.hardCapMs = reviewHardCapMs(turn.timeoutMs);
     const claimed = claimReviewAttempt(home, id, options.attempt, now());
     if (!claimed) {
       log(`todo #${id}: attempt ${options.attempt} đã bị thay bằng attempt khác — bỏ qua`);
@@ -4052,7 +4341,7 @@ function runReview(
     const launched = launchReviewer(item, config, cmd, run, prompt);
     reviewer = target(launched.orcaSessionId, launched.agentHandle);
     // The launch prompt is the text only this session carries, so it identifies its file later.
-    reviewer.text = prompt;
+    noteTyped(reviewer, prompt);
     patchReview(home, item.id, {
       reviewerTerminal: launched.agentHandle ?? undefined,
       reviewerSessionId: launched.orcaSessionId,
@@ -4080,19 +4369,19 @@ function runReview(
     patchReview(home, item.id, { state: 'running', round, attempt });
     if (needRequest) {
       const request = buildReviewRequest(item, config, round, turn.nonce);
-      reviewer.text = request;
+      noteTyped(reviewer, request);
       typeInto(item, reviewerTerminal, request, cmd, run, 'the review request');
     }
     needRequest = true;
-    const reply = awaitReviewMail(item, reviewer, 'reviewer', turn, cmd, run, round);
+    const reply = awaitReviewMail(item, reviewer, 'reviewer', turn, cmd, run, round, [main]);
     appendReviewMail(home, item.id, { at: at(), from: 'reviewer', ...reply }, round, attempt, readInfo(reviewer));
 
     if (verdictPassed(reply)) {
       if (!answered) {
         const ackRequest = buildWorkerAck(reply, turn.nonce, round);
-        main.text = ackRequest;
+        noteTyped(main, ackRequest);
         typeInto(item, mainTerminal_, ackRequest, cmd, run, 'the review verdict');
-        const ack = awaitReviewMail(item, main, 'worker (main)', turn, cmd, run, round);
+        const ack = awaitReviewMail(item, main, 'worker (main)', turn, cmd, run, round, [reviewer]);
         appendReviewMail(home, item.id, { at: at(), from: 'main', ...ack }, round, attempt, readInfo(main));
         answered = ack.kind === 'answer';
       }
@@ -4104,9 +4393,9 @@ function runReview(
     }
 
     const findingsRequest = buildWorkerRequest(reply, round, config.rounds, turn.nonce);
-    main.text = findingsRequest;
+    noteTyped(main, findingsRequest);
     typeInto(item, mainTerminal_, findingsRequest, cmd, run, 'the review findings');
-    const fix = awaitReviewMail(item, main, 'worker (main)', turn, cmd, run, round);
+    const fix = awaitReviewMail(item, main, 'worker (main)', turn, cmd, run, round, [reviewer]);
     appendReviewMail(home, item.id, { at: at(), from: 'main', ...fix }, round, attempt, readInfo(main));
     if (fix.kind === 'answer') answered = true;
   }

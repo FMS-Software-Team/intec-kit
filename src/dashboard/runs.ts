@@ -289,6 +289,33 @@ export function clearRun(home: string, todoId: number): void {
   }
 }
 
+/**
+ * A follow-up typed into a live worker: the previous conclusion stops being the current answer.
+ * Only the fields that describe the finished turn move, so the guard still recognises the session
+ * (`sessionId`, `workspace`, models) and the next settle cannot read the old `done` as this turn's.
+ */
+export function resetWorkerRun(home: string, todoId: number, now = Date.now()): RunState | null {
+  const file = runPath(home, todoId);
+  if (!fs.existsSync(file)) return null;
+  let run: RunState;
+  try {
+    run = parseRun(JSON.parse(fs.readFileSync(file, 'utf-8')), file);
+  } catch {
+    return null;
+  }
+  const next: RunState = {
+    ...run,
+    phase: 'working',
+    report: null,
+    reportMissing: false,
+    updatedAt: new Date(now).toISOString(),
+  };
+  const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`;
+  fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`);
+  fs.renameSync(tmp, file);
+  return next;
+}
+
 /** Fields the CLI writes into a fresh reviewer record before it launches anything. */
 export interface ReviewerClaim {
   todoId: number;

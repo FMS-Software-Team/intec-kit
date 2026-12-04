@@ -1,6 +1,6 @@
 {
   "name": "@fms-software-team/intec-kit",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Sync a skills kit into agent harnesses (pi, omp, codex, claude) via copy + lockfile hashing",
   "type": "module",
   "repository": {

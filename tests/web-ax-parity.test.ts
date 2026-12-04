@@ -139,3 +139,42 @@ describe('row selection parity between the server and the web bundle', () => {
     expect(serverIds).toEqual(webIds);
   });
 });
+
+/**
+ * v0.10.0 stopped snapshotting model/effort into the queue item: a fresh todo keeps
+ * `model: null` and the model is resolved at run time. Search must see that resolved value,
+ * otherwise the todo is invisible to a query by the model that will actually run it.
+ */
+describe('resolved runner model in search', () => {
+  const rows = [
+    todo({
+      id: 31,
+      name: 'fresh-job',
+      state: 'ready',
+      model: null,
+      runner: { agent: 'pi', model: 'litellm/fresh', effort: 'high' },
+    }),
+    todo({
+      id: 32,
+      name: 'bare-job',
+      state: 'ready',
+      model: null,
+      runner: { agent: 'pi', model: null, effort: null },
+    }),
+  ] as never[];
+
+  it('finds the todo by the model the dispatcher would resolve', () => {
+    expect(selectTodos(rows, { q: 'litellm/fresh' } as never).map((item) => item.id)).toEqual([31]);
+    expect(webSelectTodos(rows, { q: 'litellm/fresh' } as never).map((item) => item.id)).toEqual([31]);
+  });
+
+  it('never matches a todo whose queue and project name no model', () => {
+    expect(selectTodos(rows, { q: 'litellm/fresh' } as never).map((item) => item.id)).not.toContain(32);
+    expect(webSelectTodos(rows, { q: 'litellm/fresh' } as never).map((item) => item.id)).not.toContain(32);
+  });
+
+  it('still matches the snapshot when the runner is absent', () => {
+    const legacy = [todo({ id: 33, name: 'legacy', model: 'litellm/old' })] as never[];
+    expect(webSelectTodos(legacy, { q: 'litellm/old' } as never).map((item) => item.id)).toEqual([33]);
+  });
+});
