@@ -61,6 +61,27 @@ export function statusOf(todo: TodoView): UiStatus {
       hint: todo.after.length ? `sau ${todo.after.map((id) => `#${id}`).join(', ')}` : undefined,
     };
   }
+  // The agent stopped; the project's own verify commands have not concluded yet.
+  if (todo.state === 'work-done') {
+    return {
+      attention: null,
+      key: 'work-done',
+      label: 'Chờ verify',
+      tone: 'progress',
+      Icon: ICONS.done,
+      hint: `intec todo verify ${todo.id}`,
+    };
+  }
+  if (todo.state === 'verify-queued') {
+    return {
+      attention: null,
+      key: 'verify-queued',
+      label: 'Chờ tài nguyên',
+      tone: 'muted',
+      Icon: ICONS.ready,
+      hint: todo.error ?? undefined,
+    };
+  }
   if (attention === 'failed') {
     return { attention, key: 'report-failed', label: 'Báo cáo: thất bại', tone: 'danger', Icon: ICONS.failed };
   }

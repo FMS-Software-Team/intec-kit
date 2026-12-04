@@ -19,10 +19,14 @@ import { expandHome, globalPrefix } from './paths.js';
 import {
   addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile, requireTodo,
   replyTodo, retryTodo, reviewTodo, runQueue, sendTodo, todosNeedingInput, todosPath, todoShowLines, unblockTodo,
-  updateQueueSettings, waitForTodos, REVIEW_DEFAULT_ROUNDS, REVIEW_MAX_ROUNDS, REVIEW_MAX_TURN_TIMEOUT_S,
-  REVIEW_MIN_ROUNDS, REVIEW_MIN_TURN_TIMEOUT_S,
+  updateQueueSettings, verifyConfigOf, verifyTodo, waitForTodos, REVIEW_DEFAULT_ROUNDS, REVIEW_MAX_ROUNDS,
+  REVIEW_MAX_TURN_TIMEOUT_S, REVIEW_MIN_ROUNDS, REVIEW_MIN_TURN_TIMEOUT_S,
   WAIT_SUCCESS_STATES, type ReviewConfig, type TodoDefaults, type TodoItem, type WaitOutcome,
 } from './todos.js';
+import {
+  QA_LABEL, applyReap, capacityOf, diskGate, execDocker, listStackContainers, pickVerifySlot, planReap,
+  qaContainers, reapLine, suspectedOrphanStacks, verifyOutDir, type StackContainer,
+} from './verify.js';
 import { DEFAULT_HOST, DEFAULT_PORT, modeFromEnv, startWebServer, type Log, type WebServerHandle } from './dashboard/server.js';
 import { loadAuth, promptNewPassword, setPassword, webConfigPath } from './dashboard/auth.js';
 import {
@@ -382,9 +386,15 @@ const TODO_USAGE = `usage: intec todo <command>
 commands:
   add                   queue a settled brief: --brief-file <f>|- --project a[,b]
                         [--agent pi] [--model <id>] [--effort <level>] [--name <name>]
-                        [--after 1,2] [--notify-thread <id>] [--now]
+                        [--after 1,2] [--notify-thread <id>] [--now] [--verify]
                         [--review] [--review-rounds <1-${REVIEW_DEFAULT_ROUNDS}>] [--review-agent <id>]
                         [--review-model <id>] [--review-effort <level>]
+  verify <id>           run the project's own verify: up/health/seed/test/down in the worker's
+                        worktree, QA_* env, exit code decides (--json, --dry-run prints the plan)
+  stack list            QA stacks (intec.qa=1) plus containers that look like forgotten stacks;
+                        read only, nothing is ever removed by this command
+  stack reap [--apply]  dry run by default: print the stacks the five reaper conditions pick;
+                        --apply removes them (only containers labelled intec.qa=1)
   list                  queued work (--json, --all includes approved/cancelled)
   ask                   running agents waiting for you, with their question (--json)
   show <id>             one todo as a tree: state, branch, worktree and the review mail
@@ -491,6 +501,7 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
     ? ` (${item.model}${item.effort ? `, effort ${item.effort}` : ''})`
     : '';
   console.log(`todo #${item.id} added: ${item.name} [${item.projects.join(',')}]${modelNote} — ${item.state}`);
+  if (flags.verify === true) console.log(`  verify: ${verifyNote(home, item)}`);
   if (item.notifyThread) console.log(`  reports to chat thread ${item.notifyThread} when it ends or asks`);
   if (!item.model) {
     console.log('warning: chưa cấu hình model mặc định; todo sẽ không chạy cho tới khi đặt model ở intec web (Cài đặt) hoặc truyền --model <provider/id>');
@@ -507,6 +518,9 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
 function withNotifyState(item: TodoItem): Record<string, unknown> {
   return {
     ...item,
+    verify: item.verify ?? null,
+    verifySlot: item.verifySlot ?? null,
+    verifyOut: item.verifyOut ?? null,
     notifyThread: item.notifyThread ?? null,
     notified: item.notified ?? [],
     notifyError: item.notifyError ?? null,
@@ -514,6 +528,138 @@ function withNotifyState(item: TodoItem): Record<string, unknown> {
     lastNotifyAt: item.lastNotifyAt ?? null,
     notifyGaveUp: item.notifyGaveUp ?? null,
   };
+}
+
+/** The registry as the CLI sees it: a broken file is reported, never read as "no verify block". */
+function readRegistry(home: string): { registry: ProjectRegistry | null; error: string | null } {
+  try {
+    return { registry: loadRegistry(home), error: null };
+  } catch (e) {
+    return { registry: null, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** `--verify` states an intent; only a project that declares the block actually runs it. */
+function verifyNote(home: string, item: TodoItem): string {
+  const { registry, error } = readRegistry(home);
+  if (error) return `registry không đọc được: ${error}`;
+  const config = verifyConfigOf(registry, item);
+  if (!config) return `dự án "${item.projects[0]}" chưa khai verify: trong projects.yaml — bỏ qua bước verify`;
+  return `${config.kind} · test "${config.test}" chạy sau khi worker xong`;
+}
+
+function todoVerify(home: string, arg: string | undefined, flags: Record<string, string | boolean>): void {
+  const id = parseTodoId(arg, 'usage: intec todo verify <id> [--dry-run] [--json]');
+  if (flags['dry-run'] === true) {
+    verifyDryRun(home, id);
+    return;
+  }
+  const outcome = verifyTodo(home, id, { log: (line) => console.log(line) });
+  const item = outcome.item;
+  if (!outcome.ran && !item.verify) {
+    console.log(`#${id}: dự án chưa khai verify: — không có gì để chạy`);
+    return;
+  }
+  if (flags.json === true) {
+    console.log(JSON.stringify({
+      id: item.id, state: item.state, verify: item.verify ?? null, verifySlot: item.verifySlot ?? null,
+      verifyOut: item.verifyOut ?? null, error: item.error,
+    }, null, 2));
+    return;
+  }
+  for (const line of todoShowLines(item, loadTodos(home))) console.log(line);
+  if (item.verify?.state !== 'passed') process.exitCode = 1;
+}
+
+/**
+ * Prints the plan and runs nothing: the ceiling, the port slot, the disk gate and every command
+ * the project declared. For a `kind: none` project it says so, because "no stack" is a decision.
+ */
+function verifyDryRun(home: string, id: number): void {
+  const item = requireTodo(loadTodos(home), id);
+  const { registry, error } = readRegistry(home);
+  if (error) {
+    console.log(`#${id}: registry không đọc được: ${error}`);
+    process.exitCode = 1;
+    return;
+  }
+  const config = verifyConfigOf(registry, item);
+  if (!config) {
+    console.log(`#${id}: dự án "${item.projects[0]}" chưa khai verify: — không có gì để chạy`);
+    return;
+  }
+  const capacity = capacityOf(registry ?? {});
+  console.log(diskGate(capacity.disk_floor_gb, { docker: execDocker }).detail);
+  const usedSlots = loadTodos(home).items
+    .filter((i) => i.id !== id && i.verify?.state === 'running' && typeof i.verifySlot === 'number')
+    .map((i) => i.verifySlot as number);
+  const slot = pickVerifySlot({ ports: config.ports, capacity, usedSlots });
+  console.log(`#${id} ${item.name} · ${config.kind} · worktree ${item.worktreePath ?? '-'}`);
+  if (config.kind === 'none') console.log('không có stack, dùng test đơn vị');
+  else console.log(`${config.kind}: up → health → seed → test${config.warm ? '' : ' → down'}`);
+  for (const step of ['up', 'health', 'seed', 'test', 'down'] as const) {
+    const command = config[step];
+    if (command) console.log(`  ${step}: ${command}`);
+  }
+  const outDir = verifyOutDir(home, id, new Date());
+  console.log(`  slot ${slot ?? '(hết slot)'} · QA_PROJECT ${config.namespace}-${slot ?? '?'} · out ${outDir}`);
+  console.log('dry-run: chưa chạy lệnh nào');
+}
+
+/** Read-only by default; only containers that carry `intec.qa=1` can ever be removed. */
+function todoStack(home: string, flags: Record<string, string | boolean>, args: string[]): void {
+  const action = args[0];
+  const usage = 'usage: intec todo stack list | intec todo stack reap [--apply]';
+  if (action !== 'list' && action !== 'reap') throw new Error(usage);
+  const { registry, error } = readRegistry(home);
+  if (error) console.log(`registry không đọc được, dùng capacity mặc định: ${error}`);
+  const capacity = capacityOf(registry ?? {});
+  const docker = execDocker;
+  const listed = listStackContainers(docker);
+  if (listed.error) {
+    console.log(`docker: ${listed.error}`);
+    process.exitCode = 1;
+    return;
+  }
+  const gate = diskGate(capacity.disk_floor_gb, { docker });
+  console.log(gate.detail);
+  const containers = listed.containers;
+  const running = containers.filter((c) => c.state === 'running');
+  const qa = qaContainers(containers);
+  if (action === 'list') {
+    console.log(`${containers.length} container, ${running.length} đang chạy, ${qa.length} có nhãn ${QA_LABEL}=1`);
+    console.log('QA stacks (chỉ những container này mới có thể bị reaper dọn):');
+    console.log(renderTable(['name', 'state', 'image', 'todo', 'age'], qa.map(stackRow)));
+    const suspects = suspectedOrphanStacks(containers);
+    console.log(`nghi stack bỏ quên (không có nhãn, ${suspects.length}) — chỉ để đọc, không bao giờ tự dọn:`);
+    console.log(renderTable(['name', 'state', 'image', 'compose project', 'age'], suspects.map((c) => [
+      c.name, c.state, c.image, c.labels['com.docker.compose.project'] ?? '-', c.status || c.createdAt,
+    ])));
+    return;
+  }
+  const queue = fs.existsSync(todosPath(home)) ? loadTodos(home) : null;
+  const todoState = (id: number): string | null => queue?.items.find((i) => i.id === id)?.state ?? null;
+  const plan = planReap({
+    containers, capacity, todoState, now: Date.now(), freeDiskGb: gate.freeGb,
+  });
+  if (plan.length === 0) {
+    console.log('không có stack QA nào cần dọn');
+    return;
+  }
+  for (const candidate of plan) console.log(reapLine(candidate));
+  if (flags.apply !== true) {
+    console.log(`dry-run: ${plan.length} stack sẽ dọn, chưa xoá gì (thêm --apply để dọn thật)`);
+    return;
+  }
+  const result = applyReap(plan, docker);
+  for (const name of result.reaped) console.log(`đã dọn: ${name}`);
+  for (const failure of result.failed) console.log(`không dọn được ${failure.name}: ${failure.error}`);
+  if (result.failed.length) process.exitCode = 1;
+}
+
+function stackRow(container: StackContainer): string[] {
+  const todo = container.labels['intec.todo'] ?? '-';
+  return [container.name, container.state, container.image, todo, container.status || container.createdAt];
 }
 
 function todoList(home: string, flags: Record<string, string | boolean>): void {
@@ -536,7 +682,7 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
     return;
   }
   console.log(renderTable(
-    ['id', 'state', 'projects', 'name', 'after', 'worktree', 'review', 'notify', 'note'],
+    ['id', 'state', 'projects', 'name', 'after', 'worktree', 'verify', 'review', 'notify', 'note'],
     items.map((i) => [
       `#${i.id}`,
       i.state === 'running' && i.needsInput ? 'running (chờ bạn)' : i.state,
@@ -544,6 +690,7 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
       i.name,
       i.after.map((n) => `#${n}`).join(' ') || '-',
       i.worktreePath ?? '-',
+      i.verify ? `${i.verify.state}${i.verifySlot === undefined ? '' : `@${i.verifySlot}`}` : '-',
       i.review?.state ?? '-',
       // A short marker only; the full error stays in the note column and in list --json.
       notifyMarker(i),
@@ -763,6 +910,12 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       return;
     case 'notify-test':
       todoNotifyTest(home, flags);
+      return;
+    case 'verify':
+      todoVerify(home, arg, flags);
+      return;
+    case 'stack':
+      todoStack(home, flags, positional.slice(1));
       return;
     case 'retry':
     case 'cancel':

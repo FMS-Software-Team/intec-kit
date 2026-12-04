@@ -2,7 +2,9 @@
 
 export type TodoState =
   | 'ready' | 'dispatching' | 'running' | 'done' | 'approved'
-  | 'failed' | 'blocked' | 'cancelled';
+  | 'failed' | 'blocked' | 'cancelled'
+  // The agent finished but the project's verify step has not passed yet, or waits for capacity.
+  | 'work-done' | 'verify-queued';
 
 export type RunPhase = 'starting' | 'working' | 'waiting' | 'done' | 'failed' | 'unreported';
 

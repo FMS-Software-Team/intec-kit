@@ -10,6 +10,13 @@ import {
   execOrca, findOnPath, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolveProjects,
   type OrcaRepo, type OrcaRun, type ProjectRegistry,
 } from './projects.js';
+import {
+  VERIFY_COST_DEFAULTS, capacityOf, pickVerifySlot,
+  runVerifyPlan, spawnCommandRunner, execDocker, defaultStatfs, diskGate, verifyEnv, verifyOutDir,
+  writeVerifyLog,
+  type Capacity, type CommandRunner, type DiskGate, type DockerRun, type StatfsFn, type VerifyConfig,
+  type VerifyCost, type VerifyPlanResult,
+} from './verify.js';
 
 /**
  * Per-machine queue of briefs that are already agreed and waiting for an agent slot.
@@ -18,11 +25,34 @@ import {
 
 export type TodoState =
   | 'ready' | 'dispatching' | 'running' | 'done' | 'approved'
-  | 'failed' | 'blocked' | 'cancelled';
+  | 'failed' | 'blocked' | 'cancelled'
+  /** The agent finished but the project's verify step has not passed yet. */
+  | 'work-done'
+  /** Waiting for the CPU, disk or port slot a verify run needs. */
+  | 'verify-queued';
 
 export const TODO_STATES: TodoState[] = [
   'ready', 'dispatching', 'running', 'done', 'approved', 'failed', 'blocked', 'cancelled',
+  'work-done', 'verify-queued',
 ];
+
+/** The conclusion of one `verify:` run; `running` only marks a run in flight. */
+export type VerifyRunState = 'queued' | 'running' | 'passed' | 'failed' | 'blocked';
+
+export const VERIFY_RUN_STATES: readonly VerifyRunState[] = ['queued', 'running', 'passed', 'failed', 'blocked'];
+
+/** What the project's five commands concluded, kept on the todo so `list`/`show` can name it. */
+export interface TodoVerifyResult {
+  state: VerifyRunState;
+  /** Why it did not pass; the raw output lives in `log`. */
+  reason?: string;
+  /** Path of the run log under `verifyOut`. */
+  log?: string;
+  slot?: number;
+  at?: string;
+  /** Set while the commands run, so admission counts this item's cpu cost. */
+  startedAt?: string;
+}
 
 /** One request handed to a finished worker, kept so the queue explains why it runs again. */
 export interface TodoFollowUp {
@@ -133,6 +163,12 @@ export interface TodoItem {
   review?: TodoReview;
   /** Channel that delivered the last review reply, so `todo show` names it instead of guessing. */
   reviewChannel?: ReviewChannel;
+  /** Outcome of the project's `verify:` step; absent means the project declares none. */
+  verify?: TodoVerifyResult;
+  /** Slot of the port band the run used, so a later pass names the same stack. */
+  verifySlot?: number;
+  /** Directory holding run.log and whatever evidence the project writes. */
+  verifyOut?: string;
   /** Last send error, so a broken notify path is visible from `todo list` instead of the service log. */
   notifyError?: string;
   /** Failed sends since the last success; absent when the last send worked. */
@@ -479,6 +515,9 @@ function parseItem(raw: unknown, where: string): TodoItem {
   const notifyAttempts = optionalCount(o.notifyAttempts, `${where}.notifyAttempts`);
   const lastNotifyAt = optionalString(o.lastNotifyAt);
   const notifyGaveUp = optionalString(o.notifyGaveUp);
+  const verify = o.verify === undefined ? null : parseVerifyResult(o.verify, `${where}.verify`);
+  const verifySlot = o.verifySlot === undefined ? undefined : optionalCount(o.verifySlot, `${where}.verifySlot`);
+  const verifyOut = optionalString(o.verifyOut);
   return {
     id,
     projects: stringList(o.projects, `${where}.projects`),
@@ -508,6 +547,9 @@ function parseItem(raw: unknown, where: string): TodoItem {
     ...(reviewConfig && Object.keys(reviewConfig).length ? { reviewConfig } : {}),
     ...(review ? { review } : {}),
     ...(reviewChannel ? { reviewChannel } : {}),
+    ...(verify ? { verify } : {}),
+    ...(verifySlot === undefined ? {} : { verifySlot }),
+    ...(verifyOut ? { verifyOut } : {}),
   };
 }
 
@@ -566,6 +608,9 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.reviewConfig && Object.keys(item.reviewConfig).length ? { reviewConfig: item.reviewConfig } : {}),
     ...(item.review ? { review: serializeReview(item.review) } : {}),
     ...(item.reviewChannel ? { reviewChannel: item.reviewChannel } : {}),
+    ...(item.verify ? { verify: item.verify } : {}),
+    ...(item.verifySlot === undefined ? {} : { verifySlot: item.verifySlot }),
+    ...(item.verifyOut ? { verifyOut: item.verifyOut } : {}),
   };
 }
 
@@ -594,6 +639,28 @@ function parseReviewChannel(raw: unknown, where: string): ReviewChannel | null {
     throw new Error(`${where}.via "${String(o.via)}" is unknown (expected: ${REVIEW_VIAS.join(', ')})`);
   }
   return { via: o.via as ReviewVia, source: optionalString(o.source) };
+}
+
+/** Only the fields the YAML carries survive, so an untouched item gains no empty block. */
+function parseVerifyResult(raw: unknown, where: string): TodoVerifyResult {
+  const o = asRecord(raw, where);
+  const state = requiredString(o.state, `${where}.state`) as VerifyRunState;
+  if (!VERIFY_RUN_STATES.includes(state)) {
+    throw new Error(`${where}.state "${state}" is unknown (expected: ${VERIFY_RUN_STATES.join(', ')})`);
+  }
+  const slot = o.slot === undefined ? undefined : optionalCount(o.slot, `${where}.slot`);
+  const reason = optionalString(o.reason);
+  const log = optionalString(o.log);
+  const at = optionalString(o.at);
+  const startedAt = optionalString(o.startedAt);
+  return {
+    state,
+    ...(reason ? { reason } : {}),
+    ...(log ? { log } : {}),
+    ...(slot === undefined ? {} : { slot }),
+    ...(at ? { at } : {}),
+    ...(startedAt ? { startedAt } : {}),
+  };
 }
 
 /** Temp file + rename, so a killed run never leaves a half-written queue. */
@@ -682,9 +749,14 @@ export function assertDependencies(items: TodoItem[]): void {
   for (const item of items) visit(item.id, []);
 }
 
-/** Pure: a ready item may start once every dependency is approved. */
+/**
+ * Pure: a ready item may start once every dependency is approved. A `verify-queued` item only
+ * re-enters the queue when it never got a worktree; once it worked somewhere, the queued state
+ * belongs to the verify step and must not be dispatched again as fresh work.
+ */
 export function isEligible(item: TodoItem, items: TodoItem[]): boolean {
-  if (item.state !== 'ready') return false;
+  if (item.state !== 'ready' && item.state !== 'verify-queued') return false;
+  if (item.state === 'verify-queued' && item.worktreePath) return false;
   return item.after.every((id) => items.find((i) => i.id === id)?.state === 'approved');
 }
 
@@ -951,6 +1023,7 @@ export function retryTodo(home: string, id: number): TodoItem {
     item.orcaSessionId = null;
     item.operationId = null;
     item.branch = null;
+    clearVerifyResult(item);
     // A new attempt gets a fresh notify budget; otherwise a gave-up item never reports again.
     item.notifyGaveUp = undefined;
     item.notifyAttempts = undefined;
@@ -967,6 +1040,7 @@ export function unblockTodo(home: string, id: number): TodoItem {
     if (item.state !== 'blocked') throw new Error(`todo #${id} is ${item.state}; only a blocked todo can be unblocked`);
     item.state = 'ready';
     item.error = null;
+    clearVerifyResult(item);
     saveTodos(home, queue);
     return item;
   });
@@ -1146,6 +1220,16 @@ export interface RunOptions {
   reviewSleep?: (ms: number) => void;
   reviewPollMs?: number;
   reviewTimeoutMs?: number;
+  /** Test seam: every verify command goes through this runner instead of a real shell. */
+  verifyRunner?: CommandRunner;
+  /** Test seam: docker calls (root dir, container list, remove). */
+  docker?: DockerRun;
+  /** Test seam: free space of the filesystem holding DockerRootDir. */
+  statfs?: StatfsFn;
+  /** Test seam: `git status --porcelain` of a worktree. */
+  gitStatus?: (worktree: string) => string;
+  /** Test seam / L2 override: where the run log and evidence of a verify live. */
+  verifyOutDir?: (home: string, id: number, at: Date) => string;
 }
 
 function makeContext(home: string, options: RunOptions): DispatchContext {
@@ -1156,6 +1240,223 @@ function makeContext(home: string, options: RunOptions): DispatchContext {
   const cmd = options.cmd ?? orcaCommand();
   const run = options.run ?? execOrca;
   return { home, cmd, run, registry, repos: listOrcaRepos(cmd, run) };
+}
+
+// ---------------------------------------------------------------------------
+// capacity: one admission decision shared by every path that fills a slot
+
+export type AdmissionReason = 'over-slot' | 'over-cpu' | 'over-disk';
+
+export interface AdmissionSnapshot {
+  /** Items holding a worker slot right now. */
+  active: number;
+  /** Sum of `cost.cpu` over the verifies that are running. */
+  cpuUsed: number;
+  /** Free GB on the filesystem that holds DockerRootDir; null when it cannot be measured. */
+  freeDiskGb: number | null;
+}
+
+export type Admission = { ok: true } | { ok: false; reason: AdmissionReason; detail: string };
+
+/** The project entry that hosts the worker's worktree; the first alias is always the main repo. */
+export function verifyConfigOf(registry: ProjectRegistry | null, item: TodoItem): VerifyConfig | null {
+  if (!registry) return null;
+  const name = item.projects[0];
+  return registry.sessions.find((e) => e.name === name)?.verify ?? null;
+}
+
+export interface RegistryRead {
+  registry: ProjectRegistry | null;
+  /** Why the file could not be read; a pass must not treat that as "this project declares none". */
+  error: string | null;
+}
+
+function registryFor(home: string, log: (line: string) => void): RegistryRead {
+  try {
+    return { registry: loadRegistry(home), error: null };
+  } catch (e) {
+    const error = errorText(e);
+    log(`registry unreadable, verify và capacity không quyết được: ${error}`);
+    return { registry: null, error };
+  }
+}
+
+function cpuCostInUse(
+  queue: Pick<TodoQueue, 'items'>,
+  configOf: (item: TodoItem) => VerifyConfig | null,
+  now: number,
+): number {
+  let total = 0;
+  for (const item of queue.items) {
+    if (item.verify?.state !== 'running') continue;
+    const config = configOf(item);
+    if (staleVerifyMarker(item, config, now)) continue;
+    total += (config ? config.cost : VERIFY_COST_DEFAULTS).cpu;
+  }
+  return total;
+}
+
+/**
+ * One call site shape: the project's own cost, then the shared decision.
+ *
+ * A project that declares no `verify:` starts no stack and runs no test server, so its dispatch
+ * only has to respect the slot ceiling (R2: it must behave exactly as before). Measuring docker's
+ * disk for it would let a full image store on an unrelated project stop the whole queue.
+ */
+function admissionFor(
+  capacity: CapacityContext,
+  queue: Pick<TodoQueue, 'maxParallel' | 'items'>,
+  item: TodoItem,
+  mode: 'dispatch' | 'verify' = 'dispatch',
+): Admission {
+  const config = capacity.configOf(item);
+  if (!config) {
+    return canDispatch(queue, capacity.capacity, {
+      active: countActive(queue.items), cpuUsed: 0, freeDiskGb: null,
+    }, { cpu: 0, ram_mb: 0, disk_mb: 0 }, mode);
+  }
+  return canDispatch(queue, capacity.capacity, capacity.snapshot(queue, item.id), config.cost, mode);
+}
+
+/** Sum of the declared ceilings plus a margin: longer than this and the marker is a leftover. */
+function staleVerifyMs(config: VerifyConfig): number {
+  return (config.timeout.up + config.timeout.seed + config.timeout.test + 60) * 1000;
+}
+
+/** A killed `todo verify` must not hold cpu forever; age past every ceiling proves it is dead. */
+function staleVerifyMarker(item: TodoItem, config: VerifyConfig | null, now: number): boolean {
+  if (item.verify?.state !== 'running' || !config) return false;
+  const started = Date.parse(item.verify.startedAt ?? '');
+  return !Number.isFinite(started) || now - started > staleVerifyMs(config);
+}
+
+/** Clears leftover `running` markers before anything reads them as live cpu. */
+function clearStaleVerifyMarkers(
+  home: string,
+  queue: TodoQueue,
+  configOf: (item: TodoItem) => VerifyConfig | null,
+  now: number,
+  log: (line: string) => void,
+): void {
+  for (const item of queue.items) {
+    const config = configOf(item);
+    if (!staleVerifyMarker(item, config, now)) continue;
+    item.verify = { state: 'queued', reason: 'verify trước bị bỏ dở (quá mọi timeout)' };
+    item.state = item.worktreePath ? 'work-done' : 'verify-queued';
+    saveTodos(home, queue);
+    log(`todo #${item.id}: verify trước bị bỏ dở, đánh dấu lại để chạy tiếp`);
+  }
+}
+
+/**
+ * The single admission decision. `fillSlots`, `dispatchNow`, `sendTodo` and the verify step all
+ * ask this one function, so the three ceilings can never drift apart.
+ */
+export function canDispatch(
+  queue: Pick<TodoQueue, 'maxParallel'>,
+  capacity: Capacity,
+  snapshot: AdmissionSnapshot,
+  cost: VerifyCost = VERIFY_COST_DEFAULTS,
+  mode: 'dispatch' | 'verify' = 'dispatch',
+): Admission {
+  if (mode === 'dispatch' && snapshot.active >= queue.maxParallel) {
+    return { ok: false, reason: 'over-slot', detail: `${snapshot.active}/${queue.maxParallel} slot đang chạy` };
+  }
+  if (snapshot.cpuUsed + cost.cpu > capacity.cpu_budget) {
+    return {
+      ok: false, reason: 'over-cpu',
+      detail: `cpu đang dùng ${snapshot.cpuUsed} + ${cost.cpu} > cpu_budget ${capacity.cpu_budget}`,
+    };
+  }
+  if (snapshot.freeDiskGb !== null && snapshot.freeDiskGb < capacity.disk_floor_gb + cost.disk_mb / 1024) {
+    const free = Math.round(snapshot.freeDiskGb * 10) / 10;
+    return {
+      ok: false, reason: 'over-disk',
+      detail: `đĩa docker còn ${free}GB < floor ${capacity.disk_floor_gb}GB`,
+    };
+  }
+  return { ok: true };
+}
+
+export interface CapacityContext {
+  capacity: Capacity;
+  registry: ProjectRegistry | null;
+  configOf: (item: TodoItem) => VerifyConfig | null;
+  /** Free disk is measured at most once per pass, and the detail line is logged every time. */
+  snapshot: (queue: Pick<TodoQueue, 'items'>, excludeId?: number) => AdmissionSnapshot;
+}
+
+function capacityContext(home: string, options: RunOptions, log: (line: string) => void): CapacityContext {
+  const read = registryFor(home, log);
+  const registry = read.registry;
+  const capacity = capacityOf(registry ?? {});
+  let gate: DiskGate | null = null;
+  const configOf = (item: TodoItem): VerifyConfig | null => verifyConfigOf(registry, item);
+  return {
+    capacity,
+    registry,
+    configOf,
+    snapshot: (queue, excludeId) => {
+      gate ??= diskGate(capacity.disk_floor_gb, { docker: options.docker, statfs: options.statfs });
+      log(gate.detail);
+      const others = excludeId === undefined ? queue.items : queue.items.filter((i) => i.id !== excludeId);
+      return {
+        active: countActive(queue.items),
+        cpuUsed: cpuCostInUse({ items: others }, configOf, Date.now()),
+        freeDiskGb: gate.skipped ? null : gate.freeGb,
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// verify: run the project's own five commands in the worker's worktree
+
+export interface VerifyDeps {
+  runner: CommandRunner;
+  docker: DockerRun;
+  statfs: StatfsFn;
+  gitStatus: (worktree: string) => string;
+  log: (line: string) => void;
+}
+
+/** The real worktree check; `plans/` untracked output is allowed because every worker writes it. */
+function defaultGitStatus(worktree: string): string {
+  return execFileSync('git', ['-C', worktree, 'status', '--porcelain'], {
+    encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000,
+  });
+}
+
+function verifyDeps(options: RunOptions, log: (line: string) => void): VerifyDeps {
+  return {
+    runner: options.verifyRunner ?? spawnCommandRunner,
+    docker: options.docker ?? execDocker,
+    statfs: options.statfs ?? defaultStatfs,
+    gitStatus: options.gitStatus ?? defaultGitStatus,
+    log,
+  };
+}
+
+export interface WorktreeChanges {
+  clean: boolean;
+  count: number;
+  files: string[];
+  error: string | null;
+}
+
+/** Untracked `plans/` output is the one thing a worker may leave behind (R8). */
+export function worktreeChanges(worktree: string | null, gitStatus: (path: string) => string = defaultGitStatus): WorktreeChanges {
+  if (!worktree) return { clean: false, count: 0, files: [], error: 'worktree không tồn tại' };
+  if (!fs.existsSync(worktree)) return { clean: false, count: 0, files: [], error: `worktree không tồn tại: ${worktree}` };
+  let porcelain: string;
+  try {
+    porcelain = gitStatus(worktree);
+  } catch (e) {
+    return { clean: false, count: 0, files: [], error: `không đọc được git status: ${errorText(e)}` };
+  }
+  const files = porcelain.split('\n').map((line) => line.trimEnd()).filter(Boolean)
+    .filter((line) => !/^\?\? plans\//.test(line));
+  return { clean: files.length === 0, count: files.length, files, error: null };
 }
 
 /** Runs an Orca mutation, and replays it once with the same operation id when the reply is lost. */
@@ -1270,7 +1571,30 @@ function withinSendGrace(item: TodoItem, now: number): boolean {
   return Number.isFinite(at) && now - at < SEND_GRACE_MS;
 }
 
-function reconcileRunning(queue: TodoQueue, cmd: string, run: OrcaRun, report: RunReport, now: number): void {
+export interface FinishContext {
+  verifyOf: (item: TodoItem) => VerifyConfig | null;
+  gitStatus: (worktree: string) => string;
+  /** Set when the registry itself is broken: nothing can be decided, so nothing counts as done. */
+  registryError?: string | null;
+}
+
+function finishContext(home: string, options: RunOptions, log: (line: string) => void): FinishContext {
+  const read = registryFor(home, log);
+  return {
+    verifyOf: (item) => verifyConfigOf(read.registry, item),
+    gitStatus: options.gitStatus ?? defaultGitStatus,
+    registryError: read.error,
+  };
+}
+
+function reconcileRunning(
+  queue: TodoQueue,
+  cmd: string,
+  run: OrcaRun,
+  report: RunReport,
+  now: number,
+  finish: FinishContext,
+): void {
   let agents: AgentRow[] | null = null;
   for (const item of queue.items) {
     if (item.state !== 'running' && item.state !== 'dispatching') continue;
@@ -1288,9 +1612,7 @@ function reconcileRunning(queue: TodoQueue, cmd: string, run: OrcaRun, report: R
         clearNeedsInput(item);
         continue;
       }
-      item.state = 'done';
-      clearNeedsInput(item);
-      report.completed.push(item.id);
+      settleFinished(item, finish, report);
       continue;
     }
     if (!item.orcaSessionId && agent.orcaSessionId) item.orcaSessionId = agent.orcaSessionId;
@@ -1300,9 +1622,7 @@ function reconcileRunning(queue: TodoQueue, cmd: string, run: OrcaRun, report: R
         clearNeedsInput(item);
         continue;
       }
-      item.state = 'done';
-      clearNeedsInput(item);
-      report.completed.push(item.id);
+      settleFinished(item, finish, report);
     } else {
       item.state = 'running';
       if (agent.state && NEEDS_INPUT_AGENT_STATES.includes(agent.state)) {
@@ -1313,6 +1633,43 @@ function reconcileRunning(queue: TodoQueue, cmd: string, run: OrcaRun, report: R
       }
     }
   }
+}
+
+/**
+ * The agent stopped. Without a `verify:` block nothing changes: the item is done.
+ * With one, `done` needs a passed verify and a committed worktree; until then the item waits in
+ * `work-done`, which is what makes the definition of done mean something.
+ */
+function settleFinished(item: TodoItem, finish: FinishContext, report: RunReport): void {
+  clearNeedsInput(item);
+  if (finish.registryError) {
+    // A verify block with a typo must never read as "this project declares none" (R7).
+    item.state = 'blocked';
+    item.error = `registry không đọc được, không biết dự án cần verify gì: ${finish.registryError}`;
+    report.blocked.push(item.id);
+    return;
+  }
+  if (!finish.verifyOf(item)) {
+    item.state = 'done';
+    report.completed.push(item.id);
+    return;
+  }
+  if (item.verify?.state !== 'passed') {
+    item.state = 'work-done';
+    item.error = null;
+    report.completed.push(item.id);
+    return;
+  }
+  const changes = worktreeChanges(item.worktreePath, finish.gitStatus);
+  if (!changes.clean) {
+    item.state = 'blocked';
+    item.error = changes.error ?? `worktree còn ${changes.count} file chưa commit`;
+    report.blocked.push(item.id);
+    return;
+  }
+  item.state = 'done';
+  item.error = null;
+  report.completed.push(item.id);
 }
 
 function blockDependents(queue: TodoQueue, report: RunReport): void {
@@ -1339,8 +1696,17 @@ function fillSlots(
   const eligible = queue.items.filter((item) => isEligible(item, queue.items));
   if (eligible.length === 0) return;
   const ctx = eligible.some((item) => Boolean(resolveItemModel(item, queue))) ? makeContext(home, options) : null;
+  const capacity = capacityContext(home, options, log);
   for (const item of eligible) {
     if (free <= 0) break;
+    const admission = admissionFor(capacity, queue, item);
+    if (!admission.ok) {
+      // A full slot list just stops this pass; a cpu or disk shortfall is a wait state that the
+      // next `todo run` retries, not a failure of the todo (R13b).
+      if (admission.reason === 'over-slot') break;
+      queueAsWaiting(home, queue, item, admission, log);
+      continue;
+    }
     if (!resolveItemModel(item, queue)) {
       item.state = 'failed';
       item.error = MISSING_MODEL_ERROR;
@@ -1358,15 +1724,31 @@ function fillSlots(
   }
 }
 
+/** Records why the item is not running yet, without pretending the work failed. */
+function queueAsWaiting(
+  home: string,
+  queue: TodoQueue,
+  item: TodoItem,
+  admission: { reason: AdmissionReason; detail: string },
+  log: (line: string) => void,
+): void {
+  item.state = 'verify-queued';
+  item.error = `chờ tài nguyên (${admission.reason}): ${admission.detail}`;
+  saveTodos(home, queue);
+  log(`todo #${item.id} verify-queued: ${admission.detail}`);
+}
+
 /**
- * Automatic review only starts the first time a todo completes: a blocked or agreed review is
- * left for a person (`intec todo review <id>`), so a 90s pass never retries it forever.
+ * Automatic review only starts the first time a todo completes, and only after a passed verify:
+ * a blocked or agreed review is left for a person (`intec todo review <id>`), and a `work-done`
+ * todo has nothing reviewed yet (R12).
  */
-function reviewsToStart(queue: TodoQueue, report: RunReport): number[] {
+function reviewsToStart(queue: TodoQueue, completed: number[]): number[] {
   const out: number[] = [];
-  for (const id of report.completed) {
+  for (const id of new Set(completed)) {
     const item = queue.items.find((i) => i.id === id);
     if (!item || !item.worktreePath) continue;
+    if (item.state !== 'done') continue;
     if (!resolveReview(item, queue).enabled) continue;
     if (item.review) continue;
     out.push(id);
@@ -1376,8 +1758,9 @@ function reviewsToStart(queue: TodoQueue, report: RunReport): number[] {
 
 /**
  * One pass: reconcile running items with `orca agent list`, free their slots, then
- * dispatch eligible items in id order until `maxParallel` is reached. The chat message
- * about what changed goes out after the lock is released, then an enabled review runs.
+ * dispatch eligible items in id order until `maxParallel` is reached. Afterwards the project's
+ * own verify commands run for every `work-done` todo whose capacity gate allows it, and only then
+ * may an enabled review start. The chat message about what changed goes out after the lock.
  */
 export function runQueue(home: string, options: RunOptions = {}): RunReport {
   const log = options.log ?? (() => {});
@@ -1392,16 +1775,32 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
     const report: RunReport = {
       maxParallel: queue.maxParallel, active: 0, completed: [], interrupted: [], blocked: [], dispatched: [],
     };
-    reconcileRunning(queue, options.cmd ?? orcaCommand(), options.run ?? execOrca, report, (options.now ?? Date.now)());
+    const finish = finishContext(home, options, log);
+    clearStaleVerifyMarkers(home, queue, finish.verifyOf, (options.now ?? Date.now)(), log);
+    reconcileRunning(
+      queue, options.cmd ?? orcaCommand(), options.run ?? execOrca,
+      report, (options.now ?? Date.now)(), finish,
+    );
     blockDependents(queue, report);
     saveTodos(home, queue);
     fillSlots(home, queue, options, report, log);
     report.active = countActive(queue.items);
     saveTodos(home, queue);
-    return { report, pending: pendingNotifications(queue), reviews: reviewsToStart(queue, report) };
+    return { report, pending: pendingNotifications(queue), toVerify: verifiableIds(queue) };
   });
   notifyThreads(home, pass.pending, options, log, new Date((options.now ?? Date.now)()).toISOString());
-  for (const id of pass.reviews) {
+
+  // Verify first, review second (R12); a verify never holds the queue lock while commands run.
+  const completed = [...pass.report.completed];
+  for (const id of pass.toVerify) {
+    try {
+      const outcome = verifyTodo(home, id, { ...options, log });
+      if (outcome.ran && outcome.item.state === 'done') completed.push(id);
+    } catch (e) {
+      log(`todo #${id}: verify lỗi: ${errorText(e)}`);
+    }
+  }
+  for (const id of reviewsToStart(loadTodos(home), completed)) {
     // A review never holds the queue lock and never breaks the pass; it records its own stop reason.
     try {
       reviewTodo(home, id, { ...options, log });
@@ -1412,19 +1811,190 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
   return pass.report;
 }
 
+/** Todos whose worker finished but the project's verify step has not concluded yet. */
+export function verifiableIds(queue: TodoQueue): number[] {
+  return queue.items
+    .filter((i) => i.state === 'work-done' || i.state === 'verify-queued')
+    .filter((i) => Boolean(i.worktreePath))
+    .map((i) => i.id);
+}
+
+/** Slots already claimed by a live verify; the slot itself is the only machine-wide key. */
+function usedVerifySlots(queue: TodoQueue, excludeId: number): number[] {
+  return queue.items
+    .filter((i) => i.id !== excludeId && i.verify?.state === 'running' && typeof i.verifySlot === 'number')
+    .map((i) => i.verifySlot as number);
+}
+
+export interface VerifyOutcome {
+  item: TodoItem;
+  /** False when the project declares no `verify:` block, so nothing ran. */
+  ran: boolean;
+}
+
+interface StartedVerify {
+  item: TodoItem;
+  config: VerifyConfig;
+  env: Record<string, string>;
+  outDir: string;
+}
+
+/**
+ * Layer 1 of the harness: the project's own `up/health/seed/test/down` run in the worker's
+ * worktree, with exactly the six QA_* variables, and the conclusion comes from exit codes.
+ *
+ * L1: state comes from exit codes only; the verdict.md requirement belongs to the agent-tester layer.
+ */
+export function verifyTodo(home: string, id: number, options: RunOptions = {}): VerifyOutcome {
+  const log = options.log ?? (() => {});
+  const now = options.now ?? Date.now;
+  const deps = verifyDeps(options, log);
+  const capacity = capacityContext(home, options, log);
+  const outDirOf = options.verifyOutDir ?? verifyOutDir;
+  const read = registryFor(home, log);
+
+  const started = withLock(home, (): StartedVerify | null => {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id);
+    if (read.error) {
+      const reason = `registry không đọc được: ${read.error}`;
+      item.state = 'blocked';
+      item.error = reason;
+      item.verify = { state: 'blocked', reason, at: new Date(now()).toISOString() };
+      saveTodos(home, queue);
+      return null;
+    }
+    const config = capacity.configOf(item);
+    if (!config) {
+      log(`todo #${id}: dự án chưa khai verify: — bỏ qua verify`);
+      return null;
+    }
+    const stamp = new Date(now()).toISOString();
+    if (!item.worktreePath) {
+      // Nothing has run yet: this is a dispatch wait, not a failed verify.
+      const reason = 'chưa có worktree (chờ giao việc)';
+      item.state = 'verify-queued';
+      item.error = reason;
+      item.verify = { state: 'queued', reason, at: stamp };
+      saveTodos(home, queue);
+      log(`todo #${id}: ${reason}`);
+      return null;
+    }
+    const admission = admissionFor(capacity, queue, item, 'verify');
+    if (!admission.ok) {
+      item.state = 'verify-queued';
+      item.verify = { state: 'queued', reason: admission.detail, at: stamp };
+      item.error = `verify chờ tài nguyên (${admission.reason}): ${admission.detail}`;
+      saveTodos(home, queue);
+      log(`todo #${id} verify-queued: ${admission.detail}`);
+      return null;
+    }
+    const slot = pickVerifySlot({
+      ports: config.ports, capacity: capacity.capacity, usedSlots: usedVerifySlots(queue, id),
+    });
+    if (slot === null) {
+      const [start, end] = capacity.capacity.port_band;
+      const reason = `hết slot trong port_band ${start}-${end}`;
+      item.state = 'verify-queued';
+      item.verify = { state: 'queued', reason, at: stamp };
+      item.error = `verify chờ tài nguyên: ${reason}`;
+      saveTodos(home, queue);
+      log(`todo #${id} verify-queued: ${reason}`);
+      return null;
+    }
+    const outDir = outDirOf(home, id, new Date(now()));
+    const env = verifyEnv({
+      namespace: config.namespace, slot, ports: config.ports, todoId: id,
+      worktree: item.worktreePath, out: outDir,
+    });
+    item.verifySlot = slot;
+    item.verifyOut = outDir;
+    item.verify = { state: 'running', slot, startedAt: stamp };
+    item.error = null;
+    saveTodos(home, queue);
+    log(`todo #${id}: verify ${config.kind} · slot ${slot} · QA_PROJECT ${env.QA_PROJECT}`);
+    return { item, config, env, outDir };
+  });
+
+  if (!started) return { item: requireTodo(loadTodos(home), id), ran: false };
+  const worktree = started.item.worktreePath as string;
+  const plan: VerifyPlanResult = runVerifyPlan(started.config, {
+    cwd: worktree,
+    env: started.env,
+    runner: deps.runner,
+    // The console keeps the step lines; the full output goes to run.log.
+    log: (line) => {
+      if (line.startsWith('[verify]')) log(line);
+    },
+  });
+
+  let logPath: string | null = null;
+  try {
+    logPath = writeVerifyLog(started.outDir, plan.log);
+  } catch (e) {
+    log(`todo #${id}: không ghi được run.log: ${errorText(e)}`);
+  }
+
+  const stamp = new Date(now()).toISOString();
+  const finished = withLock(home, (): TodoItem => {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id);
+    item.verify = {
+      state: plan.state,
+      at: stamp,
+      ...(plan.reason ? { reason: plan.reason } : {}),
+      ...(logPath ? { log: logPath } : {}),
+      ...(item.verifySlot === undefined ? {} : { slot: item.verifySlot }),
+    };
+    if (plan.state === 'passed') {
+      const changes = worktreeChanges(item.worktreePath, deps.gitStatus);
+      if (changes.clean) {
+        item.state = 'done';
+        item.error = null;
+      } else {
+        item.state = 'blocked';
+        item.error = changes.error ?? `worktree còn ${changes.count} file chưa commit`;
+      }
+    } else {
+      item.state = 'blocked';
+      item.error = `verify ${plan.state}: ${plan.reason ?? 'không rõ lý do'}`;
+    }
+    // An empty QA_OUT only costs the evidence file; it never changes the verdict.
+    if (!started.outDir.trim()) {
+      item.error = [item.error, 'cảnh báo: QA_OUT rỗng, không ghi được evidence'].filter(Boolean).join(' · ');
+    }
+    saveTodos(home, queue);
+    return item;
+  });
+  log(`todo #${id}: verify ${plan.state}${plan.reason ? ` — ${plan.reason}` : ''}`);
+  return { item: finished, ran: true };
+}
+
 /** `--now`: dispatch one item and ignore the slot count. */
 export function dispatchNow(home: string, id: number, options: RunOptions = {}): TodoItem {
+  const log = options.log ?? (() => {});
   const release = acquireLock(home);
   try {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id);
-    if (item.state !== 'ready') {
+    // A `verify-queued` item that never got a worktree only waited for resources (R13c).
+    const waitingForCapacity = item.state === 'verify-queued' && !item.worktreePath;
+    if (item.state !== 'ready' && !waitingForCapacity) {
       throw new Error(`todo #${id} is ${item.state}; only a ready todo can be dispatched now (use retry for a failed one)`);
     }
-    // --now only bypasses the slot limit; it must not jump an unapproved dependency.
+    // --now only reorders the queue; it never jumps a dependency nor a ceiling.
     const waiting = item.after.filter((depId) => queue.items.find((i) => i.id === depId)?.state !== 'approved');
     if (waiting.length) {
-      throw new Error(`todo #${id} waits for ${waiting.map((n) => `#${n}`).join(', ')} to be approved; --now only bypasses the slot limit`);
+      throw new Error(`todo #${id} waits for ${waiting.map((n) => `#${n}`).join(', ')} to be approved; --now chỉ xét trước hàng đợi`);
+    }
+    const capacity = capacityContext(home, options, log);
+    const admission = admissionFor(capacity, queue, item);
+    if (!admission.ok) {
+      if (admission.reason === 'over-slot') {
+        throw new Error(`todo #${id}: ${admission.detail}; --now chỉ xét trước hàng đợi, vẫn tôn trọng maxParallel (nâng maxParallel nếu thật sự cần)`);
+      }
+      queueAsWaiting(home, queue, item, admission, log);
+      return item;
     }
     if (!resolveItemModel(item, queue)) {
       item.state = 'failed';
@@ -1433,6 +2003,7 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
       throw new Error(`todo #${id}: ${MISSING_MODEL_ERROR}`);
     }
     dispatchItem(queue, item, makeContext(home, options));
+    log(`dispatched #${id} via --now`);
     return item;
   } finally {
     release();
@@ -1808,6 +2379,7 @@ export const DEFAULT_WAIT_INTERVAL_MS = 15_000;
  */
 export function reconcileQueue(home: string, options: RunOptions = {}): RunReport | null {
   if (!fs.existsSync(todosPath(home))) return null;
+  const log = options.log ?? (() => {});
   let release: () => void;
   try {
     release = acquireLock(home);
@@ -1821,7 +2393,12 @@ export function reconcileQueue(home: string, options: RunOptions = {}): RunRepor
     const report: RunReport = {
       maxParallel: queue.maxParallel, active: 0, completed: [], interrupted: [], blocked: [], dispatched: [],
     };
-    reconcileRunning(queue, options.cmd ?? orcaCommand(), options.run ?? execOrca, report, (options.now ?? Date.now)());
+    const finish = finishContext(home, options, log);
+    clearStaleVerifyMarkers(home, queue, finish.verifyOf, (options.now ?? Date.now)(), log);
+    reconcileRunning(
+      queue, options.cmd ?? orcaCommand(), options.run ?? execOrca,
+      report, (options.now ?? Date.now)(), finish,
+    );
     blockDependents(queue, report);
     report.active = countActive(queue.items);
     // A waiter checks every few seconds; rewrite the queue only when a state actually moved.
@@ -2071,9 +2648,17 @@ function assertSendable(item: TodoItem): void {
   throw new Error(`todo #${item.id} is ${item.state}; only a done todo, or a failed one with a worktree, can take more work`);
 }
 
+/** A new attempt is unverified work: the old conclusion must never make it `done` (R8). */
+function clearVerifyResult(item: TodoItem): void {
+  item.verify = undefined;
+  item.verifySlot = undefined;
+  item.verifyOut = undefined;
+}
+
 function recordSend(item: TodoItem, text: string, via: 'terminal' | 'launch', now: number): void {
   item.state = 'running';
   item.error = null;
+  clearVerifyResult(item);
   clearNeedsInput(item);
   item.followUps = [...(item.followUps ?? []), { at: new Date(now).toISOString(), text, via }];
 }
@@ -2089,11 +2674,25 @@ export function sendTodo(home: string, id: number, request: string, options: Run
   if (!text) throw new Error('the follow-up request is empty');
   const cmd = options.cmd ?? orcaCommand();
   const run = options.run ?? execOrca;
+  const log = options.log ?? (() => {});
   const now = (options.now ?? Date.now)();
   return withLock(home, () => {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id);
     assertSendable(item);
+
+    // Running an item again costs a slot like any other dispatch, so it passes the same gate.
+    const capacity = capacityContext(home, options, log);
+    const admission = admissionFor(capacity, queue, item);
+    if (!admission.ok) {
+      // A follow-up has nowhere to wait: parking the todo would swallow the text the caller just
+      // typed, and `assertSendable` would refuse the re-send until a full verify ran. Refuse it and
+      // leave the todo exactly as it was.
+      const remedy = admission.reason === 'over-slot'
+        ? 'chờ một slot trống rồi gửi lại (hoặc nâng maxParallel)'
+        : 'chờ tài nguyên cpu/đĩa rồi gửi lại';
+      throw new Error(`todo #${id}: ${admission.detail}; ${remedy} — request không được xếp hàng`);
+    }
 
     // Only a terminal that proves it runs this todo's agent may be typed into; a plain shell never is.
     const own = ownAgentTerminals(item, cmd, run);
@@ -2612,12 +3211,25 @@ function failReview(home: string, id: number, raw: unknown, log: (line: string) 
   throw new Error(`todo #${id}: review blocked — ${message}`);
 }
 
-function assertReviewable(item: TodoItem): void {
+/**
+ * Verify runs before review (R12): a project that declares `verify:` must have a passed run, so a
+ * reviewer never argues about behaviour nothing has exercised yet.
+ */
+function assertReviewable(item: TodoItem, verify: VerifyConfig | null): void {
   if (item.state === 'running' || item.state === 'dispatching') {
     throw new Error(`todo #${item.id} is ${item.state}; review starts after the worker ends (done)`);
   }
+  if (item.state === 'work-done' || (item.state === 'verify-queued' && item.worktreePath)) {
+    throw new Error(`todo #${item.id} is ${item.state}; chạy verify trước: intec todo verify ${item.id}`);
+  }
+  if (item.state === 'verify-queued') {
+    throw new Error(`todo #${item.id} is verify-queued: chưa được giao việc, chờ slot rồi chạy intec todo run`);
+  }
   if (item.state !== 'done' && item.state !== 'approved') {
     throw new Error(`todo #${item.id} is ${item.state}; only a done todo can be reviewed`);
+  }
+  if (verify && item.verify?.state !== 'passed') {
+    throw new Error(`todo #${item.id} chưa qua verify (verify.state=${item.verify?.state ?? 'chưa chạy'}); chạy intec todo verify ${item.id} trước khi review`);
   }
 }
 
@@ -2673,7 +3285,7 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
   try {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id);
-    assertReviewable(item);
+    assertReviewable(item, verifyConfigOf(registryFor(home, log).registry, item));
     const config = resolveReview(item, queue);
     // The queue is read on every start, so an edited ceiling applies to the next review run.
     turn.timeoutMs = resolveReviewTimeoutMs(item, queue, options.reviewTimeoutMs);
@@ -2791,6 +3403,16 @@ export function todoShowLines(item: TodoItem, queue?: Pick<TodoQueue, 'defaults'
     `#${item.id}  ${item.name}  ${item.state}${branch}`,
     `     worktree ${item.worktreePath ?? '-'}`,
   ];
+  if (item.verify) {
+    const slot = item.verifySlot === undefined ? '' : `  slot ${item.verifySlot}`;
+    const why = item.verify.reason ? `  — ${shorten(item.verify.reason, 120)}` : '';
+    lines.push(`     verify  ${item.verify.state}${slot}${why}`);
+    if (item.verify.log) lines.push(`        log ${item.verify.log}`);
+    if (item.verifyOut) {
+      const verdict = path.join(item.verifyOut, 'verdict.md');
+      if (fs.existsSync(verdict)) lines.push(`        verdict ${verdict}`);
+    }
+  }
   if (item.notifyThread) lines.push(notifyShowLine(item, queue));
   const review = item.review;
   if (!review) {
