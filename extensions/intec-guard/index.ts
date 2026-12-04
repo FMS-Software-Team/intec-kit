@@ -47,6 +47,8 @@ export interface GuardRun {
 
 export const MAX_REMINDERS = 2;
 export const NEGATIVE_CACHE_MS = 5000;
+/** How long a "no reviewer marker yet" answer is trusted before the branch is read again. */
+export const MARKER_REREAD_MS = 2000;
 /** Tools whose `path`-like argument must stay inside the worktree. */
 export const PATH_TOOLS: Record<string, string> = {
   write: 'path',
@@ -212,11 +214,11 @@ export function loadRunForCwd(home: string, cwd: string, hint: RunHint = {}): Ru
     allowedRoots(run.workspace).some((root) => isInside(root, here)));
   if (candidates.length === 0) return null;
 
-  if (hint.sessionId) {
-    const own = candidates.filter(({ run }) => run.sessionId === hint.sessionId);
-    if (own.length === 1) return own[0];
-    if (own.length > 1) return null;
-  }
+  const matchedSession = hint.sessionId
+    ? candidates.filter(({ run }) => run.sessionId === hint.sessionId)
+    : [];
+  if (matchedSession.length === 1) return matchedSession[0];
+  if (matchedSession.length > 1) return null;
 
   const byTodo = hint.todoId === undefined || hint.todoId === null
     ? candidates
@@ -236,10 +238,19 @@ export function loadRunForCwd(home: string, cwd: string, hint: RunHint = {}): Ru
     return workers.length === 1 ? workers[0] : null;
   }
 
-  // No marker: only a single worker record identifies the session. An unbound reviewer claim is
-  // never enough, because an unidentified worker must not be locked into the reviewer role.
+  // An unknown session beside a reviewer record cannot be trusted as the worker: the reviewer's
+  // marker may not have reached the branch yet, so falling back would enforce the worker model.
+  if (hint.sessionId && byTodo.some(({ run }) => run.role === 'reviewer')) return null;
+  // No reviewer in this workspace: a single worker record is unambiguous (legacy behaviour).
   const workers = byTodo.filter(({ run }) => run.role !== 'reviewer');
   return workers.length === 1 ? workers[0] : null;
+}
+
+/** True when some runs record claims this cwd, so a miss means "unknown role", not "outside a todo". */
+export function cwdBelongsToARun(home: string, cwd: string): boolean {
+  const here = realPath(cwd);
+  return readRuns(home).some(({ run }) =>
+    allowedRoots(run.workspace).some((root) => isInside(root, here)));
 }
 
 /** `[intec role=reviewer todo=<id> attempt=<n>]` in the prompt is the reviewer's own declaration. */
@@ -296,7 +307,8 @@ export function addViolation(file: string, violation: { tool: string; path: stri
   patchRun(file, { violations: next });
 }
 
-export function reportSchema(): Record<string, unknown> {  return {
+export function reportSchema(): Record<string, unknown> {
+  return {
     type: 'object',
     additionalProperties: false,
     required: ['status', 'summary', 'doneMeans'],
@@ -436,16 +448,27 @@ export default function intecGuard(pi: PiLike): void {
   // The reviewer's own prompt names its todo and attempt; reading it beats guessing from records.
   let marker: { todoId: number; attempt: number | null } | null = null;
   let markerSession: string | null | undefined;
+  let markerReadAt = 0;
+  let unknownRoleLogged: string | null = null;
 
   function sessionIdOf(ctx: any): string | null {
     const id = typeof ctx?.sessionManager?.getSessionId === 'function' ? ctx.sessionManager.getSessionId() : null;
     return typeof id === 'string' && id ? id : null;
   }
 
-  function roleMarker(ctx: any): { todoId: number; attempt: number | null } | null {
+  function roleMarker(ctx: any, fresh = false): { todoId: number; attempt: number | null } | null {
     const sessionId = sessionIdOf(ctx);
-    if (markerSession === sessionId) return marker;
-    markerSession = sessionId;
+    if (markerSession !== sessionId) {
+      markerSession = sessionId;
+      marker = null;
+      markerReadAt = 0;
+    }
+    // A found marker never disappears; a miss is not final, because the prompt that carries it
+    // may arrive after `session_start`. Re-read at most once per turn or every couple of seconds.
+    if (marker) return marker;
+    const nowMs = Date.now();
+    if (!fresh && nowMs - markerReadAt < MARKER_REREAD_MS) return marker;
+    markerReadAt = nowMs;
     marker = null;
     try {
       const entries = typeof ctx?.sessionManager?.getBranch === 'function' ? ctx.sessionManager.getBranch() : null;
@@ -486,26 +509,38 @@ export default function intecGuard(pi: PiLike): void {
       negativeMtime = -1;
       markerSession = undefined;
       marker = null;
+      markerReadAt = 0;
+      unknownRoleLogged = null;
     }
+    const sessionId = ctx ? sessionIdOf(ctx) : null;
     if (cached && fs.existsSync(cached.file)) {
-      return { file: cached.file, run: JSON.parse(fs.readFileSync(cached.file, 'utf-8')) as GuardRun };
+      const reread = JSON.parse(fs.readFileSync(cached.file, 'utf-8')) as GuardRun;
+      // A cached record bound to another session was a guess made before the role was known.
+      if (!sessionId || !reread.sessionId || reread.sessionId === sessionId) {
+        cached = { file: cached.file, run: reread };
+        return cached;
+      }
+      cached = null;
     }
     const now = Date.now();
     const dir = runsDir(home);
     const mtime = runsMtime(dir);
     if (!fresh && now < negativeUntil && mtime === negativeMtime) return null;
-    const sessionId = ctx ? sessionIdOf(ctx) : null;
-    const role = ctx && roleMarker(ctx) ? 'reviewer' : null;
-    const markerFor = ctx ? roleMarker(ctx) : null;
+    const markerFor = ctx ? roleMarker(ctx, fresh) : null;
     cached = loadRunForCwd(home, cwd, {
       sessionId,
-      role,
+      role: markerFor ? 'reviewer' : null,
       todoId: markerFor?.todoId ?? null,
       attempt: markerFor?.attempt ?? null,
     });
     if (!cached) {
       negativeUntil = now + NEGATIVE_CACHE_MS;
       negativeMtime = mtime;
+      // Say it once per session: a record exists here, but this session cannot be matched to it.
+      if (ctx && unknownRoleLogged !== sessionId && cwdBelongsToARun(home, cwd)) {
+        unknownRoleLogged = sessionId;
+        process.stderr.write(`intec-guard: session ${sessionId ?? '(no id)'} không khớp record nào trong ${dir} — no-op\n`);
+      }
       return null;
     }
     negativeUntil = 0;

@@ -382,21 +382,6 @@ export function warnLegacyModelFields(
   log(`todo #${item.id}: bỏ qua ${fields.join(', ')} (legacy) — model/effort đọc từ projects.yaml (runner:/review:) và defaults lúc chạy`);
 }
 
-/** Kept for callers that only need the trace; resolution reads config, never the item. */
-export function resolveItemModel(
-  item: Pick<TodoItem, 'model'>,
-  queue: Pick<TodoQueue, 'defaults'>,
-): string | null {
-  return normalizeOptional(item.model) ?? normalizeOptional(queue.defaults?.model);
-}
-
-export function resolveItemEffort(
-  item: Pick<TodoItem, 'effort'>,
-  queue: Pick<TodoQueue, 'defaults'>,
-): string | null {
-  return normalizeOptional(item.effort) ?? normalizeOptional(queue.defaults?.effort);
-}
-
 /** The effective review settings of one todo after project → defaults → runner → hardcoded fallbacks. */
 export interface ResolvedReview {
   enabled: boolean;
@@ -2223,6 +2208,44 @@ export function reconcileReviewChildren(
 }
 
 /**
+ * A `done` todo with review enabled must end in `agreed` or `blocked`. When the review cannot even
+ * start (no worktree, no model), it is marked `blocked` here — inside the pass lock, before
+ * notifications are computed — so the chat gets one message instead of the todo sitting silent.
+ */
+function blockUnstartableReviews(
+  home: string,
+  queue: TodoQueue,
+  now: number,
+  log: (line: string) => void,
+): number[] {
+  const registry = registryFor(home, log).registry;
+  const blocked: number[] = [];
+  for (const item of queue.items) {
+    if (item.state !== 'done' || item.review) continue;
+    const config = resolveReview(item, queue, registry);
+    if (!config.enabled) continue;
+    let reason: string | null = null;
+    if (!normalizeOptional(item.worktreePath)) {
+      reason = 'không có worktree để review; worker chưa tạo worktree';
+    } else if (!config.model) {
+      reason = missingModelError(item.projects[0], REVIEW_MODEL_KEYS);
+    }
+    if (reason === null) continue;
+    item.review = {
+      state: 'blocked',
+      round: 0,
+      attempt: 1,
+      messages: [],
+      error: shorten(reason, REVIEW_ERROR_MAX),
+      startedAt: new Date(now).toISOString(),
+    };
+    blocked.push(item.id);
+    log(`todo #${item.id}: review blocked — ${item.review.error}`);
+  }
+  return blocked;
+}
+
+/**
  * One pass: reconcile running items with `orca agent list`, free their slots, then
  * dispatch eligible items in id order until `maxParallel` is reached. Afterwards the project's
  * own verify commands run for every `work-done` todo whose capacity gate allows it, and only then
@@ -2251,6 +2274,9 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
     // A child that died leaves a `queued`/`running` claim behind; settle it before notifications.
     const lost = reconcileReviewChildren(queue, now, log, options.pidAlive ?? pidAlive);
     for (const id of lost) if (!report.blocked.includes(id)) report.blocked.push(id);
+    // A review that cannot start is blocked now, so its one report leaves in this same pass.
+    const unstartable = blockUnstartableReviews(home, queue, now, log);
+    for (const id of unstartable) if (!report.blocked.includes(id)) report.blocked.push(id);
     blockDependents(queue, report);
     saveTodos(home, queue);
     fillSlots(home, queue, options, report, log);
@@ -3837,7 +3863,7 @@ function claimReviewAttempt(
   id: number,
   requested: number | undefined,
   now: number,
-): { item: TodoItem; attempt: number } | null {
+): { item: TodoItem; attempt: number; reuse: boolean } | null {
   return withLock(home, () => {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id);
@@ -3849,6 +3875,11 @@ function claimReviewAttempt(
     }
     const attempt = requested ?? (previous?.attempt ?? 0) + 1;
     const review: TodoReview = previous ?? blankReview();
+    // A reviewer stranded by a blocked (or agreed) attempt is never reused: the new attempt gets a
+    // clean session instead of typing into a terminal nobody listens to. Its handle is kept so it
+    // can still be excluded from the worker's terminal candidates. A `running` attempt was
+    // interrupted, not concluded, so its open conversation may be continued.
+    const reuse = previous === undefined || !isTerminalReview(previous);
     review.attempt = attempt;
     review.round = 0;
     review.startedAt = new Date(now).toISOString();
@@ -3863,7 +3894,7 @@ function claimReviewAttempt(
     item.notifyAttempts = undefined;
     item.notifyError = undefined;
     saveTodos(home, queue);
-    return { item, attempt };
+    return { item, attempt, reuse };
   });
 }
 
@@ -3955,7 +3986,7 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
     try {
       if (!claimed.item.worktreePath) throw new Error('no worktree to review; the worker never created one');
       if (!config.model) throw new Error(missingModelError(claimed.item.projects[0], REVIEW_MODEL_KEYS));
-      return runReview(home, claimed.item, config, turn, cmd, run, now, claimed.attempt);
+      return runReview(home, claimed.item, config, turn, cmd, run, now, claimed.attempt, claimed.reuse);
     } catch (e) {
       failReview(home, id, e, log, claimed.attempt);
     }
@@ -3995,6 +4026,7 @@ function runReview(
   run: OrcaRun,
   now: () => number,
   attempt: number,
+  reuseAllowed: boolean,
 ): TodoItem {
   const at = (): string => new Date(now()).toISOString();
   const previous = item.review;
@@ -4003,7 +4035,7 @@ function runReview(
   const storedSession = item.reviewOrcaSessionId ?? null;
   // A reviewer still open in the worktree keeps its conversation; pi launches return no session id,
   // so the terminal handle alone decides whether the old reviewer is still there.
-  const reuse = Boolean(storedReviewer && handles.includes(storedReviewer));
+  const reuse = reuseAllowed && Boolean(storedReviewer && handles.includes(storedReviewer));
   // The reviewer's terminal never counts as a candidate for the worker, reused or not.
   const mainTerminal = partyTerminal(item, storedReviewer, cmd, run, 'worker (main)');
   patchReview(home, item.id, { state: 'running', round: 1, error: null, mainTerminal, attempt });

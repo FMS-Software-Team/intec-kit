@@ -522,6 +522,62 @@ describe('worker and reviewer roles', () => {
     }
   });
 
+  it('takes the reviewer role when its marker arrives after session_start', async () => {
+    await workerRecord();
+    finishWorker();
+    claimReviewer();
+    const switched: unknown[] = [];
+    const guard = fakePi({ setModel: async (model) => { switched.push(model); return true; } });
+    intecGuard(guard.pi);
+
+    // At session_start the branch has no marker yet; the guard must not fall back to the worker.
+    const beforeMarker = {
+      ...reviewerCtx(),
+      sessionManager: { getSessionId: () => 'pi-rev-1', getBranch: () => [] },
+    };
+    expect(await guard.emit('session_start', {}, beforeMarker)).toBeUndefined();
+    expect(switched).toEqual([]);
+
+    // The prompt (and its marker) is in the branch from the first turn on.
+    expect(await guard.emit('before_agent_start', {}, reviewerCtx())).toBeUndefined();
+    expect(switched).toEqual([]);
+    const blocked = (await guard.emit('tool_call', {
+      toolName: 'edit',
+      input: { path: path.join(worktree, 'src', 'ok.ts'), oldText: 'a', newText: 'b' },
+    }, reviewerCtx())) as { block?: boolean; reason?: string };
+    expect(blocked?.block).toBe(true);
+    expect(blocked?.reason).toMatch(/read-only/);
+    // The reviewer record is now bound to its own session, and the worker record is untouched.
+    const reviewer = JSON.parse(fs.readFileSync(reviewRunPath(home, 4, 2), 'utf-8')) as { sessionId: string };
+    expect(reviewer.sessionId).toBe('pi-rev-1');
+    expect(readRun(home, 4)?.sessionId).toBe('pi-session-1');
+  });
+
+  it('stays inert for a session it cannot match, even beside a reviewer claim', async () => {
+    await workerRecord();
+    finishWorker();
+    claimReviewer();
+    const switched: unknown[] = [];
+    const guard = fakePi({ setModel: async (model) => { switched.push(model); return true; } });
+    intecGuard(guard.pi);
+    const stranger = {
+      ...ctx(),
+      model: { provider: 'litellm', id: 'unknown-model' },
+      modelRegistry: { getAvailable: () => [{ provider: 'litellm', id: 'worker-a' }] },
+      sessionManager: { getSessionId: () => 'pi-stranger', getBranch: () => [] },
+    };
+    // Unknown role: no model switch (neither to the worker's A nor the reviewer's B).
+    await guard.emit('before_agent_start', {}, stranger);
+    expect(switched).toEqual([]);
+    expect(await guard.emit('tool_call', {
+      toolName: 'write',
+      input: { path: path.join(outside, 'leak.txt'), content: 'x' },
+    }, stranger)).toBeUndefined();
+    // And no end-of-run report is demanded from a session the guard does not own.
+    expect(await guard.emit('agent_before_settle', { entries: [] }, stranger)).toBeUndefined();
+    expect(loadRunForCwd(home, worktree, { sessionId: 'pi-stranger', role: null, todoId: null, attempt: null })).toBeNull();
+  });
+
   it('publishes a reviewer session into the reviewer file, never the worker file', async () => {
     await workerRecord();
     finishWorker();

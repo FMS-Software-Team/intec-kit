@@ -2472,6 +2472,27 @@ describe('review conversation', () => {
     expect(item.review?.mainTerminal).toBe('term-main');
   });
 
+  it('never reuses the terminal of a blocked attempt for the next attempt', () => {
+    const orca = reviewOrca({
+      storedReviewer: true,
+      replies: { 'term-rev': [verdict(true)], 'term-main': [answer()] },
+    });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      reviewOrcaSessionId: 's-old',
+      review: {
+        state: 'blocked', round: 2, attempt: 1, messages: [], reviewerTerminal: 'term-rev',
+      },
+    })]);
+    const item = review(1, { run: orca.run });
+    // No `--attempt`, so this opens attempt 2: a fresh reviewer is launched instead of typing into
+    // the terminal the blocked attempt left behind.
+    expect(orca.launches).toHaveLength(1);
+    expect(orca.launches[0][orca.launches[0].indexOf('--prompt') + 1]).toContain('attempt=2');
+    expect(item.review?.attempt).toBe(2);
+    expect(item.review?.state).toBe('agreed');
+  });
+
   it('launches a new reviewer when the stored reviewer terminal is gone', () => {
     const orca = reviewOrca({ replies: { 'term-rev': [verdict(true)], 'term-main': [answer()] } });
     seedReview([finished({
@@ -2900,6 +2921,60 @@ describe('review lifecycle', () => {
     expect(item.review?.state).toBe('idle');
     expect(sent).toEqual([]);
     expect(logs.join('\n')).toContain('review bỏ qua');
+  });
+
+  it('blocks a done todo whose review cannot start (no worktree) and reports it once', () => {
+    seed([done({ worktreePath: null, notifyThread: 'thread-1' })]);
+    const sent: { thread: string; text: string; sendId: string }[] = [];
+    const spawned: unknown[] = [];
+    const report = runQueue(home, {
+      run: idleOrca,
+      cmd: 'orca-ide',
+      log: (line) => logs.push(line),
+      notify: (thread, text, sendId) => {
+        sent.push({ thread, text, sendId });
+        return { ok: true };
+      },
+      spawnReview: (job) => {
+        spawned.push(job);
+        return { pid: 5150 };
+      },
+      pidAlive: () => true,
+    });
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.attempt).toBe(1);
+    expect(item.review?.error).toContain('worktree');
+    expect(spawned).toEqual([]);
+    expect(report.blocked).toContain(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toContain('#1 review blocked · be');
+    expect(sent[0].sendId).toBe('intec-todo-1-review-blocked-a1');
+    expect(item.notified).toEqual(['review-blocked#1']);
+  });
+
+  it('blocks a done todo whose review has no model anywhere', () => {
+    seed([done({ notifyThread: 'thread-1' })], 2, {
+      agent: 'pi', model: null, effort: null, review: { enabled: true },
+    });
+    const sent: { text: string }[] = [];
+    runQueue(home, {
+      run: idleOrca,
+      cmd: 'orca-ide',
+      log: (line) => logs.push(line),
+      notify: (thread, text, sendId) => {
+        sent.push({ text });
+        return { ok: true };
+      },
+      spawnReview: () => ({ pid: 5151 }),
+      pidAlive: () => true,
+    });
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.error).toContain(MISSING_MODEL_ERROR);
+    expect(item.review?.error).toContain('review.model');
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toContain('review blocked');
   });
 
   it('does not reopen a concluded attempt when a late child arrives', () => {
