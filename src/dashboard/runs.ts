@@ -308,6 +308,9 @@ export function resetWorkerRun(home: string, todoId: number, now = Date.now()): 
     phase: 'working',
     report: null,
     reportMissing: false,
+    // A follow-up is fresh activity: without it the old conclusion's timestamp would make the
+    // run look hung before the agent wrote anything new.
+    lastActivity: { type: 'state', label: 'nhận yêu cầu tiếp nối', at: new Date(now).toISOString() },
     updatedAt: new Date(now).toISOString(),
   };
   const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`;

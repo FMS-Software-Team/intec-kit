@@ -549,23 +549,25 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
   );
 }
 
-function reviewTone(state: TodoReview['state']): 'accent' | 'danger' | 'progress' {
+function reviewTone(state: TodoReview['state']): 'accent' | 'danger' | 'progress' | 'neutral' {
   if (state === 'agreed') return 'accent';
   if (state === 'blocked') return 'danger';
-  return 'progress';
+  // `idle` is a review that is not happening: a settled todo, or one that never ran.
+  if (state === 'queued' || state === 'running') return 'progress';
+  return 'neutral';
 }
 
-function reviewLabel(state: TodoReview['state']): string {
+function reviewLabel(state: TodoReview['state'], attempt: number): string {
   if (state === 'agreed') return 'Đã thống nhất';
   if (state === 'blocked') return 'Dừng, cần người xem';
   if (state === 'running') return 'Đang trao đổi';
   if (state === 'queued') return 'Chờ review';
-  return 'Chưa chạy';
+  return attempt > 0 ? 'Đã đóng' : 'Chưa chạy';
 }
 
 function ReviewBlock({ review, reviewRun }: { review: TodoReview; reviewRun?: RunState | null }) {
   const tone = reviewTone(review.state);
-  const label = reviewLabel(review.state);
+  const label = reviewLabel(review.state, review.attempt);
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2 text-xs">
