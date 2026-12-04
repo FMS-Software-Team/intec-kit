@@ -2044,7 +2044,8 @@ export function maxParallelReviews(queue: Pick<TodoQueue, 'defaults'>): number {
 }
 
 function reviewsInFlight(queue: Pick<TodoQueue, 'items'>): number {
-  return queue.items.filter((item) => item.review
+  return queue.items.filter((item) => item.state === 'done'
+    && item.review
     && (item.review.state === 'queued' || item.review.state === 'running')).length;
 }
 
@@ -2195,14 +2196,59 @@ function reviewLogTail(logPath: string | undefined): string {
 }
 
 /**
+ * Whether a live `intec todo review` still holds this todo's review lock. The lock file names the
+ * holder pid and exists for the whole run, so it is the only proof that a `running` record with no
+ * pid still has a child behind it.
+ */
+function reviewLockAlive(home: string, id: number, alive: (pid: number) => boolean): boolean {
+  try {
+    const pid = Number(fs.readFileSync(reviewLockPath(home, id), 'utf-8').trim());
+    return Number.isInteger(pid) && pid > 0 && alive(pid);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Why a claimed review can no longer finish, or null while it still has a live child. A `running`
+ * record without a pid has no child to wait for: its review lock is the only proof of life, and a
+ * manual `intec todo review` holds that lock for the whole run.
+ */
+function reviewLossReason(
+  home: string,
+  item: TodoItem,
+  review: TodoReview,
+  now: number,
+  alive: (pid: number) => boolean,
+): string | null {
+  if (typeof review.pid === 'number') {
+    return alive(review.pid) ? null : `tiến trình review (pid ${review.pid}) đã dừng trước khi kết luận`;
+  }
+  if (review.state === 'queued') {
+    const startedAt = Date.parse(review.startedAt ?? '');
+    return !Number.isFinite(startedAt) || now - startedAt > REVIEW_QUEUED_TIMEOUT_MS
+      ? 'review đã xếp hàng nhưng không có tiến trình nào nhận'
+      : null;
+  }
+  // A record left by an older version (or a child that died before writing its pid) would hold a
+  // review slot forever, so a lock nobody holds settles it as blocked.
+  if (item.state !== 'done') return null;
+  return reviewLockAlive(home, item.id, alive)
+    ? null
+    : 'review đang chạy nhưng không còn tiến trình giữ lock review (bản ghi cũ hoặc child dừng trước khi ghi pid)';
+}
+
+/**
  * A claimed review whose child died would stay `queued` forever, so every pass checks the pid:
- * a dead child, or a queued claim that never got one, ends at `blocked` with its log tail.
+ * a dead child, a queued claim that never got one, or a `running` record with no live lock ends at
+ * `blocked` with its log tail, which frees its review slot for the next todo.
  */
 export function reconcileReviewChildren(
   queue: TodoQueue,
   now: number,
   log: (line: string) => void,
   alive: (pid: number) => boolean = pidAlive,
+  home: string = os.homedir(),
 ): number[] {
   const blocked: number[] = [];
   for (const item of queue.items) {
@@ -2210,15 +2256,7 @@ export function reconcileReviewChildren(
     if (!review || (review.state !== 'queued' && review.state !== 'running')) continue;
     // A person already settled the todo; the next `reviewTodo` exits quietly instead.
     if (item.state === 'approved' || item.state === 'cancelled') continue;
-    let reason: string | null = null;
-    if (typeof review.pid === 'number') {
-      if (!alive(review.pid)) reason = `tiến trình review (pid ${review.pid}) đã dừng trước khi kết luận`;
-    } else if (review.state === 'queued') {
-      const startedAt = Date.parse(review.startedAt ?? '');
-      if (!Number.isFinite(startedAt) || now - startedAt > REVIEW_QUEUED_TIMEOUT_MS) {
-        reason = 'review đã xếp hàng nhưng không có tiến trình nào nhận';
-      }
-    }
+    const reason = reviewLossReason(home, item, review, now, alive);
     if (!reason) continue;
     const tail = reviewLogTail(review.logPath);
     review.state = 'blocked';
@@ -2295,7 +2333,7 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
       report, now, finish,
     );
     // A child that died leaves a `queued`/`running` claim behind; settle it before notifications.
-    const lost = reconcileReviewChildren(queue, now, log, options.pidAlive ?? pidAlive);
+    const lost = reconcileReviewChildren(queue, now, log, options.pidAlive ?? pidAlive, home);
     for (const id of lost) if (!report.blocked.includes(id)) report.blocked.push(id);
     // A review that cannot start is blocked now, so its one report leaves in this same pass.
     const unstartable = blockUnstartableReviews(home, queue, now, log);

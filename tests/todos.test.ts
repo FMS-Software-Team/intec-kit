@@ -10,8 +10,9 @@ import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
   findAgent, isEligible, isWithinWindow, listAgents, loadTodos, MISSING_MODEL_ERROR, notificationSendId,
   parseWorktreeCreate, pendingNotifications, resolveTimer, SEND_ID_PATTERN, todosPath,
-  reconcileQueue, retryLaunchId, retryTodo, runQueue, saveTodos, unblockTodo, resolveNotifyMaxAttempts,
-  resolveRunner, resolveReviewer, reviewsToStart, maxParallelReviews, reviewLogPath, warnLegacyModelFields,
+  reconcileQueue, reconcileReviewChildren, retryLaunchId, retryTodo, reviewsToStart, reviewLockPath,
+  runQueue, saveTodos, unblockTodo, resolveNotifyMaxAttempts,
+  resolveRunner, resolveReviewer, maxParallelReviews, reviewLogPath, warnLegacyModelFields,
   type ReviewSpawn,
   findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE,
   updateQueueSettings, waitForTodos, SEND_GRACE_MS, parseMailBlocks, buildReviewPrompt, resolveReview, resolveTurnTimeoutSeconds, reviewTodo, todoShowLines,
@@ -2964,7 +2965,7 @@ describe('review lifecycle', () => {
       run: idleOrca,
       cmd: 'orca-ide',
       log: (line) => logs.push(line),
-      notify: (thread, text, sendId) => {
+      notify: (_thread, text, _sendId) => {
         sent.push({ text });
         return { ok: true };
       },
@@ -3960,5 +3961,121 @@ describe('review progress, protocol reminders and resume context', () => {
     };
     reconcileQueue(home, { run: agentsOnly, cmd: 'orca-ide', now: () => sentAt + 30_000 });
     expect(stateOf(1)).toBe('running');
+  });
+});
+
+describe('review slots and stale claims', () => {
+  const wt = (id: number): string => worktreeFor(`job-${id}`);
+  const defaults = (maxParallel: number): TodoDefaults => ({
+    agent: 'pi', model: 'litellm/m', effort: null, review: { agent: 'pi', enabled: true, maxParallel },
+  });
+  /** A record left behind by an older version: `running`, no pid, attempt 0. */
+  const legacyReview = (): TodoItem['review'] => ({ state: 'running', round: 1, attempt: 0, messages: [] });
+  const idleOrca: OrcaRun = (_cmd, args) => {
+    if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+    if (args[0] === 'repo' && args[1] === 'list') {
+      return JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }] } });
+    }
+    if (args[0] === 'terminal' && args[1] === 'list') return JSON.stringify({ ok: true, result: { terminals: [] } });
+    throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+  };
+
+  it('never counts the review of a settled todo as in flight', () => {
+    seed([
+      baseItem(1, { state: 'approved', worktreePath: wt(1), review: legacyReview() }),
+      baseItem(2, { state: 'approved', worktreePath: wt(2), review: legacyReview() }),
+      baseItem(3, { state: 'cancelled', worktreePath: wt(3), review: legacyReview() }),
+      baseItem(4, { state: 'done', worktreePath: wt(4), branch: 'feat/job-4' }),
+      baseItem(5, { state: 'done', worktreePath: wt(5), branch: 'feat/job-5' }),
+    ], 2, defaults(2));
+    // Both slots are free, so the two done todos with review enabled may start.
+    expect(reviewsToStart(loadTodos(home))).toEqual([4, 5]);
+  });
+
+  it('starts reviews again when only settled todos still look busy', () => {
+    seed([
+      baseItem(1, { state: 'approved', worktreePath: wt(1), notifyThread: 'thread-1', review: legacyReview() }),
+      baseItem(2, { state: 'approved', worktreePath: wt(2), notifyThread: 'thread-2', review: legacyReview() }),
+      baseItem(3, { state: 'cancelled', worktreePath: wt(3), review: legacyReview() }),
+      baseItem(4, { state: 'done', worktreePath: wt(4), branch: 'feat/job-4' }),
+    ], 2, defaults(2));
+    const spawned: number[] = [];
+    runQueue(home, {
+      run: idleOrca,
+      cmd: 'orca-ide',
+      log: (line) => logs.push(line),
+      now: () => Date.parse('2026-12-04T00:00:00.000Z'),
+      spawnReview: (job) => {
+        spawned.push(job.id);
+        return { pid: 4242 };
+      },
+      pidAlive: () => true,
+    });
+    expect(spawned).toEqual([4]);
+    expect(loadTodos(home).items.find((i) => i.id === 4)?.review?.state).toBe('queued');
+  });
+
+  it('blocks a running review with no pid and no live lock, freeing its slot', () => {
+    seed([
+      baseItem(1, { state: 'done', worktreePath: wt(1), review: legacyReview() }),
+      baseItem(2, { state: 'done', worktreePath: wt(2), branch: 'feat/job-2' }),
+    ], 2, defaults(1));
+    const queue = loadTodos(home);
+    // The only slot is taken by the stale record, which is exactly the starvation this fixes.
+    expect(reviewsToStart(queue)).toEqual([]);
+    const blocked = reconcileReviewChildren(
+      queue,
+      Date.parse('2026-12-04T00:00:00.000Z'),
+      (line) => logs.push(line),
+      () => true,
+      home,
+    );
+    expect(blocked).toEqual([1]);
+    expect(queue.items[0].review?.state).toBe('blocked');
+    expect(queue.items[0].review?.error).toContain('không còn tiến trình giữ lock review');
+    expect(queue.items[0].review?.pid).toBeUndefined();
+    // The freed slot is offered to the todo that is really waiting for one.
+    expect(reviewsToStart(queue)).toEqual([2]);
+    expect(logs.join('\n')).toContain('review blocked');
+  });
+
+  it('keeps a manual running review while its lock holder is alive', () => {
+    seed([
+      baseItem(1, { state: 'done', worktreePath: wt(1), review: legacyReview() }),
+    ], 2, defaults(2));
+    const lock = reviewLockPath(home, 1);
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.writeFileSync(lock, '4242\n');
+    const queue = loadTodos(home);
+    // A manual `intec todo review` holds this lock for the whole run, so the record must survive.
+    const blocked = reconcileReviewChildren(
+      queue,
+      Date.parse('2026-12-04T00:00:00.000Z'),
+      (line) => logs.push(line),
+      (pid) => pid === 4242,
+      home,
+    );
+    expect(blocked).toEqual([]);
+    expect(queue.items[0].review?.state).toBe('running');
+    expect(queue.items[0].review?.error).toBeUndefined();
+  });
+
+  it('blocks a running review whose lock names a dead process', () => {
+    seed([
+      baseItem(1, { state: 'done', worktreePath: wt(1), review: legacyReview() }),
+    ], 2, defaults(2));
+    const lock = reviewLockPath(home, 1);
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.writeFileSync(lock, '999999\n');
+    const queue = loadTodos(home);
+    const blocked = reconcileReviewChildren(
+      queue,
+      Date.parse('2026-12-04T00:00:00.000Z'),
+      (line) => logs.push(line),
+      () => false,
+      home,
+    );
+    expect(blocked).toEqual([1]);
+    expect(queue.items[0].review?.state).toBe('blocked');
   });
 });
