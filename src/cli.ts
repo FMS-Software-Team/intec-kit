@@ -25,7 +25,7 @@ commands:
   project remove <name> drop a project from the registry
   project resolve <a,b> map projects to absolute cwd + Orca repo id (--json)
   todo add              queue a settled brief (--brief-file <f>|- --project a[,b] [--after 1,2]
-                        [--notify-thread <chat-thread-id>] [--review] [--now])
+                        [--notify-thread <chat-thread-id>] [--review] [--verify] [--now])
   todo list             queued work (--json, --all)
   todo show <id>        one todo as a tree: state, branch, worktree and its review mail
   todo review <id>      run the two-session review now: one reviewer beside the worker in the
@@ -33,7 +33,14 @@ commands:
   todo ask              running agents waiting for you, with their question (--json)
   todo reply <id>       answer a waiting agent in its terminal (--text-file <f>|-)
   todo send <id>        hand more work to a done/failed worker and run it again (--text-file <f>|-)
-  todo run              one pass: fill free slots by dispatching queued work via Orca
+  todo run              one pass: fill free slots by dispatching queued work via Orca, then run
+                        each finished todo's declared verify commands
+  todo verify <id>      run the project's up/health/seed/test/down in the worker's worktree and
+                        record verify.state (passed/failed/blocked/queued); --dry-run prints the
+                        plan without running anything
+  todo stack list       QA stacks (label intec.qa=1) and containers that look like forgotten
+                        stacks; read only
+  todo stack reap       dry run: print the stacks the reaper would remove (--apply removes them)
   todo notify-test      check the notify setup without sending: --thread <id> runs
                         openmausbot send --dry-run and prints the CLI and send id
   todo retry|cancel|approve|unblock <id>   move one todo to another state
@@ -68,7 +75,10 @@ options:
   --review-timeout <giây>  todo review: ceiling of one review turn in seconds (60-7200, default 1800
                         or defaults.review.turnTimeoutSeconds)
   --thread <id>         todo notify-test: chat thread id to dry-run against
-  --now                 todo add: dispatch immediately, ignoring maxParallel
+  --now                 todo add: xét trước hàng đợi (vẫn tôn trọng maxParallel và capacity)
+  --verify              todo add: chạy verify của dự án sau khi worker xong (chỉ ghi chú khi
+                        dự án chưa khai verify: trong projects.yaml)
+  --apply               todo stack reap: xoá thật các container có nhãn intec.qa=1
   --all                 todo list: include approved and cancelled
   --timeout <s>         todo wait: give up after this many seconds (default: no limit)
   --interval <s>        todo wait: seconds between checks (default 15)

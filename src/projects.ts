@@ -3,16 +3,21 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
+import { parseCapacity, parseVerifyConfig, type Capacity, type VerifyConfig } from './verify.js';
 
 export interface ProjectEntry {
   name: string;
   cwd: string;
   role: string;
+  /** How this project proves a change works; absent means the verify step is skipped entirely. */
+  verify?: VerifyConfig;
 }
 
 export interface ProjectRegistry {
   version: 1;
   sessions: ProjectEntry[];
+  /** Machine-wide test-stack budget; absent means the documented defaults. */
+  capacity?: Capacity;
 }
 
 export interface OrcaRepo {
@@ -54,17 +59,53 @@ export function loadRegistry(home: string): ProjectRegistry | null {
     if (typeof e.cwd !== 'string' || !e.cwd) throw new Error(`${where}.cwd is required`);
     if (seen.has(e.name)) throw new Error(`${where}: duplicate name "${e.name}"`);
     seen.add(e.name);
-    return { name: e.name, cwd: e.cwd, role: typeof e.role === 'string' && e.role ? e.role : 'dev' };
+    const entry: ProjectEntry = { name: e.name, cwd: e.cwd, role: typeof e.role === 'string' && e.role ? e.role : 'dev' };
+    if (e.verify !== undefined && e.verify !== null) {
+      entry.verify = parseVerifyConfig(e.verify, `${where}.verify`, e.name);
+    }
+    return entry;
   });
-  return { version: 1, sessions };
+  return { version: 1, sessions, capacity: parseCapacity(o.capacity, `${file}: capacity`) };
 }
 
-/** Writes one flow mapping per entry, matching the hand-written style. */
+/**
+ * Writes the registry back without losing anything the reader does not own: `capacity:` and every
+ * session's `verify:` block (plus any other key a person added) survive `project add`/`remove`.
+ * Only the keys `name`, `cwd` and `role` are rewritten.
+ */
 export function saveRegistry(home: string, reg: ProjectRegistry): string {
   const file = registryPath(home);
-  const doc = new YAML.Document({ version: reg.version, sessions: [] as unknown[] });
-  const seq = doc.get('sessions') as YAML.YAMLSeq;
-  for (const e of reg.sessions) seq.add(doc.createNode({ name: e.name, cwd: e.cwd, role: e.role }, { flow: true }));
+  let doc: YAML.Document;
+  if (fs.existsSync(file)) {
+    doc = YAML.parseDocument(fs.readFileSync(file, 'utf-8'));
+    if (doc.errors.length) throw new Error(`${file}: ${doc.errors[0].message}`);
+  } else {
+    doc = new YAML.Document();
+  }
+  // An empty file has no document body; rebuild one rather than casting a node into it.
+  if (!doc.contents) doc = new YAML.Document({ version: reg.version });
+  doc.set('version', reg.version);
+  const previous = new Map<string, YAML.YAMLMap>();
+  const current = doc.get('sessions');
+  if (YAML.isSeq(current)) {
+    for (const node of current.items) {
+      if (!YAML.isMap(node)) continue;
+      const name = node.get('name');
+      if (typeof name === 'string') previous.set(name, node);
+    }
+  }
+  const sessions = doc.createNode([]) as YAML.YAMLSeq;
+  for (const entry of reg.sessions) {
+    const node = previous.get(entry.name);
+    if (node) {
+      node.set('cwd', entry.cwd);
+      node.set('role', entry.role);
+      sessions.add(node);
+    } else {
+      sessions.add(doc.createNode({ name: entry.name, cwd: entry.cwd, role: entry.role }, { flow: true }));
+    }
+  }
+  doc.set('sessions', sessions);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, doc.toString());
   return file;

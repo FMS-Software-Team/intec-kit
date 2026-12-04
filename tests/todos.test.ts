@@ -548,14 +548,25 @@ describe('run: failures', () => {
 });
 
 describe('dispatchNow', () => {
-  it('ignores maxParallel', () => {
+  // R13c: --now reorders the queue, it does not raise the ceiling. The owner keeps the ceiling
+  // at maxParallel so going over it stays a deliberate edit, not a flag.
+  it('respects maxParallel and leaves the item ready', () => {
     const orca = fakeOrca({
       agents: [{ worktreeId: `repo-be::${worktreeFor('run-1')}`, state: 'working' }],
     });
     seed([baseItem(1, { state: 'running', worktreePath: worktreeFor('run-1') }), baseItem(2)], 1);
+    expect(() => dispatchNow(home, 2, { run: orca.run, cmd: 'orca-ide' })).toThrow(/maxParallel/);
+    expect(orca.creates()).toHaveLength(0);
+    expect(stateOf(2)).toBe('ready');
+  });
+
+  it('dispatches ahead of the queue when a slot is free', () => {
+    const orca = fakeOrca();
+    seed([baseItem(1), baseItem(2)], 1);
     const item = dispatchNow(home, 2, { run: orca.run, cmd: 'orca-ide' });
     expect(item.state).toBe('running');
     expect(orca.creates()).toHaveLength(1);
+    expect(stateOf(1)).toBe('ready');
   });
 
   it('refuses to jump an unapproved dependency', () => {

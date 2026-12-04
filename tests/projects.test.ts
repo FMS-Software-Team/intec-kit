@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { loadRegistry, saveRegistry, registryPath, resolveProjects, listOrcaRepos } from '../src/projects.js';
+import { project as projectCommand } from '../src/commands.js';
+import { DEFAULT_CAPACITY } from '../src/verify.js';
 
 let home: string;
 
@@ -54,6 +56,101 @@ describe('project registry', () => {
     const text = fs.readFileSync(registryPath(home), 'utf-8');
     expect(text).toContain('- { name: fms-be, cwd: ~/work/be, role: dev }');
     expect(loadRegistry(home)!.sessions).toHaveLength(3);
+  });
+});
+
+/** A registry a person wrote by hand: machine capacity plus two projects that declare verify. */
+const WITH_VERIFY = `version: 1
+capacity:
+  cpu_budget: 2
+  disk_floor_gb: 30
+  max_warm_stacks: 4
+  stack_idle_ttl: 2h
+  port_band: [3200, 3600]
+sessions:
+  - name: fms-be
+    cwd: ~/work/be
+    role: dev
+    verify:
+      kind: compose
+      namespace: fms
+      ports: { web: 3000, api: 3200 }
+      up: docker compose -f compose.qa.yml up -d
+      health: curl -fsS localhost:$QA_PORT_web/healthz
+      seed: npm run seed:qa
+      test: npm run test:qa
+      down: docker compose -f compose.qa.yml down -v
+      cost: { cpu: 2, ram_mb: 1024, disk_mb: 4096 }
+      timeout: { up: 180s, seed: 25m, test: 25m }
+      warm: false
+  - name: fms-web
+    cwd: ~/work/web
+    role: dev
+    verify:
+      kind: none
+      test: npm test
+`;
+
+describe('capacity and verify blocks', () => {
+  it('uses the defaults when the registry has no capacity block', () => {
+    writeRegistry(SAMPLE);
+    expect(loadRegistry(home)!.capacity).toEqual(DEFAULT_CAPACITY);
+  });
+
+  it('parses capacity and per-project verify, including 25m timeouts', () => {
+    writeRegistry(WITH_VERIFY);
+    const reg = loadRegistry(home)!;
+    expect(reg.capacity).toEqual({
+      cpu_budget: 2, disk_floor_gb: 30, max_warm_stacks: 4,
+      stack_idle_ttl_seconds: 7200, port_band: [3200, 3600],
+    });
+    const be = reg.sessions[0].verify!;
+    expect(be.kind).toBe('compose');
+    expect(be.ports).toEqual({ web: 3000, api: 3200 });
+    expect(be.cost).toEqual({ cpu: 2, ram_mb: 1024, disk_mb: 4096 });
+    expect(be.timeout).toEqual({ up: 180, seed: 1500, test: 1500 });
+    expect(be.warm).toBe(false);
+    expect(reg.sessions[1].verify!.kind).toBe('none');
+    expect(reg.sessions[1].verify!.namespace).toBe('fms-web');
+  });
+
+  it('names the failing key path for a verify block that cannot work', () => {
+    writeRegistry(`version: 1\nsessions:\n  - name: a\n    cwd: /x\n    verify:\n      kind: compose\n      up: x\n      down: y\n`);
+    expect(() => loadRegistry(home)).toThrow(/sessions\[0\]\.verify\.test/);
+  });
+
+  it('names the failing key path for a bad capacity value', () => {
+    writeRegistry('version: 1\ncapacity:\n  cpu_budget: many\nsessions: []\n');
+    expect(() => loadRegistry(home)).toThrow(/capacity\.cpu_budget/);
+  });
+});
+
+describe('registry round-trip', () => {
+  it('keeps capacity and every verify block through project add and remove', () => {
+    writeRegistry(WITH_VERIFY);
+    const before = loadRegistry(home)!;
+    const extra = path.join(home, 'work', 'extra');
+    fs.mkdirSync(extra, { recursive: true });
+
+    projectCommand(home, { cwd: extra }, ['add', 'extra']);
+    expect(loadRegistry(home)!.sessions.map((e) => e.name)).toEqual(['fms-be', 'fms-web', 'extra']);
+
+    projectCommand(home, {}, ['remove', 'extra']);
+    const after = loadRegistry(home)!;
+    expect(after.sessions.map((e) => e.name)).toEqual(['fms-be', 'fms-web']);
+    expect(after.capacity).toEqual(before.capacity);
+    expect(after.sessions[0].verify).toEqual(before.sessions[0].verify);
+    expect(after.sessions[1].verify).toEqual(before.sessions[1].verify);
+
+    // Byte-for-byte on the two blocks the reader does not own.
+    const text = fs.readFileSync(registryPath(home), 'utf-8');
+    for (const line of [
+      '  disk_floor_gb: 30',
+      '  stack_idle_ttl: 2h',
+      '      health: curl -fsS localhost:$QA_PORT_web/healthz',
+      '      timeout: { up: 180s, seed: 25m, test: 25m }',
+      '      test: npm test',
+    ]) expect(text).toContain(line);
   });
 });
 
