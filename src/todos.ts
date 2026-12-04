@@ -5,6 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
 import { acquireFileLock } from './flock.js';
+import { readPiSessionMail } from './pi-session.js';
 import {
   execOrca, findOnPath, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolveProjects,
   type OrcaRepo, type OrcaRun, type ProjectRegistry,
@@ -64,6 +65,21 @@ export interface TodoReview {
   reviewerTerminal?: string;
 }
 
+/** Where a party's reply can be read: pi's own session file, the Orca transcript, or the terminal. */
+export type ReviewVia = 'jsonl' | 'transcript' | 'terminal';
+
+export const REVIEW_VIAS: readonly ReviewVia[] = ['jsonl', 'transcript', 'terminal'];
+
+/**
+ * The channel that delivered the last accepted review reply, kept on the todo rather than inside
+ * `review` so the stored review shape the dashboard reads does not change.
+ */
+export interface ReviewChannel {
+  via: ReviewVia;
+  /** Session file, transcript session id or terminal handle the reply came from. */
+  source: string | null;
+}
+
 /**
  * Review settings, on the queue defaults or on one todo. Every field is optional so a
  * per-todo flag only overrides the one value it names.
@@ -74,6 +90,8 @@ export interface ReviewConfig {
   agent?: string;
   model?: string | null;
   effort?: string | null;
+  /** Ceiling of one review turn in seconds; 60..7200, default 1800. */
+  turnTimeoutSeconds?: number;
 }
 
 export interface TodoItem {
@@ -113,6 +131,8 @@ export interface TodoItem {
   reviewConfig?: ReviewConfig;
   /** The review sub-process, absent until a review has run. */
   review?: TodoReview;
+  /** Channel that delivered the last review reply, so `todo show` names it instead of guessing. */
+  reviewChannel?: ReviewChannel;
   /** Last send error, so a broken notify path is visible from `todo list` instead of the service log. */
   notifyError?: string;
   /** Failed sends since the last success; absent when the last send worked. */
@@ -171,7 +191,12 @@ export const REVIEW_MAX_ROUNDS = 10;
 export const REVIEW_TEXT_MAX = 1000;
 /** How often a waiting review re-reads an agent, and how long one reply may take. */
 export const REVIEW_POLL_MS = 10_000;
+/** Historical ceiling of one turn, kept so a caller that imports it still compiles. */
 export const REVIEW_TURN_TIMEOUT_MS = 600_000;
+/** Effective default per-turn ceiling, in seconds, when neither the todo nor the queue names one. */
+export const REVIEW_DEFAULT_TURN_TIMEOUT_S = 1800;
+export const REVIEW_MIN_TURN_TIMEOUT_S = 60;
+export const REVIEW_MAX_TURN_TIMEOUT_S = 7200;
 export const REVIEW_TERMINAL_ROWS = 400;
 export const REVIEW_TRANSCRIPT_LIMIT = 40;
 export const REVIEW_ERROR_MAX = 300;
@@ -222,6 +247,23 @@ export function resolveReview(item: TodoItem, queue: Pick<TodoQueue, 'defaults'>
     model: normalizeOptional(own.model) ?? normalizeOptional(shared.model) ?? resolveItemModel(item, queue),
     effort: normalizeOptional(own.effort) ?? normalizeOptional(shared.effort) ?? resolveItemEffort(item, queue),
   };
+}
+
+/** The per-turn ceiling in seconds: the todo's flag, then the queue default, then 1800. */
+export function resolveTurnTimeoutSeconds(item: TodoItem, queue?: Pick<TodoQueue, 'defaults'>): number {
+  return item.reviewConfig?.turnTimeoutSeconds
+    ?? queue?.defaults?.review?.turnTimeoutSeconds
+    ?? REVIEW_DEFAULT_TURN_TIMEOUT_S;
+}
+
+/** The millisecond ceiling of one turn; a caller's explicit override wins over the configured value. */
+export function resolveReviewTimeoutMs(
+  item: TodoItem,
+  queue?: Pick<TodoQueue, 'defaults'>,
+  overrideMs?: number,
+): number {
+  if (overrideMs !== undefined && Number.isFinite(overrideMs) && overrideMs > 0) return Math.trunc(overrideMs);
+  return resolveTurnTimeoutSeconds(item, queue) * 1000;
 }
 
 export function todosPath(home: string): string {
@@ -310,6 +352,15 @@ function parseReviewRounds(value: unknown, where: string, min = REVIEW_MIN_ROUND
   return value;
 }
 
+/** A turn ceiling outside 60..7200 is a typo, so it is rejected instead of quietly replaced. */
+function parseTurnTimeoutSeconds(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)
+    || value < REVIEW_MIN_TURN_TIMEOUT_S || value > REVIEW_MAX_TURN_TIMEOUT_S) {
+    throw new Error(`${where} must be an integer number of seconds between ${REVIEW_MIN_TURN_TIMEOUT_S} and ${REVIEW_MAX_TURN_TIMEOUT_S}`);
+  }
+  return value;
+}
+
 /** Only the fields the YAML actually carries, so an untouched queue gains no empty block. */
 function parseReviewConfig(raw: unknown, where: string): ReviewConfig {
   const o = asRecord(raw, where);
@@ -322,6 +373,9 @@ function parseReviewConfig(raw: unknown, where: string): ReviewConfig {
   if (o.agent !== undefined) out.agent = requiredString(o.agent, `${where}.agent`);
   if (o.model !== undefined) out.model = optionalString(o.model);
   if (o.effort !== undefined) out.effort = optionalString(o.effort);
+  if (o.turnTimeoutSeconds !== undefined) {
+    out.turnTimeoutSeconds = parseTurnTimeoutSeconds(o.turnTimeoutSeconds, `${where}.turnTimeoutSeconds`);
+  }
   return out;
 }
 
@@ -420,6 +474,7 @@ function parseItem(raw: unknown, where: string): TodoItem {
   const reviewOrcaSessionId = optionalString(o.reviewOrcaSessionId);
   const reviewConfig = o.reviewConfig === undefined ? null : parseReviewConfig(o.reviewConfig, `${where}.reviewConfig`);
   const review = o.review === undefined ? null : parseReview(o.review, `${where}.review`);
+  const reviewChannel = parseReviewChannel(o.reviewChannel, `${where}.reviewChannel`);
   const notifyError = optionalString(o.notifyError);
   const notifyAttempts = optionalCount(o.notifyAttempts, `${where}.notifyAttempts`);
   const lastNotifyAt = optionalString(o.lastNotifyAt);
@@ -452,6 +507,7 @@ function parseItem(raw: unknown, where: string): TodoItem {
     ...(reviewOrcaSessionId ? { reviewOrcaSessionId } : {}),
     ...(reviewConfig && Object.keys(reviewConfig).length ? { reviewConfig } : {}),
     ...(review ? { review } : {}),
+    ...(reviewChannel ? { reviewChannel } : {}),
   };
 }
 
@@ -509,6 +565,7 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.reviewOrcaSessionId ? { reviewOrcaSessionId: item.reviewOrcaSessionId } : {}),
     ...(item.reviewConfig && Object.keys(item.reviewConfig).length ? { reviewConfig: item.reviewConfig } : {}),
     ...(item.review ? { review: serializeReview(item.review) } : {}),
+    ...(item.reviewChannel ? { reviewChannel: item.reviewChannel } : {}),
   };
 }
 
@@ -527,6 +584,16 @@ function serializeReview(review: TodoReview): Record<string, unknown> {
     ...(review.mainTerminal ? { mainTerminal: review.mainTerminal } : {}),
     ...(review.reviewerTerminal ? { reviewerTerminal: review.reviewerTerminal } : {}),
   };
+}
+
+/** Only a channel name the queue format knows survives; anything else is treated as not recorded. */
+function parseReviewChannel(raw: unknown, where: string): ReviewChannel | null {
+  if (raw === undefined || raw === null) return null;
+  const o = asRecord(raw, where);
+  if (!REVIEW_VIAS.includes(o.via as ReviewVia)) {
+    throw new Error(`${where}.via "${String(o.via)}" is unknown (expected: ${REVIEW_VIAS.join(', ')})`);
+  }
+  return { via: o.via as ReviewVia, source: optionalString(o.source) };
 }
 
 /** Temp file + rename, so a killed run never leaves a half-written queue. */
@@ -721,6 +788,9 @@ function mergeReviewConfig(current: ReviewConfig | undefined, patch: ReviewConfi
     const effort = normalizeOptional(patch.effort);
     if (effort) next.effort = effort;
     else delete next.effort;
+  }
+  if ('turnTimeoutSeconds' in patch && patch.turnTimeoutSeconds !== undefined) {
+    next.turnTimeoutSeconds = parseTurnTimeoutSeconds(patch.turnTimeoutSeconds, 'review.turnTimeoutSeconds');
   }
   return Object.keys(next).length ? next : undefined;
 }
@@ -1860,14 +1930,26 @@ function liveTerminals(item: TodoItem, cmd: string, run: OrcaRun): TerminalRow[]
 
 /** The live terminals that prove they run the todo's own agent; a plain shell never matches. */
 function ownAgentTerminals(item: TodoItem, cmd: string, run: OrcaRun): string[] {
+  const reviewer = reviewerHandles(item);
   return liveTerminals(item, cmd, run)
+    .filter((t) => !reviewer.includes(t.handle as string))
     .filter((t) => t.agentIdentity === item.agent)
     .map((t) => t.handle as string);
 }
 
+/**
+ * Terminals the review already claimed. A reviewer opens a terminal of the same agent in the same
+ * worktree, so it must never be mistaken for the worker, whether or not the review was reused.
+ */
+function reviewerHandles(item: TodoItem): string[] {
+  const handle = item.review?.reviewerTerminal;
+  return typeof handle === 'string' && handle ? [handle] : [];
+}
+
 /** The live, writable terminal of the todo's agent in its main worktree. */
 export function findAgentTerminal(item: TodoItem, cmd = orcaCommand(), run: OrcaRun = execOrca): string {
-  const live = liveTerminals(item, cmd, run);
+  const reviewer = reviewerHandles(item);
+  const live = liveTerminals(item, cmd, run).filter((row) => !reviewer.includes(row.handle as string));
   const own = live.filter((t) => t.agentIdentity === item.agent);
   let pick: TerminalRow | null = null;
   if (own.length === 1) pick = own[0];
@@ -2214,16 +2296,30 @@ function verdictPassed(mail: ParsedMail): boolean {
 interface ReviewTarget {
   sessionId: string | null;
   terminal: string | null;
+  /** Needed to find pi's own session file for this party's worktree. */
+  home: string;
+  worktreePath: string | null;
   /** Next terminal line cursor; transcript reads ignore it. */
   cursor: number | null;
   /** Mail blocks already seen in the transcript, so an old reply is never a new answer. */
   seen: number;
+  /** Party's session file chosen for this party; sticky, so a read never hops between sessions. */
+  jsonl?: string | null;
+  /** Text intec typed into this party's terminal, which identifies its session file. */
+  text?: string | null;
+  /** Mail blocks already seen in that session file. */
+  jsonlSeen?: number;
+  /** Channel and source of the last read, recorded so `todo show` can name them. */
+  via?: ReviewVia;
+  source?: string | null;
 }
 
 interface MailRead {
   text: string;
   state: string | null;
-  via: 'transcript' | 'terminal';
+  via: ReviewVia;
+  /** Transcript session id, pi session file, or terminal handle the text came from. */
+  source: string | null;
   cursor: number | null;
 }
 
@@ -2280,7 +2376,7 @@ function readTranscriptMail(sessionId: string, cmd: string, run: OrcaRun): MailR
     .map((entry) => (typeof entry.text === 'string' ? entry.text : ''))
     .filter(Boolean)
     .join('\n');
-  return { text, state: typeof result.state === 'string' ? result.state : null, via: 'transcript', cursor: null };
+  return { text, state: typeof result.state === 'string' ? result.state : null, via: 'transcript', source: sessionId, cursor: null };
 }
 
 /** `orca terminal read --cursor`, which is the only readable channel for a pi terminal. */
@@ -2299,15 +2395,51 @@ function readTerminalMail(terminal: string, cursor: number | null, cmd: string, 
   const term = obj(obj(parsed.result).terminal);
   const tail = Array.isArray(term.tail) ? term.tail.filter((line): line is string => typeof line === 'string') : [];
   const next = typeof term.nextCursor === 'number' ? term.nextCursor : cursor;
-  return { text: tail.join('\n'), state: null, via: 'terminal', cursor: next };
+  return { text: tail.join('\n'), state: null, via: 'terminal', source: terminal, cursor: next };
 }
 
+/**
+ * The assistant turns of the worktree's pi session, which is the only readable channel for an agent
+ * Orca has no transcript for. Null when pi never ran there, so the terminal stays the fallback.
+ */
+function readPiJsonlMail(target: ReviewTarget): MailRead | null {
+  const read = readPiSessionMail(target.home, target.worktreePath, {
+    sticky: target.jsonl ?? null,
+    needle: target.text ? promptNeedle(target.text) : null,
+  });
+  if (!read) return null;
+  return { text: read.text, state: null, via: 'jsonl', source: read.file, cursor: null };
+}
+
+/**
+ * A line of the text intec typed into one party, distinct from the text the other party receives:
+ * the marker and nonce lines are shared, everything else is not. It tells the two sessions of one
+ * worktree apart, so a worker's answer is never read as the reviewer's.
+ */
+function promptNeedle(text: string): string | null {
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed === '/ak-cook' || trimmed.startsWith('[intec-review vòng')) continue;
+    if (trimmed.startsWith('Nonce của lượt này')) continue;
+    return trimmed.slice(0, 80);
+  }
+  return null;
+}
+
+/**
+ * One read, cheapest trustworthy channel first: the Orca transcript when it exists, then pi's own
+ * session file, then the terminal screen. A channel that has nothing to show moves on instead of
+ * failing, so a pi review needs neither a transcript nor a readable screen.
+ */
 function readReviewMail(target: ReviewTarget, cmd: string, run: OrcaRun): MailRead {
   if (target.sessionId) {
     const transcript = readTranscriptMail(target.sessionId, cmd, run);
     if (transcript) return transcript;
   }
-  if (!target.terminal) throw new Error('no readable transcript and no terminal handle for this agent');
+  const jsonl = readPiJsonlMail(target);
+  if (jsonl) return jsonl;
+  if (!target.terminal) throw new Error('no readable session file, no transcript and no terminal handle for this agent');
   return readTerminalMail(target.terminal, target.cursor, cmd, run);
 }
 
@@ -2341,6 +2473,23 @@ function roundMail(text: string, nonce: string): ParsedMail[] {
   return parseMailBlocks(text, { nonce });
 }
 
+/** Blocks not consumed by an earlier poll; a terminal read is a screen, so it has none. */
+function freshBlocks(target: ReviewTarget, read: MailRead, blocks: ParsedMail[]): ParsedMail[] {
+  if (read.via === 'terminal') return blocks;
+  if (read.via === 'jsonl') {
+    if (target.jsonl !== read.source) {
+      target.jsonl = read.source;
+      target.jsonlSeen = 0;
+    }
+    const fresh = blocks.slice(target.jsonlSeen ?? 0);
+    target.jsonlSeen = blocks.length;
+    return fresh;
+  }
+  const fresh = blocks.slice(target.seen);
+  target.seen = blocks.length;
+  return fresh;
+}
+
 /** Polls one agent until it prints a mail block, ignoring a transcript turn that is still working. */
 function awaitReviewMail(
   item: TodoItem,
@@ -2356,12 +2505,13 @@ function awaitReviewMail(
   for (;;) {
     const read = readReviewMail(target, cmd, run);
     target.cursor = read.cursor;
+    target.via = read.via;
+    target.source = read.source;
     const body = read.via === 'terminal' ? afterMarker(read.text, marker) : read.text;
     const blocks = roundMail(body, turn.nonce);
     const busy = read.via === 'transcript' && read.state === 'working';
     if (!busy) {
-      const fresh = read.via === 'transcript' ? blocks.slice(target.seen) : blocks;
-      if (read.via === 'transcript') target.seen = blocks.length;
+      const fresh = freshBlocks(target, read, blocks);
       if (fresh.length) return fresh[fresh.length - 1];
     }
     if (turn.now() >= deadline) {
@@ -2382,7 +2532,8 @@ function liveHandles(item: TodoItem, cmd: string, run: OrcaRun): string[] {
 
 /** The single live terminal of a party; a second candidate is reported instead of guessed. */
 function partyTerminal(item: TodoItem, exclude: string | null, cmd: string, run: OrcaRun, role: string): string {
-  const live = liveTerminals(item, cmd, run).filter((row) => row.handle !== exclude);
+  const skip = new Set([...reviewerHandles(item), ...(exclude ? [exclude] : [])]);
+  const live = liveTerminals(item, cmd, run).filter((row) => !skip.has(row.handle as string));
   const own = live.filter((row) => row.agentIdentity === item.agent);
   if (own.length === 1) return own[0].handle as string;
   if (own.length === 0 && live.length === 1) return live[0].handle as string;
@@ -2427,7 +2578,13 @@ function patchReview(home: string, id: number, patch: ReviewPatch): TodoReview {
 }
 
 /** Appends one mail and moves the review state in the same lock, so a tree is never half-written. */
-function appendReviewMail(home: string, id: number, mail: TodoMail, round: number): TodoReview {
+function appendReviewMail(
+  home: string,
+  id: number,
+  mail: TodoMail,
+  round: number,
+  read?: { via: ReviewVia; source: string | null },
+): TodoReview {
   return withLock(home, () => {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id);
@@ -2436,6 +2593,7 @@ function appendReviewMail(home: string, id: number, mail: TodoMail, round: numbe
     review.round = round;
     if (review.state !== 'agreed') review.state = 'running';
     delete review.error;
+    if (read) item.reviewChannel = { via: read.via, source: read.source };
     item.review = review;
     saveTodos(home, queue);
     return review;
@@ -2464,7 +2622,7 @@ function assertReviewable(item: TodoItem): void {
 }
 
 /** One launch for the whole conversation: same worktree, terminal surface, read-only brief. */
-function launchReviewer(item: TodoItem, config: ResolvedReview, cmd: string, run: OrcaRun, nonce: string): WorktreeLaunch {
+function launchReviewer(item: TodoItem, config: ResolvedReview, cmd: string, run: OrcaRun, prompt: string): WorktreeLaunch {
   const args = [
     'agent', 'launch',
     '--agent', config.agent,
@@ -2473,7 +2631,7 @@ function launchReviewer(item: TodoItem, config: ResolvedReview, cmd: string, run
     '--model', config.model ?? '',
   ];
   if (config.effort) args.push('--effort', config.effort);
-  args.push('--prompt', buildReviewPrompt(item, config, nonce), '--json');
+  args.push('--prompt', prompt, '--json');
   const launched = launchWithReplay({ cmd, run }, args, 'agent launch');
   requireDelivered(launched, 'Orca started the reviewer but the review brief');
   if (!launched.agentHandle) {
@@ -2517,6 +2675,8 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
     const item = requireTodo(queue, id);
     assertReviewable(item);
     const config = resolveReview(item, queue);
+    // The queue is read on every start, so an edited ceiling applies to the next review run.
+    turn.timeoutMs = resolveReviewTimeoutMs(item, queue, options.reviewTimeoutMs);
     try {
       if (!item.worktreePath) throw new Error('no worktree to review; the worker never created one');
       if (!config.model) throw new Error(MISSING_MODEL_ERROR);
@@ -2543,28 +2703,39 @@ function runReview(
   const handles = liveHandles(item, cmd, run);
   const storedReviewer = previous?.reviewerTerminal ?? null;
   const storedSession = item.reviewOrcaSessionId ?? null;
-  // A reviewer still open in the worktree keeps its conversation; otherwise a new one starts.
-  const reuse = Boolean(storedReviewer && storedSession && handles.includes(storedReviewer));
-  const mainTerminal = partyTerminal(item, reuse ? storedReviewer : null, cmd, run, 'worker (main)');
+  // A reviewer still open in the worktree keeps its conversation; pi launches return no session id,
+  // so the terminal handle alone decides whether the old reviewer is still there.
+  const reuse = Boolean(storedReviewer && handles.includes(storedReviewer));
+  // The reviewer's terminal never counts as a candidate for the worker, reused or not.
+  const mainTerminal = partyTerminal(item, storedReviewer, cmd, run, 'worker (main)');
   patchReview(home, item.id, { state: 'running', round: 1, error: null, mainTerminal });
 
+  const target = (sessionId: string | null, terminal: string | null): ReviewTarget => ({
+    sessionId, terminal, home, worktreePath: item.worktreePath, cursor: null, seen: 0,
+  });
   let reviewer: ReviewTarget;
   if (reuse) {
-    reviewer = { sessionId: storedSession, terminal: storedReviewer, cursor: null, seen: 0 };
+    reviewer = target(storedSession, storedReviewer);
   } else {
-    const launched = launchReviewer(item, config, cmd, run, turn.nonce);
-    reviewer = { sessionId: launched.orcaSessionId, terminal: launched.agentHandle, cursor: null, seen: 0 };
+    const prompt = buildReviewPrompt(item, config, turn.nonce);
+    const launched = launchReviewer(item, config, cmd, run, prompt);
+    reviewer = target(launched.orcaSessionId, launched.agentHandle);
+    // The launch prompt is the text only this session carries, so it identifies its file later.
+    reviewer.text = prompt;
     patchReview(home, item.id, {
       reviewerTerminal: launched.agentHandle ?? undefined,
       reviewerSessionId: launched.orcaSessionId,
     });
   }
-  const main: ReviewTarget = { sessionId: item.orcaSessionId, terminal: mainTerminal, cursor: null, seen: 0 };
+  const main: ReviewTarget = target(item.orcaSessionId, mainTerminal);
   if (!reviewer.terminal || !main.terminal) {
     throw new Error('both review sessions need a terminal handle before mail can be sent');
   }
   const reviewerTerminal = reviewer.terminal;
   const mainTerminal_ = main.terminal;
+  const readInfo = (party: ReviewTarget): { via: ReviewVia; source: string | null } => ({
+    via: party.via ?? 'terminal', source: party.source ?? null,
+  });
 
   let answered = false;
   // A reused reviewer must be told this run's nonce before its first answer counts.
@@ -2572,17 +2743,21 @@ function runReview(
   for (let round = 1; round <= config.rounds; round++) {
     patchReview(home, item.id, { state: 'running', round });
     if (needRequest) {
-      typeInto(item, reviewerTerminal, buildReviewRequest(item, config, round, turn.nonce), cmd, run, 'the review request');
+      const request = buildReviewRequest(item, config, round, turn.nonce);
+      reviewer.text = request;
+      typeInto(item, reviewerTerminal, request, cmd, run, 'the review request');
     }
     needRequest = true;
     const reply = awaitReviewMail(item, reviewer, 'reviewer', turn, cmd, run, round);
-    appendReviewMail(home, item.id, { at: at(), from: 'reviewer', ...reply }, round);
+    appendReviewMail(home, item.id, { at: at(), from: 'reviewer', ...reply }, round, readInfo(reviewer));
 
     if (verdictPassed(reply)) {
       if (!answered) {
-        typeInto(item, mainTerminal_, buildWorkerAck(reply, turn.nonce, round), cmd, run, 'the review verdict');
+        const ackRequest = buildWorkerAck(reply, turn.nonce, round);
+        main.text = ackRequest;
+        typeInto(item, mainTerminal_, ackRequest, cmd, run, 'the review verdict');
         const ack = awaitReviewMail(item, main, 'worker (main)', turn, cmd, run, round);
-        appendReviewMail(home, item.id, { at: at(), from: 'main', ...ack }, round);
+        appendReviewMail(home, item.id, { at: at(), from: 'main', ...ack }, round, readInfo(main));
         answered = ack.kind === 'answer';
       }
       if (answered) {
@@ -2592,12 +2767,21 @@ function runReview(
       continue;
     }
 
-    typeInto(item, mainTerminal_, buildWorkerRequest(reply, round, config.rounds, turn.nonce), cmd, run, 'the review findings');
+    const findingsRequest = buildWorkerRequest(reply, round, config.rounds, turn.nonce);
+    main.text = findingsRequest;
+    typeInto(item, mainTerminal_, findingsRequest, cmd, run, 'the review findings');
     const fix = awaitReviewMail(item, main, 'worker (main)', turn, cmd, run, round);
-    appendReviewMail(home, item.id, { at: at(), from: 'main', ...fix }, round);
+    appendReviewMail(home, item.id, { at: at(), from: 'main', ...fix }, round, readInfo(main));
     if (fix.kind === 'answer') answered = true;
   }
   throw new Error(`review did not agree within ${config.rounds} round(s)`);
+}
+
+/** The channel the last review reply was read on, or null when the queue never recorded one. */
+export function reviewReadChannel(item: TodoItem): ReviewChannel | null {
+  const channel = item.reviewChannel;
+  if (!channel || !REVIEW_VIAS.includes(channel.via)) return null;
+  return { via: channel.via, source: channel.source ?? null };
 }
 
 /** The tree `intec todo show` prints: the todo line, its worktree, notify, then the mail. */
@@ -2613,9 +2797,18 @@ export function todoShowLines(item: TodoItem, queue?: Pick<TodoQueue, 'defaults'
     lines.push('     review: -');
     return lines;
   }
-  const resolved = queue ? resolveReview(item, queue) : null;
-  const who = resolved ? ` · reviewer ${resolved.agent}${resolved.model ? `/${resolved.model}` : ''}` : '';
+  const resolved = resolveReview(item, queue ?? {});
+  const who = ` · reviewer ${resolved.agent}${resolved.model ? `/${resolved.model}` : ''}`;
   lines.push(`     └─ review  ${review.state}  (${review.round} lượt${who})`);
+  const timeout = resolveTurnTimeoutSeconds(item, queue);
+  const channel = reviewReadChannel(item);
+  if (channel) {
+    const source = channel.source ? `:${channel.source}` : ':';
+    lines.push(`        ↳ đọc ${channel.via}${source}  ·  trần ${timeout}s/lượt`);
+  } else {
+    // A record written before the channel was kept has no honest answer, so none is invented.
+    lines.push(`        ↳ đọc chưa ghi (thử transcript → jsonl → terminal)  ·  trần ${timeout}s/lượt`);
+  }
   for (const mail of review.messages) {
     const time = new Date(mail.at).toTimeString().slice(0, 5);
     const blocking = mail.blocking === undefined ? '' : `${mail.blocking} blocking: `;

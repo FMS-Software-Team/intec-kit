@@ -243,7 +243,13 @@ defaults:
     agent: pi         # mặc định: agent của todo
     model: ...        # mặc định: model của todo
     effort: high      # mặc định: effort của todo
+    turnTimeoutSeconds: 1800   # trần mỗi lượt chờ một bên trả lời, 60..7200 (mặc định 1800)
 ```
+
+Một lượt chờ tối đa `defaults.review.turnTimeoutSeconds` giây (per-todo ghi đè được bằng
+`reviewConfig`), và cờ `intec todo review <id> --review-timeout <giây>` ghi đè cho đúng lần chạy đó.
+Giá trị ngoài 60..7200 hoặc không phải số nguyên làm `todos.yaml` báo lỗi ngay khi đọc queue, không
+âm thầm quay về mặc định.
 
 Thứ tự ưu tiên: cờ per-todo (`reviewConfig`) > `defaults.review` > mặc định cứng (tắt, 4 vòng,
 agent/model/effort của todo). `--review-rounds` chỉ nhận 1..10; `--review=off` tắt khi defaults đang
@@ -265,11 +271,15 @@ send-id còn '#', thiếu test độ dài
 ```
 
 `kind` là `findings` (kèm `blocking`), `question`, `answer`, `fix` hoặc `verdict` (nội dung bắt đầu
-bằng `pass`/`fail`). intec gửi bằng `orca terminal send` vào terminal của từng phiên và đọc bằng
-`orca agent read`; với agent mà Orca không đọc được transcript (pi hiện nay) thì đọc phần output mới
-của terminal bằng `orca terminal read --cursor`. Mỗi lần ghi queue đều sau khi gửi xong và dưới
-`withLock`; lỗi launch/gửi/đọc ⇒ `review.state = blocked` cộng một dòng log, lượt `todo run` không
-hỏng.
+bằng `pass`/`fail`). intec gửi bằng `orca terminal send` vào terminal của từng phiên và đọc reply
+theo thứ tự: transcript Orca (`orca agent read`) khi agent có transcript → file session của pi
+(`~/.pi/agent/sessions/--<worktree>--/*.jsonl`, file `.jsonl` mới nhất theo mtime, chỉ lấy lượt
+assistant, đọc 2 MB/500 dòng cuối) → màn hình terminal (`orca terminal read --cursor`). Nhờ vậy
+agent `pi` — thứ Orca không đọc được transcript (`agent_no_transcript`) và có lúc không render đủ
+thẻ mail ra màn hình — vẫn trả lời được bình thường. `intec todo show <id>` in dòng
+`↳ đọc jsonl|transcript|terminal:<nguồn> · trần <giây>s/lượt` để biết lần trước đọc từ đâu. Mỗi lần
+ghi queue đều sau khi gửi xong và dưới `withLock`; lỗi launch/gửi/đọc ⇒ `review.state = blocked`
+cộng một dòng log, lượt `todo run` không hỏng.
 
 Giới hạn: không review todo đang `running`; mỗi todo một cuộc review tại một thời điểm (lock riêng);
 không có `worktreePath` thì không review; reviewer chạy `--surface terminal` trong worktree của todo
