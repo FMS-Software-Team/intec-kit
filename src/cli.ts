@@ -25,14 +25,31 @@ commands:
   project remove <name> drop a project from the registry
   project resolve <a,b> map projects to absolute cwd + Orca repo id (--json)
   todo add              queue a settled brief (--brief-file <f>|- --project a[,b] [--after 1,2]
-                        [--notify-thread <chat-thread-id>] [--now])
+                        [--notify-thread <chat-thread-id>] [--review] [--verify] [--now]);
+                        model/effort come from projects.yaml (runner:/review:) + defaults
   todo list             queued work (--json, --all)
+  todo show <id>        one todo as a tree: state, branch, worktree and its review mail
+  todo review <id>      run the two-session review now: one reviewer beside the worker in the
+                        same worktree, exchanging mail until both agree (--review-timeout <giây>,
+                        --attempt <n> to claim the attempt a detached child was spawned for)
   todo ask              running agents waiting for you, with their question (--json)
   todo reply <id>       answer a waiting agent in its terminal (--text-file <f>|-)
   todo send <id>        hand more work to a done/failed worker and run it again (--text-file <f>|-)
-  todo run              one pass: fill free slots by dispatching queued work via Orca
+  todo run              one pass: fill free slots by dispatching queued work via Orca, then run
+                        each finished todo's declared verify commands; an enabled review is
+                        claimed and spawned detached, so the pass returns immediately
+  todo verify <id>      run the project's up/health/seed/test/down in the worker's worktree and
+                        record verify.state (passed/failed/blocked/queued); --dry-run prints the
+                        plan without running anything
+  todo stack list       QA stacks (label intec.qa=1) and containers that look like forgotten
+                        stacks; read only
+  todo stack reap       dry run: print the stacks the reaper would remove (--apply removes them)
+  todo notify-test      check the notify setup without sending: --thread <id> runs
+                        openmausbot send --dry-run and prints the CLI and send id
   todo retry|cancel|approve|unblock <id>   move one todo to another state
   todo wait <id[,id]>   block until todos finish (exit 0 done, 2 failed/cancelled/blocked, 3 timeout)
+  todo timer show       print the dispatch schedule: seconds between passes and the run window
+  todo timer set        [--interval <30-900>] [--window <HH:MM-HH:MM>|off]; off/blank = 24/7
   web                   dashboard for projects, todos and running pi tasks
   web start|stop|status|restart|logs   run it in the background and control that process
   web passwd            set/change the dashboard password (TTY or --password-stdin)
@@ -50,15 +67,29 @@ options:
   --brief-file <f>|-    todo add: handoff brief path, or '-' for stdin
   --text-file <f>|-     todo reply/send: text path, or '-' for stdin
   --project a,b         todo add: project aliases; the first one hosts the agent
-  --model <id>          todo add / setup: agent model id
-  --effort <level>      todo add / setup: agent reasoning effort
+  --model <id>          setup: default agent model id (todo add không nhận cờ này)
+  --effort <level>      setup: default agent reasoning effort (todo add không nhận cờ này)
   --name <name>         todo add: worktree name (default: slug from the brief objective)
   --after 1,2           todo add: wait until these todos are approved
   --notify-thread <id>  todo add: report done/failed/questions to this openmausbot chat thread
-  --now                 todo add: dispatch immediately, ignoring maxParallel
+  --review              todo add: review the result with a second session before approving
+  --review-rounds <n>   todo add: most review rounds to run (1-10, default 4)
+  --review-agent <id>   todo add: agent for the reviewer (default: project review.agent)
+  --review-model <id>   legacy, rejected: khai review.model trong projects.yaml
+  --review-effort <level>  legacy, rejected: khai review.effort trong projects.yaml
+  --attempt <n>         todo review: claim the attempt a detached child was spawned for
+  --review-timeout <giây>  todo review: ceiling of one review turn in seconds (60-7200, default 1800
+                        or defaults.review.turnTimeoutSeconds)
+  --thread <id>         todo notify-test: chat thread id to dry-run against
+  --now                 todo add: xét trước hàng đợi (vẫn tôn trọng maxParallel và capacity)
+  --verify              todo add: chạy verify của dự án sau khi worker xong (chỉ ghi chú khi
+                        dự án chưa khai verify: trong projects.yaml)
+  --apply               todo stack reap: xoá thật các container có nhãn intec.qa=1
   --all                 todo list: include approved and cancelled
   --timeout <s>         todo wait: give up after this many seconds (default: no limit)
-  --interval <s>        todo wait: seconds between checks (default 15)
+  --interval <s>        todo wait: seconds between checks (default 15);
+                        todo timer set: dispatch interval 30-900 seconds
+  --window <HH:MM-HH:MM>|off   todo timer set: local-time run window; off = 24/7
   --yes                 setup: never ask; fail with the list of flags a non-interactive run needs
   --reconfigure         setup: ask every step again, including the ones already done
   --project <name>=<path>   setup: register a project (repeatable)

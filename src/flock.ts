@@ -12,6 +12,11 @@ export interface LockOptions {
   label?: string;
   /** Reclaim the lock when it still names a process that no longer exists. */
   stealIfDead?: boolean;
+  /**
+   * Where the "broke lock" line goes; stderr by default, because a lock left behind by a
+   * killed run is worth one visible line instead of a silent recovery.
+   */
+  log?: (line: string) => void;
 }
 
 function alive(pid: number): boolean {
@@ -38,6 +43,7 @@ export function acquireFileLock(file: string, options: LockOptions = {}): () => 
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const hint = options.hint ?? 'delete the file only if that command crashed';
   const label = options.label ?? 'intec';
+  const say = options.log ?? ((line: string) => process.stderr.write(`${line}\n`));
   const create = (): number => fs.openSync(file, 'wx', 0o600);
   let fd: number;
   try {
@@ -45,11 +51,13 @@ export function acquireFileLock(file: string, options: LockOptions = {}): () => 
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
     const pid = holderPid(file);
-    if (!options.stealIfDead || (pid !== null && alive(pid))) {
-      const who = pid === null ? '' : ` (pid ${pid})`;
+    // An unreadable lock keeps the old behaviour: never guess whose it is, ask a person instead.
+    if (!options.stealIfDead || pid === null || alive(pid)) {
+      const who = pid === null ? ' (the lock file names no pid)' : ` (pid ${pid})`;
       throw new Error(`another ${label} command holds ${file}${who}; retry in a moment (${hint})`);
     }
     fs.rmSync(file, { force: true });
+    say(`broke lock held by dead pid ${pid}`);
     try {
       fd = create();
     } catch (retry) {

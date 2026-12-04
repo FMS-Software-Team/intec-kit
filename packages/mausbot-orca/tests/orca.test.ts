@@ -20,6 +20,16 @@ describe('Orca adapter', () => {
     expect(envelope).toEqual({ ok: true, result: { x: 1 } });
   });
 
+  it('parses a pretty-printed envelope', () => {
+    const stdout = `${JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term_1' }] } }, null, 2)}\n`;
+    expect(parseEnvelope(stdout)).toEqual({ ok: true, result: { terminals: [{ handle: 'term_1' }] } });
+  });
+
+  it('parses a pretty-printed envelope wrapped in keepalive lines', () => {
+    const stdout = `{"_keepalive":1}\n${JSON.stringify({ ok: true, result: {} }, null, 2)}\n`;
+    expect(parseEnvelope(stdout)).toEqual({ ok: true, result: {} });
+  });
+
   it('extracts a terminal handle from a nested result', async () => {
     const { exec, calls } = fakeExec(() => ok({ terminal: { handle: 'term_1' } }));
     const orca = new Orca('orca', exec);

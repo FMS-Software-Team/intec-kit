@@ -2,17 +2,23 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import YAML from 'yaml';
 import { registryPath, type OrcaRun } from '../src/projects.js';
 import { parseArgs } from '../src/args.js';
 import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
-  findAgent, isEligible, listAgents, loadTodos, MISSING_MODEL_ERROR, parseWorktreeCreate,
-  reconcileQueue, retryLaunchId, retryTodo, runQueue, saveTodos, todosPath, unblockTodo,
+  findAgent, isEligible, isWithinWindow, listAgents, loadTodos, MISSING_MODEL_ERROR, notificationSendId,
+  parseWorktreeCreate, pendingNotifications, resolveTimer, SEND_ID_PATTERN, todosPath,
+  reconcileQueue, retryLaunchId, retryTodo, runQueue, saveTodos, unblockTodo, resolveNotifyMaxAttempts,
+  resolveRunner, resolveReviewer, reviewsToStart, maxParallelReviews, reviewLogPath, warnLegacyModelFields,
+  type ReviewSpawn,
   findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE,
-  updateQueueSettings, waitForTodos, SEND_GRACE_MS, type AgentRow, type TodoDefaults, type TodoItem, type TodoQueue,
+  updateQueueSettings, waitForTodos, SEND_GRACE_MS, parseMailBlocks, buildReviewPrompt, resolveReview, resolveTurnTimeoutSeconds, reviewTodo, todoShowLines,
+  type AgentRow, type ReviewConfig, type TodoDefaults, type TodoItem, type TodoQueue,
 } from '../src/todos.js';
 import { todo as todoCommand } from '../src/commands.js';
+import { piSessionDirName } from '../src/pi-session.js';
 
 let home: string;
 let repoDir: string;
@@ -33,7 +39,21 @@ beforeEach(() => {
 afterEach(() => {
   fs.rmSync(home, { recursive: true, force: true });
   delete process.env.ORCA_CLI_COMMAND;
+  delete process.env.OPENMAUSBOT_CLI_COMMAND;
 });
+
+/**
+ * Scripted review replies are written without a nonce; a fake terminal stamps the nonce intec asked
+ * for into every block it renders, the way a compliant agent would.
+ */
+function withNonce(text: string, nonce: string): string {
+  if (!nonce || !text) return text;
+  return text.replace(/<intec-mail(?![^>]*\bnonce=)/g, `<intec-mail nonce="${nonce}"`);
+}
+
+function askedNonce(text: string | undefined): string {
+  return /nonce ([0-9a-f]{16})/.exec(text ?? '')?.[1] ?? '';
+}
 
 function baseItem(id: number, overrides: Partial<TodoItem> = {}): TodoItem {
   return {
@@ -195,8 +215,9 @@ describe('add', () => {
     expect(item.projects).toEqual(['be']);
     expect(item.agent).toBe('pi');
     expect(item.name).toBe('custom');
-    expect(item.model).toBe('litellm/x');
-    expect(item.effort).toBe('high');
+    // A per-todo model is no longer frozen onto the todo; the run resolves it from config.
+    expect(item.model).toBeNull();
+    expect(item.effort).toBeNull();
   });
 
   it('rejects a runner other than pi', () => {
@@ -212,11 +233,78 @@ describe('add', () => {
       items: [],
     });
     const item = addTodo(home, { projects: ['be'], brief: 'Objective: x' });
-    expect(item.model).toBe('litellm/default');
-    expect(item.effort).toBe('medium');
-    const explicit = addTodo(home, { projects: ['be'], brief: 'Objective: y', model: 'litellm/other' });
-    expect(explicit.model).toBe('litellm/other');
-    expect(explicit.effort).toBe('medium');
+    // Nothing is snapshotted; the effective model is resolved when the todo is dispatched.
+    expect(item.model).toBeNull();
+    expect(item.effort).toBeNull();
+    const queue = loadTodos(home);
+    expect(resolveRunner(null, item, queue)).toEqual({ agent: 'pi', model: 'litellm/default', effort: 'medium' });
+  });
+
+  it('refuses --model, --effort, --review-model and --review-effort on todo add', () => {
+    const briefFile = path.join(home, 'brief.md');
+    fs.writeFileSync(briefFile, 'Objective: reject ad-hoc model\n');
+    const cases: [string, string][] = [
+      ['model', 'litellm/x'],
+      ['effort', 'high'],
+      ['review-model', 'litellm/reviewer'],
+      ['review-effort', 'low'],
+    ];
+    for (const [flag, value] of cases) {
+      const parsed = parseArgs(['todo', 'add', '--brief-file', briefFile, '--project', 'be', `--${flag}`, value]);
+      expect(() => todoCommand(home, parsed.flags, ['add']), flag).toThrow(/không nhận --/);
+      expect(loadTodos(home).items).toHaveLength(0);
+    }
+  });
+
+  it('reads a queue with legacy item.model and reviewConfig.model, ignores them and warns once', () => {
+    fs.mkdirSync(path.dirname(todosPath(home)), { recursive: true });
+    fs.writeFileSync(todosPath(home), YAML.stringify({
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', model: 'litellm/default', effort: 'high' },
+      items: [{
+        id: 1, projects: ['be'], agent: 'pi', model: 'litellm/legacy', effort: 'low', name: 'job-1',
+        brief: 'Objective: job 1', after: [], state: 'ready', createdAt: '2026-11-30T00:00:00.000Z',
+        worktreePath: null, orcaSessionId: null, operationId: null, branch: null, error: null,
+        reviewConfig: { enabled: true, model: 'litellm/legacy-review', effort: 'max' },
+      }],
+    }));
+    const queue = loadTodos(home);
+    const item = queue.items[0];
+    // The values still load, so an old queue never crashes; they are simply not used any more.
+    expect(item.model).toBe('litellm/legacy');
+    expect(item.reviewConfig?.model).toBe('litellm/legacy-review');
+    expect(resolveRunner(null, item, queue).model).toBe('litellm/default');
+    expect(resolveReview(item, queue).model).toBe('litellm/default');
+    expect(resolveReview(item, queue).effort).toBe('high');
+
+    const lines: string[] = [];
+    warnLegacyModelFields(home, item, (line) => lines.push(line));
+    warnLegacyModelFields(home, item, (line) => lines.push(line));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('legacy');
+    expect(lines[0]).toContain('reviewConfig.model');
+
+    saveTodos(home, queue);
+    expect(loadTodos(home).items[0].model).toBe('litellm/legacy');
+    expect(loadTodos(home).items[0].reviewConfig?.model).toBe('litellm/legacy-review');
+  });
+
+  it('uses the default notify thread unless the todo names its own', () => {
+    saveTodos(home, {
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', model: 'litellm/default', effort: null, notifyThread: 'thread-default' },
+      items: [],
+    });
+    expect(loadTodos(home).defaults?.notifyThread).toBe('thread-default');
+    const inherited = addTodo(home, { projects: ['be'], brief: 'Objective: x' });
+    expect(inherited.notifyThread).toBe('thread-default');
+    const explicit = addTodo(home, { projects: ['be'], brief: 'Objective: y', notifyThread: 'thread-own' });
+    expect(explicit.notifyThread).toBe('thread-own');
+    expect(() => addTodo(home, { projects: ['be'], brief: 'Objective: z', notifyThread: '  ' }))
+      .toThrow(/--notify-thread needs a chat thread id/);
+    expect(loadTodos(home).defaults?.notifyThread).toBe('thread-default');
   });
 
   it('round-trips defaults and extra worktrees through todos.yaml', () => {
@@ -269,9 +357,11 @@ describe('add', () => {
     const briefFile = path.join(home, 'brief.md');
     fs.writeFileSync(briefFile, 'Objective: test cli inheritance\n');
     todoCommand(home, { 'brief-file': briefFile, project: 'be' }, ['add']);
-    const item = loadTodos(home).items[0];
-    expect(item.model).toBe('litellm/default-cli');
-    expect(item.effort).toBe('high');
+    const queue = loadTodos(home);
+    const item = queue.items[0];
+    expect(item.model).toBeNull();
+    expect(item.effort).toBeNull();
+    expect(resolveRunner(null, item, queue)).toMatchObject({ model: 'litellm/default-cli', effort: 'high' });
   });
 });
 
@@ -306,6 +396,25 @@ describe('state changes', () => {
     expect(retried.operationId).toBeNull();
     expect(() => retryTodo(home, 2)).toThrow(/only a failed todo/);
     expect(unblockTodo(home, 2).state).toBe('ready');
+  });
+
+  it('retry gives a gave-up report a fresh notify budget', () => {
+    seed([baseItem(1, {
+      state: 'failed', error: 'boom', notifyThread: 'thread-1',
+      notifyError: 'send_id must be 16-80 letters, digits, - or _',
+      notifyAttempts: 3,
+      notifyGaveUp: '2026-12-04T00:59:00.000Z',
+    })]);
+    expect(pendingNotifications(loadTodos(home))).toEqual([]);
+    const retried = retryTodo(home, 1);
+    expect(retried.notifyGaveUp).toBeUndefined();
+    expect(retried.notifyAttempts).toBeUndefined();
+    expect(retried.notifyError).toBeUndefined();
+    // The next ending is reportable again.
+    const queue = loadTodos(home);
+    queue.items[0].state = 'done';
+    saveTodos(home, queue);
+    expect(pendingNotifications(loadTodos(home)).map((e) => e.key)).toEqual(['done#0']);
   });
 });
 
@@ -494,14 +603,25 @@ describe('run: failures', () => {
 });
 
 describe('dispatchNow', () => {
-  it('ignores maxParallel', () => {
+  // R13c: --now reorders the queue, it does not raise the ceiling. The owner keeps the ceiling
+  // at maxParallel so going over it stays a deliberate edit, not a flag.
+  it('respects maxParallel and leaves the item ready', () => {
     const orca = fakeOrca({
       agents: [{ worktreeId: `repo-be::${worktreeFor('run-1')}`, state: 'working' }],
     });
     seed([baseItem(1, { state: 'running', worktreePath: worktreeFor('run-1') }), baseItem(2)], 1);
+    expect(() => dispatchNow(home, 2, { run: orca.run, cmd: 'orca-ide' })).toThrow(/maxParallel/);
+    expect(orca.creates()).toHaveLength(0);
+    expect(stateOf(2)).toBe('ready');
+  });
+
+  it('dispatches ahead of the queue when a slot is free', () => {
+    const orca = fakeOrca();
+    seed([baseItem(1), baseItem(2)], 1);
     const item = dispatchNow(home, 2, { run: orca.run, cmd: 'orca-ide' });
     expect(item.state).toBe('running');
     expect(orca.creates()).toHaveLength(1);
+    expect(stateOf(1)).toBe('ready');
   });
 
   it('refuses to jump an unapproved dependency', () => {
@@ -519,7 +639,9 @@ describe('dispatchNow', () => {
     expect(report.dispatched).toEqual([]);
     expect(orca.calls).toHaveLength(0);
     expect(stateOf(1)).toBe('failed');
-    expect(loadTodos(home).items[0].error).toBe(MISSING_MODEL_ERROR);
+    expect(loadTodos(home).items[0].error).toContain(MISSING_MODEL_ERROR);
+    expect(loadTodos(home).items[0].error).toContain('dự án "be"');
+    expect(loadTodos(home).items[0].error).toContain('runner.model');
 
     addTodo(home, { projects: ['be'], brief: 'Objective: second' });
     expect(() => dispatchNow(home, 2, { run: orca.run, cmd: 'orca-ide' })).toThrow(/Chưa cấu hình model/);
@@ -826,6 +948,41 @@ describe('lock', () => {
     expect(() => runQueue(home, { run: broken, cmd: 'orca-ide' })).toThrow(/orca is down/);
     expect(fs.existsSync(path.join(home, '.config', 'intec', 'todos.lock'))).toBe(false);
   });
+
+  /** Above `/proc/sys/kernel/pid_max`, so `kill(pid, 0)` always answers ESRCH. */
+  const DEAD_PID = 2_147_483_647;
+  const queueLock = (): string => path.join(home, '.config', 'intec', 'todos.lock');
+  const writeLock = (content: string): void => {
+    fs.mkdirSync(path.dirname(queueLock()), { recursive: true });
+    fs.writeFileSync(queueLock(), content);
+  };
+
+  it('breaks a lock left by a dead pid and says so exactly once', () => {
+    writeLock(`${DEAD_PID}\n`);
+    const said: string[] = [];
+    const release = acquireLock(home, (line) => said.push(line));
+    try {
+      expect(said).toEqual([`broke lock held by dead pid ${DEAD_PID}`]);
+      // Then it is an ordinary lock: a second holder is still refused.
+      expect(() => acquireLock(home)).toThrow(/another intec todo/);
+    } finally {
+      release();
+    }
+    expect(fs.existsSync(queueLock())).toBe(false);
+  });
+
+  it('keeps refusing a lock whose holder pid is alive', () => {
+    writeLock(`${process.pid}\n`);
+    expect(() => acquireLock(home)).toThrow(/another intec todo command holds/);
+    expect(() => acquireLock(home)).toThrow(`pid ${process.pid}`);
+    expect(fs.readFileSync(queueLock(), 'utf-8')).toBe(`${process.pid}\n`);
+  });
+
+  it('never breaks a lock file that names no pid', () => {
+    writeLock('not-a-pid\n');
+    expect(() => acquireLock(home)).toThrow(/another intec todo command holds .*names no pid/);
+    expect(fs.readFileSync(queueLock(), 'utf-8')).toBe('not-a-pid\n');
+  });
 });
 
 describe('orca output', () => {
@@ -990,6 +1147,23 @@ describe('send more work', () => {
       throw new Error(`unexpected Orca call: ${args.join(' ')}`);
     };
   }
+
+  it('types a follow-up into the worker even when the reviewer terminal is still open', () => {
+    seed([finished({
+      state: 'done',
+      review: { state: 'agreed', round: 1, attempt: 1, messages: [], reviewerTerminal: 'term_rev' },
+    })]);
+    const orca = sendOrca({
+      terminals: [
+        { handle: 'term_pi', connected: true, writable: true, agentIdentity: 'pi' },
+        { handle: 'term_rev', connected: true, writable: true, agentIdentity: 'pi' },
+      ],
+    });
+    const result = sendTodo(home, 1, 'làm tiếp', { run: orca.run, cmd: 'orca-ide' });
+    expect(result.via).toBe('terminal');
+    expect(result.terminal).toBe('term_pi');
+    expect(orca.launches).toEqual([]);
+  });
 
   it('types the request into the live agent terminal and keeps the session', () => {
     seed([finished({ state: 'failed', error: 'previous run failed' })]);
@@ -1192,7 +1366,7 @@ describe('report to the chat thread', () => {
     expect(report.completed).toEqual([1]);
     expect(sent).toHaveLength(1);
     expect(sent[0].thread).toBe('thread-1');
-    expect(sent[0].sendId).toBe('intec-todo-1-done#0');
+    expect(sent[0].sendId).toBe('intec-todo-1-done-r0');
     expect(sent[0].text.split('\n')[0]).toBe(`[intec todo] #1 done · be · branch todo/1-x · worktree ${wt('job-1')}`);
     expect(sent[0].text).toContain('intec todo reply <id>');
     expect(sent[0].text).toContain('intec todo approve <id>');
@@ -1214,8 +1388,8 @@ describe('report to the chat thread', () => {
     const first = sent.find((s) => s.thread === 'thread-1')!;
     expect(first.text.startsWith('[intec todo] #1 done')).toBe(true);
     expect(first.text).toContain('\n#2 failed: boom\n');
-    expect(first.sendId).toBe('intec-todo-1-done#0+2-failed#0');
-    expect(sent.find((s) => s.thread === 'thread-2')!.sendId).toBe('intec-todo-3-done#0');
+    expect(first.sendId).toBe('intec-todo-1-done-r0_2-failed-r0');
+    expect(sent.find((s) => s.thread === 'thread-2')!.sendId).toBe('intec-todo-3-done-r0');
   });
 
   it('reports a waiting agent once per question and again when the question changes', () => {
@@ -1227,7 +1401,7 @@ describe('report to the chat thread', () => {
     runQueue(home, { run: noAgents(agents), cmd: 'orca-ide', notify });
     expect(sent).toHaveLength(1);
     expect(sent[0].text).toContain('#1 cần trả lời: "Postgres hay SQLite?"');
-    expect(sent[0].sendId).toMatch(/^intec-todo-1-ask#0:[0-9a-f]{8}$/);
+    expect(sent[0].sendId).toMatch(/^intec-todo-1-ask-r0-[0-9a-f]{6}$/);
 
     runQueue(home, { run: noAgents(agents), cmd: 'orca-ide', notify });
     expect(sent).toHaveLength(1);
@@ -1265,7 +1439,7 @@ describe('report to the chat thread', () => {
     const { sent, notify } = recorder();
     runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify });
     expect(sent).toHaveLength(1);
-    expect(sent[0].sendId).toBe('intec-todo-1-done#0');
+    expect(sent[0].sendId).toBe('intec-todo-1-done-r0');
   });
 
   it('reports again after todo send runs the worker a second time', () => {
@@ -1286,11 +1460,144 @@ describe('report to the chat thread', () => {
     const { sent, notify } = recorder();
     runQueue(home, { run: orca, cmd: 'orca-ide', notify, now: () => t0 + SEND_GRACE_MS + 1 });
     expect(sent).toHaveLength(1);
-    expect(sent[0].sendId).toBe('intec-todo-1-done#1');
+    expect(sent[0].sendId).toBe('intec-todo-1-done-r1');
     expect(loadTodos(home).items[0].notified).toEqual(['done#0', 'done#1']);
   });
 
-  it('reads a queue written before the two fields existed and writes them only when set', () => {
+  it('builds a send id openmausbot accepts for every event kind and for a grouped message', () => {
+    seed([
+      baseItem(1, { state: 'done', notifyThread: 'thread-1' }),
+      baseItem(2, { state: 'failed', error: 'boom', notifyThread: 'thread-1' }),
+      baseItem(3, { state: 'running', needsInput: true, question: 'Postgres hay SQLite?', notifyThread: 'thread-1' }),
+    ]);
+    const events = pendingNotifications(loadTodos(home));
+    expect(events).toHaveLength(3);
+    for (const event of events) {
+      const id = notificationSendId([event]);
+      expect(id).toMatch(SEND_ID_PATTERN);
+      expect(id.length).toBeGreaterThanOrEqual(16);
+      expect(id.length).toBeLessThanOrEqual(80);
+    }
+    expect(notificationSendId([events[0]])).toBe('intec-todo-1-done-r0');
+    expect(notificationSendId([events[1]])).toBe('intec-todo-2-failed-r0');
+    expect(notificationSendId([events[2]])).toMatch(/^intec-todo-3-ask-r0-[0-9a-f]{6}$/);
+
+    const grouped = notificationSendId(events);
+    expect(grouped).toMatch(/^intec-todo-1-done-r0_2-failed-r0_3-ask-r0-[0-9a-f]{6}$/);
+    expect(grouped).toMatch(SEND_ID_PATTERN);
+    // Same events, same id: a retry after a lost reply never posts twice.
+    expect(notificationSendId(pendingNotifications(loadTodos(home)))).toBe(grouped);
+    expect(notificationSendId([events[0]])).not.toBe(notificationSendId([events[1]]));
+  });
+
+  it('hashes a send id that would run past 80 characters', () => {
+    seed(Array.from({ length: 10 }, (_, n) =>
+      baseItem(100 + n * 7, { state: 'failed', error: 'boom', notifyThread: 'thread-1' })));
+    const events = pendingNotifications(loadTodos(home));
+    const id = notificationSendId(events);
+    expect(id).toMatch(/^intec-todo-[0-9a-f]{16}$/);
+    expect(id).toMatch(SEND_ID_PATTERN);
+    expect(notificationSendId(events)).toBe(id);
+  });
+
+  it('records a failed send on the item and never marks it notified', () => {
+    const t0 = Date.parse('2026-12-03T01:02:03.000Z');
+    seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+    runQueue(home, {
+      run: noAgents(), cmd: 'orca-ide', now: () => t0, log: (line) => logs.push(line),
+      notify: () => ({ ok: false, error: 'send_id must be 16-80 letters, digits, - or _' }),
+    });
+    const item = loadTodos(home).items[0];
+    expect(item.state).toBe('done');
+    expect(item.notifyError).toBe('send_id must be 16-80 letters, digits, - or _');
+    expect(item.notifyAttempts).toBe(1);
+    expect(item.lastNotifyAt).toBe('2026-12-03T01:02:03.000Z');
+    expect(item.notified).toBeUndefined();
+    expect(logs).toHaveLength(1);
+  });
+
+  it('stores the CLI reason instead of the invoked command line, and logs it once', () => {
+    const cli = path.join(home, 'fake-openmausbot');
+    fs.writeFileSync(cli, '#!/bin/sh\nprintf "%s\\n" "error: send_id must be 16-80 letters, digits, - or _" >&2\nexit 2\n');
+    fs.chmodSync(cli, 0o755);
+    process.env.OPENMAUSBOT_CLI_COMMAND = cli;
+    const t0 = Date.parse('2026-12-03T03:00:00.000Z');
+    try {
+      seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+      for (let pass = 0; pass < 2; pass++) {
+        runQueue(home, { run: noAgents(), cmd: 'orca-ide', now: () => t0, log: (line) => logs.push(line) });
+      }
+    } finally {
+      delete process.env.OPENMAUSBOT_CLI_COMMAND;
+    }
+    const item = loadTodos(home).items[0];
+    // The reason, not `Command failed: … --text … --send-id …`, which would change with every event set.
+    expect(item.notifyError).toBe('error: send_id must be 16-80 letters, digits, - or _');
+    expect(item.notifyAttempts).toBe(2);
+    expect(item.lastNotifyAt).toBe('2026-12-03T03:00:00.000Z');
+    expect(item.notified).toBeUndefined();
+    expect(logs.filter((line) => line.includes('could not notify'))).toHaveLength(1);
+  });
+
+  it('logs an unchanged failure once and logs again when the error text changes', () => {
+    const t0 = Date.parse('2026-12-03T00:00:00.000Z');
+    seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+    const pass = (error: string): void => {
+      runQueue(home, {
+        run: noAgents(), cmd: 'orca-ide', now: () => t0, log: (line) => logs.push(line),
+        notify: () => ({ ok: false, error }),
+      });
+    };
+    pass('boom');
+    pass('boom');
+    expect(logs.filter((line) => line.includes('could not notify'))).toHaveLength(1);
+    expect(loadTodos(home).items[0].notifyAttempts).toBe(2);
+
+    pass('openmausbot not found');
+    expect(logs.filter((line) => line.includes('could not notify'))).toHaveLength(2);
+    expect(loadTodos(home).items[0]).toMatchObject({ notifyAttempts: 3, notifyError: 'openmausbot not found' });
+  });
+
+  it('clears the failure and logs one line when a send works again', () => {
+    const t0 = Date.parse('2026-12-03T02:00:00.000Z');
+    seed([baseItem(1, {
+      state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1',
+      notifyError: 'boom', notifyAttempts: 3, lastNotifyAt: '2026-12-01T00:00:00.000Z',
+    })]);
+    const { sent, notify } = recorder();
+    runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify, now: () => t0, log: (line) => logs.push(line) });
+    expect(sent).toHaveLength(1);
+    const item = loadTodos(home).items[0];
+    expect(item.notifyError).toBeUndefined();
+    expect(item.notifyAttempts).toBeUndefined();
+    expect(item.lastNotifyAt).toBe('2026-12-03T02:00:00.000Z');
+    expect(item.notified).toEqual(['done#0']);
+    expect(logs).toEqual(['notified #1 -> thread-1']);
+  });
+
+  it('shows the notify state in list --json and a short marker in the table', () => {
+    seed([baseItem(1, {
+      state: 'done', notifyThread: 'thread-1', notifyError: 'boom', notifyAttempts: 2,
+      lastNotifyAt: '2026-12-01T00:00:00.000Z',
+    })]);
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, { json: true }, ['list']);
+      todoCommand(home, {}, ['list']);
+    } finally {
+      console.log = original;
+    }
+    const json = JSON.parse(out[0]);
+    expect(json.items[0]).toMatchObject({
+      notifyThread: 'thread-1', notified: [], notifyError: 'boom', notifyAttempts: 2,
+      lastNotifyAt: '2026-12-01T00:00:00.000Z',
+    });
+    expect(out.join('\n')).toContain('!2');
+  });
+
+  it('reads a queue written before the notify fields existed and writes them only when set', () => {
     fs.mkdirSync(path.dirname(todosPath(home)), { recursive: true });
     fs.writeFileSync(todosPath(home), YAML.stringify({
       version: 1,
@@ -1304,17 +1611,228 @@ describe('report to the chat thread', () => {
     const loaded = loadTodos(home);
     expect(loaded.items[0].notifyThread).toBeUndefined();
     expect(loaded.items[0].notified).toBeUndefined();
+    expect(loaded.items[0].notifyError).toBeUndefined();
+    expect(loaded.items[0].notifyAttempts).toBeUndefined();
+    expect(loaded.items[0].lastNotifyAt).toBeUndefined();
     saveTodos(home, loaded);
     const plain = fs.readFileSync(todosPath(home), 'utf-8');
     expect(plain).not.toContain('notifyThread');
     expect(plain).not.toContain('notified');
+    expect(plain).not.toContain('notifyError');
+    expect(plain).not.toContain('notifyAttempts');
+    expect(plain).not.toContain('lastNotifyAt');
 
     loaded.items[0].notifyThread = 'thread-1';
     loaded.items[0].notified = ['done#0'];
+    loaded.items[0].notifyError = 'boom';
+    loaded.items[0].notifyAttempts = 2;
+    loaded.items[0].lastNotifyAt = '2026-12-01T00:00:00.000Z';
     saveTodos(home, loaded);
     const text = fs.readFileSync(todosPath(home), 'utf-8');
     expect(text).toContain('notifyThread: thread-1');
-    expect(loadTodos(home).items[0]).toMatchObject({ notifyThread: 'thread-1', notified: ['done#0'] });
+    expect(text).toContain('notifyError: boom');
+    expect(text).toContain('notifyAttempts: 2');
+    expect(text).toContain('lastNotifyAt: 2026-12-01T00:00:00.000Z');
+    expect(loadTodos(home).items[0]).toMatchObject({
+      notifyThread: 'thread-1', notified: ['done#0'], notifyError: 'boom', notifyAttempts: 2,
+      lastNotifyAt: '2026-12-01T00:00:00.000Z',
+    });
+  });
+
+  /** Above `/proc/sys/kernel/pid_max`, so `kill(pid, 0)` always answers ESRCH. */
+  const DEAD_PID = 2_147_483_647;
+  const queueLock = (): string => path.join(home, '.config', 'intec', 'todos.lock');
+  const writeLock = (content: string): void => {
+    fs.mkdirSync(path.dirname(queueLock()), { recursive: true });
+    fs.writeFileSync(queueLock(), content);
+  };
+
+  it('records a failed send even when a dead pid left the queue lock behind', () => {
+    const t0 = Date.parse('2026-12-04T00:50:00.000Z');
+    seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+    runQueue(home, {
+      run: noAgents(), cmd: 'orca-ide', now: () => t0, log: (line) => logs.push(line),
+      notify: () => {
+        // The pass was killed right here in the field, so the lock kept a pid that is gone.
+        writeLock(`${DEAD_PID}\n`);
+        return { ok: false, error: 'send_id must be 16-80 letters, digits, - or _' };
+      },
+    });
+    const item = loadTodos(home).items[0];
+    expect(item.notifyAttempts).toBe(1);
+    expect(item.notifyError).toBe('send_id must be 16-80 letters, digits, - or _');
+    expect(item.notified).toBeUndefined();
+    expect(logs).toContain(`broke lock held by dead pid ${DEAD_PID}`);
+  });
+
+  it('waits briefly for a busy queue lock instead of dropping the failed send', () => {
+    const t0 = Date.parse('2026-12-04T00:51:00.000Z');
+    seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+    let child: { unref: () => void } | null = null;
+    try {
+      runQueue(home, {
+        run: noAgents(), cmd: 'orca-ide', now: () => t0, log: (line) => logs.push(line),
+        notify: () => {
+          // Another command holds the queue for a few hundred ms; only a short retry sees it go.
+          writeLock(`${process.pid}\n`);
+          child = spawn(process.execPath, ['-e',
+            `setTimeout(() => require('node:fs').rmSync(${JSON.stringify(queueLock())}, { force: true }), 300)`,
+          ], { stdio: 'ignore' });
+          return { ok: false, error: 'boom' };
+        },
+      });
+    } finally {
+      child?.unref();
+    }
+    const item = loadTodos(home).items[0];
+    expect(item.notifyAttempts).toBe(1);
+    expect(logs.some((line) => line.includes('could not record the notify failure'))).toBe(false);
+    expect(logs).toContain('could not notify thread-1: boom — the next pass sends it again');
+  });
+
+  it('waits briefly for a busy lock before recording a send that already went out', () => {
+    const t0 = Date.parse('2026-12-04T00:51:30.000Z');
+    seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+    const sent: Sent[] = [];
+    let child: { unref: () => void } | null = null;
+    try {
+      runQueue(home, {
+        run: noAgents(), cmd: 'orca-ide', now: () => t0, log: (line) => logs.push(line),
+        notify: (thread, text, sendId) => {
+          sent.push({ thread, text, sendId });
+          writeLock(`${process.pid}\n`);
+          child = spawn(process.execPath, ['-e',
+            `setTimeout(() => require('node:fs').rmSync(${JSON.stringify(queueLock())}, { force: true }), 300)`,
+          ], { stdio: 'ignore' });
+          return { ok: true };
+        },
+      });
+    } finally {
+      child?.unref();
+    }
+    expect(sent).toHaveLength(1);
+    expect(loadTodos(home).items[0].notified).toEqual(['done#0']);
+    expect(loadTodos(home).items[0].lastNotifyAt).toBe('2026-12-04T00:51:30.000Z');
+    expect(logs.some((line) => line.includes('could not record it'))).toBe(false);
+  });
+
+  it('says the send will be retried when the record never gets the lock', () => {
+    const t0 = Date.parse('2026-12-04T00:52:00.000Z');
+    seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+    runQueue(home, {
+      run: noAgents(), cmd: 'orca-ide', now: () => t0, log: (line) => logs.push(line),
+      notify: () => {
+        writeLock(`${process.pid}\n`);
+        return { ok: false, error: 'boom' };
+      },
+    });
+    // Nothing was recorded, and the log never pretends otherwise.
+    expect(loadTodos(home).items[0].notifyAttempts).toBeUndefined();
+    const unrecorded = logs.find((line) => line.includes('could not record the notify failure'));
+    expect(unrecorded).toBeDefined();
+    expect(unrecorded).toContain('the next pass tries again');
+  });
+
+  it('stops retrying a permanent failure at defaults.notify.maxAttempts', () => {
+    const t0 = Date.parse('2026-12-04T00:53:00.000Z');
+    seed(
+      [baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })],
+      2,
+      { agent: 'pi', model: 'litellm/default', effort: null, notify: { maxAttempts: 2 } },
+    );
+    let calls = 0;
+    const notify = (): { ok: false; error: string } => {
+      calls++;
+      return { ok: false, error: 'send_id must be 16-80 letters, digits, - or _' };
+    };
+    const pass = (): void => {
+      runQueue(home, { run: noAgents(), cmd: 'orca-ide', now: () => t0, notify, log: (line) => logs.push(line) });
+    };
+    pass();
+    expect(loadTodos(home).items[0].notifyAttempts).toBe(1);
+    expect(loadTodos(home).items[0].notifyGaveUp).toBeUndefined();
+    pass();
+    const item = loadTodos(home).items[0];
+    expect(item.notifyAttempts).toBe(2);
+    expect(item.notifyGaveUp).toBe('2026-12-04T00:53:00.000Z');
+    expect(item.notified).toBeUndefined();
+    expect(logs.some((line) => line.includes('gave up after 2 attempt(s)'))).toBe(true);
+    // A gave-up event is not pending, so the chat CLI is not called a third time.
+    expect(pendingNotifications(loadTodos(home))).toEqual([]);
+    pass();
+    expect(calls).toBe(2);
+    expect(loadTodos(home).items[0].notifyAttempts).toBe(2);
+  });
+
+  it('keeps each item id in the one message that covers a shared thread', () => {
+    seed([
+      baseItem(1, { state: 'done', notifyThread: 'thread-1', branch: 'b/1', worktreePath: wt('job-1') }),
+      baseItem(2, { state: 'failed', error: 'boom', notifyThread: 'thread-1' }),
+    ]);
+    const { sent, notify } = recorder();
+    runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify, log: (line) => logs.push(line) });
+    expect(sent).toHaveLength(1);
+    const lines = sent[0].text.split('\n');
+    expect(lines[0]).toContain('[intec todo] #1 done');
+    expect(lines[1]).toBe('#2 failed: boom');
+    expect(lines.join('\n')).not.toContain('[intec todo] #2');
+    expect(loadTodos(home).items.map((i) => i.notified)).toEqual([['done#0'], ['failed#0']]);
+  });
+
+  it('round-trips notifyGaveUp and reads the retry cap with a safe default', () => {
+    seed([baseItem(1, {
+      state: 'done', notifyThread: 'thread-1', notifyGaveUp: '2026-12-04T00:59:00.000Z',
+      notifyAttempts: 3, notifyError: 'boom',
+    })]);
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).toContain('notifyGaveUp: 2026-12-04T00:59:00.000Z');
+    expect(loadTodos(home).items[0].notifyGaveUp).toBe('2026-12-04T00:59:00.000Z');
+    expect(resolveNotifyMaxAttempts(loadTodos(home))).toBe(3);
+    expect(pendingNotifications(loadTodos(home))).toEqual([]);
+  });
+
+  it('rejects a notify.maxAttempts outside 1..10', () => {
+    const queueDefaults = (maxAttempts: number): TodoDefaults => (
+      { agent: 'pi', model: null, effort: null, notify: { maxAttempts } }
+    );
+    expect(resolveNotifyMaxAttempts({ defaults: queueDefaults(4) })).toBe(4);
+    for (const bad of [0, 11, 2.5]) {
+      seed([baseItem(1)], 2, queueDefaults(bad));
+      expect(() => loadTodos(home)).toThrow(/maxAttempts must be an integer 1\.\.10/);
+    }
+  });
+
+  it('prints the notify state, the last error and the give-up mark in todo show', () => {
+    seed([baseItem(1, {
+      state: 'failed', error: 'boom', notifyThread: 'thread-1',
+      notifyError: 'send_id must be 16-80 letters, digits, - or _',
+      notifyAttempts: 3,
+      notifyGaveUp: '2026-12-04T00:59:00.000Z',
+    })]);
+    const text = todoShowLines(loadTodos(home).items[0], loadTodos(home)).join('\n');
+    expect(text).toContain('notify  thread thread-1 · 3/3 lần thử');
+    expect(text).toContain('lỗi cuối: send_id must be 16-80 letters, digits, - or _');
+    expect(text).toContain('đã bỏ báo chat 2026-12-04T00:59:00.000Z');
+  });
+
+  it('marks a gave-up report as bỏ in the list table and list --json', () => {
+    seed([baseItem(1, {
+      state: 'done', notifyThread: 'thread-1', notifyError: 'boom', notifyAttempts: 3,
+      notifyGaveUp: '2026-12-04T00:59:00.000Z',
+    })]);
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, { json: true }, ['list']);
+      todoCommand(home, {}, ['list']);
+    } finally {
+      console.log = original;
+    }
+    const json = JSON.parse(out[0]);
+    expect(json.items[0]).toMatchObject({
+      notifyAttempts: 3, notifyGaveUp: '2026-12-04T00:59:00.000Z',
+    });
+    expect(out.join('\n')).toContain('bỏ');
   });
 });
 
@@ -1326,5 +1844,1564 @@ describe('queue document', () => {  it('writes maxParallel and keeps it on later
     const after = loadTodos(home);
     saveTodos(home, after);
     expect(loadTodos(home).maxParallel).toBe(3);
+  });
+});
+
+describe('review config', () => {
+  it('round-trips review and reviewConfig, and writes neither when they are absent', () => {
+    seed([baseItem(1)]);
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).not.toContain('review');
+
+    const queue = loadTodos(home);
+    queue.items[0].reviewConfig = { enabled: true, rounds: 3, agent: 'pi' };
+    queue.items[0].reviewOrcaSessionId = 's-rev';
+    queue.items[0].review = {
+      state: 'agreed',
+      round: 2,
+      messages: [
+        { at: '2026-12-03T02:12:00.000Z', from: 'reviewer', kind: 'findings', text: 'thiếu test', blocking: 2 },
+        { at: '2026-12-03T02:20:00.000Z', from: 'main', kind: 'fix', text: 'đã thêm test' },
+        { at: '2026-12-03T02:28:00.000Z', from: 'reviewer', kind: 'verdict', text: 'pass' },
+      ],
+    };
+    saveTodos(home, queue);
+
+    const reloaded = loadTodos(home).items[0];
+    expect(reloaded.reviewConfig).toEqual({ enabled: true, rounds: 3, agent: 'pi' });
+    expect(reloaded.reviewOrcaSessionId).toBe('s-rev');
+    expect(reloaded.review?.state).toBe('agreed');
+    expect(reloaded.review?.round).toBe(2);
+    expect(reloaded.review?.messages).toEqual(queue.items[0].review?.messages);
+  });
+
+  it('loads a queue written before review existed and adds no empty review field', () => {
+    fs.mkdirSync(path.dirname(todosPath(home)), { recursive: true });
+    fs.writeFileSync(todosPath(home), YAML.stringify({
+      version: 1,
+      maxParallel: 2,
+      items: [{
+        id: 1, projects: ['be'], agent: 'pi', model: 'litellm/m', effort: null, name: 'job-1',
+        brief: 'Objective: job 1', after: [], state: 'done', createdAt: '2026-11-30T00:00:00.000Z',
+        worktreePath: '/w/1', orcaSessionId: 's-1', operationId: null, branch: 'b1', error: null,
+      }],
+    }));
+    const queue = loadTodos(home);
+    expect(queue.items[0].review).toBeUndefined();
+    expect(queue.items[0].reviewConfig).toBeUndefined();
+    saveTodos(home, queue);
+    const text = fs.readFileSync(todosPath(home), 'utf-8');
+    expect(text).not.toContain('review');
+  });
+
+  it('rejects a round count outside 1..10 without writing the queue', () => {
+    seed([baseItem(1)]);
+    expect(() => addTodo(home, { projects: ['be'], brief: 'Objective: x', review: { enabled: true, rounds: 11 } }))
+      .toThrow(/--review-rounds must be an integer between 1 and 10/);
+    expect(loadTodos(home).items).toHaveLength(1);
+    expect(() => updateQueueSettings(home, { defaults: { review: { rounds: 0 } } }))
+      .toThrow(/review.rounds must be an integer between 1 and 10/);
+    expect(loadTodos(home).defaults?.review).toBeUndefined();
+
+    const briefFile = path.join(home, 'brief.md');
+    fs.writeFileSync(briefFile, 'Objective: cli review\n');
+    const parsed = parseArgs(['todo', 'add', '--brief-file', briefFile, '--project', 'be', '--review-rounds', 'eleven']);
+    expect(() => todoCommand(home, parsed.flags, parsed.positional))
+      .toThrow(/--review-rounds must be an integer between 1 and 10, got "eleven"/);
+    expect(loadTodos(home).items).toHaveLength(1);
+  });
+
+  it('stores only the review flags the caller passed, and --review=off disables a default', () => {
+    const parsed = parseArgs(['todo', 'add', '--review', '--review-rounds', '3', '--review-agent', 'pi']);
+    const file = path.join(home, 'brief.md');
+    fs.writeFileSync(file, 'Objective: review flags\n');
+    parsed.flags['brief-file'] = file;
+    parsed.flags.project = 'be';
+    todoCommand(home, parsed.flags, ['add']);
+    expect(loadTodos(home).items[0].reviewConfig).toEqual({ enabled: true, rounds: 3, agent: 'pi' });
+
+    const noEnabled = parseArgs(['todo', 'add', '--review-rounds', '2']);
+    noEnabled.flags['brief-file'] = file;
+    noEnabled.flags.project = 'be';
+    todoCommand(home, noEnabled.flags, ['add']);
+    expect(loadTodos(home).items[1].reviewConfig).toEqual({ rounds: 2 });
+
+    const off = parseArgs(['todo', 'add', '--review=off']);
+    off.flags['brief-file'] = file;
+    off.flags.project = 'be';
+    todoCommand(home, off.flags, ['add']);
+    expect(loadTodos(home).items[2].reviewConfig).toEqual({ enabled: false });
+  });
+
+  it('reads a per-turn ceiling from the queue, defaults to 1800s and rejects a value out of 60..7200', () => {
+    seed([baseItem(1)]);
+    expect(resolveTurnTimeoutSeconds(loadTodos(home).items[0], loadTodos(home))).toBe(1800);
+
+    updateQueueSettings(home, { defaults: { review: { turnTimeoutSeconds: 60 } } });
+    expect(resolveTurnTimeoutSeconds(loadTodos(home).items[0], loadTodos(home))).toBe(60);
+    updateQueueSettings(home, { defaults: { review: { turnTimeoutSeconds: 7200 } } });
+    expect(resolveTurnTimeoutSeconds(loadTodos(home).items[0], loadTodos(home))).toBe(7200);
+    expect(loadTodos(home).defaults?.review?.turnTimeoutSeconds).toBe(7200);
+    // A per-todo value wins over the queue default; the queue value survives a partial patch.
+    expect(resolveTurnTimeoutSeconds({ ...loadTodos(home).items[0], reviewConfig: { turnTimeoutSeconds: 900 } }, loadTodos(home)))
+      .toBe(900);
+    updateQueueSettings(home, { defaults: { review: { rounds: 2 } }, maxParallel: 3 });
+    expect(loadTodos(home).defaults?.review?.turnTimeoutSeconds).toBe(7200);
+
+    expect(() => updateQueueSettings(home, { defaults: { review: { turnTimeoutSeconds: 59 } } }))
+      .toThrow(/review.turnTimeoutSeconds must be an integer number of seconds between 60 and 7200/);
+    expect(() => updateQueueSettings(home, { defaults: { review: { turnTimeoutSeconds: 7201 } } }))
+      .toThrow(/between 60 and 7200/);
+    // Loading rejects a hand-edited value too, instead of silently running with the default.
+    fs.mkdirSync(path.dirname(todosPath(home)), { recursive: true });
+    fs.writeFileSync(todosPath(home), YAML.stringify({
+      version: 1, maxParallel: 2, defaults: { agent: 'pi', review: { turnTimeoutSeconds: 30 } }, items: [],
+    }));
+    expect(() => loadTodos(home)).toThrow(/turnTimeoutSeconds must be an integer number of seconds between 60 and 7200/);
+    fs.writeFileSync(todosPath(home), YAML.stringify({
+      version: 1, maxParallel: 2, defaults: { agent: 'pi', review: { turnTimeoutSeconds: 'abc' } }, items: [],
+    }));
+    expect(() => loadTodos(home)).toThrow(/turnTimeoutSeconds/);
+  });
+
+  it('lets --review-timeout override the stored ceiling for one run', () => {
+    seed([baseItem(1, { state: 'done', worktreePath: '/w/job-1' })]);
+    const parsed = parseArgs(['todo', 'review', '1', '--review-timeout', '59']);
+    expect(() => todoCommand(home, parsed.flags, parsed.positional))
+      .toThrow(/--review-timeout must be an integer number of seconds between 60 and 7200, got "59"/);
+    const other = parseArgs(['todo', 'review', '1', '--review-timeout', '7201']);
+    expect(() => todoCommand(home, other.flags, other.positional)).toThrow(/between 60 and 7200/);
+  });
+
+  it('resolves the runner from project/defaults and never from the todo snapshot', () => {
+    seed([baseItem(1, {
+      model: 'litellm/item', effort: 'low', reviewConfig: { rounds: 2 },
+    })], 2, {
+      agent: 'pi',
+      model: 'litellm/default',
+      effort: 'high',
+      review: { enabled: true, rounds: 3, agent: 'pi', model: 'litellm/shared', effort: 'medium' },
+    });
+    const queue = loadTodos(home);
+    const item = queue.items[0];
+    // The stored item.model/effort are a run trace, not a source of truth any more.
+    expect(resolveRunner(null, item, queue)).toEqual({ agent: 'pi', model: 'litellm/default', effort: 'high' });
+    expect(resolveReview(item, queue)).toEqual({
+      enabled: true, rounds: 2, agent: 'pi', model: 'litellm/shared', effort: 'medium',
+    });
+    // Legacy per-todo reviewer fields are ignored, so the shared config still wins.
+    const own = { ...item, reviewConfig: { enabled: false, agent: 'claude', model: 'litellm/own', effort: 'max' } };
+    expect(resolveReview(own, queue)).toEqual({
+      enabled: false, rounds: 3, agent: 'pi', model: 'litellm/shared', effort: 'medium',
+    });
+    // With no defaults at all, the old item snapshot must not resurrect a model.
+    expect(resolveReview({ ...item, reviewConfig: undefined }, { defaults: undefined })).toMatchObject({
+      enabled: false, rounds: 4, agent: 'pi', model: null, effort: null,
+    });
+  });
+
+  it('lets a project runner/review block win over the queue defaults, then falls back', () => {
+    const registry = {
+      version: 1 as const,
+      sessions: [{
+        name: 'be',
+        cwd: repoDir,
+        role: 'dev',
+        runner: { model: 'litellm/project-runner', effort: 'low' },
+        review: { model: 'litellm/project-review' },
+      }],
+    };
+    seed([baseItem(1, { reviewConfig: { enabled: true } })], 2, {
+      agent: 'pi', model: 'litellm/default', effort: 'high', review: { model: 'litellm/shared' },
+    });
+    const queue = loadTodos(home);
+    expect(resolveRunner(registry, queue.items[0], queue)).toEqual({
+      agent: 'pi', model: 'litellm/project-runner', effort: 'low',
+    });
+    expect(resolveReview(queue.items[0], queue, registry)).toMatchObject({
+      model: 'litellm/project-review', effort: 'low',
+    });
+    // A project that pins only the runner still reviews with that runner's model.
+    const runnerOnly = {
+      version: 1 as const,
+      sessions: [{ name: 'be', cwd: repoDir, role: 'dev', runner: { model: 'litellm/only-runner' } }],
+    };
+    expect(resolveReviewer(runnerOnly, queue.items[0], { defaults: undefined })).toMatchObject({
+      model: 'litellm/only-runner',
+    });
+  });
+});
+
+describe('review conversation', () => {
+  const wt = (): string => worktreeFor('job-1');
+  /** The reviewer model now comes from defaults/project config, never from the todo's snapshot. */
+  const seedReview = (items: TodoItem[], review: ReviewConfig = {}, maxParallel = 2): void => seed(
+    items,
+    maxParallel,
+    { agent: 'pi', model: 'litellm/m', effort: null, review: { agent: 'pi', ...review } },
+  );
+  const finished = (overrides: Partial<TodoItem> = {}): TodoItem => baseItem(1, {
+    state: 'done',
+    worktreePath: wt(),
+    branch: 'feat/job-1',
+    orcaSessionId: 's-main',
+    model: 'litellm/m',
+    ...overrides,
+  });
+  const findings = (blocking: number, text = 'thiếu test cho send-id'): string => `<intec-mail kind="findings" blocking="${blocking}">\n${text}\n</intec-mail>`;
+  const verdict = (pass: boolean): string => `<intec-mail kind="verdict">\n${pass ? 'pass' : 'fail'}: còn 1 điểm\n</intec-mail>`;
+  const fix = (text = 'đã thêm test'): string => `<intec-mail kind="fix">\n${text}\n</intec-mail>`;
+  const answer = (text = 'đồng ý'): string => `<intec-mail kind="answer">\n${text}\n</intec-mail>`;
+
+  interface ReviewFake {
+    run: OrcaRun;
+    sends: string[][];
+    launches: string[][];
+    reads: string[][];
+  }
+
+  interface ReviewFakeOptions {
+    replies?: Record<string, string[]>;
+    transcripts?: Record<string, string>;
+    transcriptStates?: string[];
+    failSend?: string | null;
+    /** Seed a reviewer terminal left open by an earlier run, so the review reuses it. */
+    storedReviewer?: boolean;
+  }
+
+  function reviewOrca(options: ReviewFakeOptions = {}): ReviewFake {
+    const sends: string[][] = [];
+    const launches: string[][] = [];
+    const reads: string[][] = [];
+    const queue = new Map(Object.entries(options.replies ?? {}).map(([key, value]) => [key, [...value]]));
+    const states = [...(options.transcriptStates ?? [])];
+    const current: Record<string, string> = {};
+    const terminals: { handle: string; connected: boolean; writable: boolean; agentIdentity: string | null }[] = [
+      { handle: 'term-main', connected: true, writable: true, agentIdentity: 'pi' },
+      ...(options.storedReviewer ? [{ handle: 'term-rev', connected: true, writable: true, agentIdentity: 'pi' }] : []),
+    ];
+    const next = (handle: string): string => {
+      const queued = queue.get(handle)?.shift() ?? '';
+      current[handle] = queued;
+      return queued;
+    };
+    let nonce = '';
+    const run: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'repo' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }] } });
+      }
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { agents: [] } });
+      }
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { terminals } });
+      }
+      if (args[0] === 'terminal' && args[1] === 'send') {
+        if (options.failSend) throw new Error(options.failSend);
+        sends.push(args);
+        nonce = askedNonce(args[args.indexOf('--text') + 1]) || nonce;
+        next(args[args.indexOf('--terminal') + 1]);
+        return JSON.stringify({ ok: true, result: {} });
+      }
+      if (args[0] === 'terminal' && args[1] === 'read') {
+        reads.push(args);
+        const handle = args[args.indexOf('--terminal') + 1];
+        const tail = withNonce(current[handle] ?? '', nonce);
+        return JSON.stringify({
+          ok: true,
+          result: {
+            terminal: { handle, status: 'running', tail: tail.split('\n'), nextCursor: reads.length },
+          },
+        });
+      }
+      if (args[0] === 'agent' && args[1] === 'launch') {
+        launches.push(args);
+        nonce = askedNonce(args[args.indexOf('--prompt') + 1]) || nonce;
+        if (!terminals.some((t) => t.handle === 'term-rev')) {
+          terminals.push({ handle: 'term-rev', connected: true, writable: true, agentIdentity: 'pi' });
+        }
+        next('term-rev');
+        return JSON.stringify({
+          ok: true,
+          result: {
+            launch: {
+              outcome: { kind: 'terminal', handle: 'term-rev', sessionId: 's-rev' },
+              prompt: { outcome: 'handed-to-terminal' },
+              receipt: { detail: 'started in a terminal' },
+              operationId: 'op-rev',
+            },
+          },
+        });
+      }
+      if (args[0] === 'agent' && args[1] === 'read') {
+        reads.push(args);
+        const id = args[2];
+        const text = options.transcripts?.[id];
+        if (text === undefined) {
+          return JSON.stringify({ ok: false, error: { code: 'agent_no_transcript', message: "Orca can't read pi transcripts" } });
+        }
+        const state = states.length ? states.shift() : 'done';
+        return JSON.stringify({
+          ok: true,
+          result: { entries: [{ kind: 'message', role: 'assistant', text: withNonce(text, nonce) }], state },
+        });
+      }
+      if (args[0] === 'worktree' && args[1] === 'create') {
+        const name = created(args);
+        const worktreePath = worktreeFor(name);
+        return JSON.stringify({
+          ok: true,
+          result: {
+            worktree: { id: `repo-be::${worktreePath}`, path: worktreePath, branch: `refs/heads/${name}` },
+            launch: {
+              outcome: { kind: 'terminal', handle: `term-${name}` },
+              prompt: { outcome: 'handed-to-terminal' },
+            },
+          },
+        });
+      }
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+    return { run, sends, launches, reads };
+  }
+
+  /** A clock that only moves when the loop waits, so a missing reply times out instead of hanging. */
+  function review(id = 1, options: { run: OrcaRun } = { run: reviewOrca().run }) {
+    let clock = 0;
+    return reviewTodo(home, id, {
+      run: options.run,
+      cmd: 'orca-ide',
+      reviewSleep: (ms) => { clock += ms; },
+      reviewPollMs: 10,
+      reviewTimeoutMs: 1_000,
+      now: () => clock,
+      log: (line) => logs.push(line),
+    });
+  }
+
+  it('launches the reviewer once and ends agreed after verdict pass plus the worker answer', () => {
+    const orca = reviewOrca({
+      replies: { 'term-rev': [findings(2), verdict(true)], 'term-main': [fix(), answer()] },
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 4 } })]);
+    const item = review(1, { run: orca.run });
+
+    expect(orca.launches).toHaveLength(1);
+    const launch = orca.launches[0];
+    expect(launch.slice(0, 6)).toEqual(['agent', 'launch', '--agent', 'pi', '--worktree', `path:${wt()}`]);
+    expect(launch[launch.indexOf('--surface') + 1]).toBe('terminal');
+    expect(launch[launch.indexOf('--model') + 1]).toBe('litellm/m');
+    const prompt = launch[launch.indexOf('--prompt') + 1];
+    expect(prompt).toContain('git diff origin/dev...HEAD');
+    expect(prompt).toContain('KHÔNG sửa');
+    expect(prompt).toContain('<intec-mail');
+
+    expect(item.review?.state).toBe('agreed');
+    expect(item.reviewOrcaSessionId).toBe('s-rev');
+    expect(item.review?.reviewerTerminal).toBe('term-rev');
+    expect(item.review?.mainTerminal).toBe('term-main');
+    expect(item.review?.messages.map((m) => `${m.from}:${m.kind}`)).toEqual([
+      'reviewer:findings', 'main:fix', 'reviewer:verdict', 'main:answer',
+    ]);
+    expect(item.review?.messages[0].blocking).toBe(2);
+    // findings -> worker, re-check -> reviewer, verdict confirmation -> worker
+    expect(orca.sends.map((args) => args[args.indexOf('--terminal') + 1])).toEqual(['term-main', 'term-rev', 'term-main']);
+    expect(orca.sends[0].join(' ')).toContain('thiếu test cho send-id');
+  });
+
+  it('stops blocked at the round limit instead of looping forever', () => {
+    const orca = reviewOrca({ replies: { 'term-rev': [findings(1), findings(1)], 'term-main': [fix(), fix()] } });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => review(1, { run: orca.run })).toThrow(/review blocked — review did not agree within 2 round/);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.round).toBe(2);
+    expect(item.review?.messages.map((m) => m.from)).toEqual(['reviewer', 'main', 'reviewer', 'main']);
+    expect(logs.join('\n')).toContain('review blocked');
+  });
+
+  it('records blocked with one line when a mail cannot be sent', () => {
+    const orca = reviewOrca({
+      replies: { 'term-rev': [findings(1)], 'term-main': [fix()] },
+      failSend: 'terminal term-main is gone',
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => review(1, { run: orca.run })).toThrow(/review blocked/);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.error).toContain('term-main is gone');
+    expect(item.state).toBe('done');
+  });
+
+  it('reads the reviewer transcript when Orca can read it, and waits out a working turn', () => {
+    const orca = reviewOrca({
+      transcripts: { 's-rev': verdict(true) },
+      transcriptStates: ['working', 'done'],
+      replies: { 'term-main': [answer()] },
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })], { agent: 'claude' });
+    const item = review(1, { run: orca.run });
+    const launch = orca.launches[0];
+    expect(launch[launch.indexOf('--agent') + 1]).toBe('claude');
+    expect(orca.reads.some((args) => args[0] === 'agent' && args[1] === 'read')).toBe(true);
+    // The launch asked for the first findings itself, so only the ack is typed into a party.
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.messages.map((m) => `${m.from}:${m.kind}`)).toEqual(['reviewer:verdict', 'main:answer']);
+  });
+
+  it('waits the configured ceiling instead of the hardcoded one when the queue names it', () => {
+    const orca = reviewOrca();
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 1, turnTimeoutSeconds: 60 } })]);
+    let clock = 0;
+    expect(() => reviewTodo(home, 1, {
+      run: orca.run, cmd: 'orca-ide', reviewSleep: (ms) => { clock += ms; }, reviewPollMs: 10,
+      now: () => clock, log: (line) => logs.push(line),
+    })).toThrow(/within 60s/);
+    expect(clock).toBeGreaterThanOrEqual(60_000);
+  });
+
+  it('falls back to 1800s per turn when the queue names no ceiling', () => {
+    const orca = reviewOrca();
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 1 } })]);
+    let clock = 0;
+    expect(() => reviewTodo(home, 1, {
+      run: orca.run, cmd: 'orca-ide', reviewSleep: (ms) => { clock += ms; }, reviewPollMs: 10,
+      now: () => clock, log: (line) => logs.push(line),
+    })).toThrow(/within 1800s/);
+  });
+
+  it('refuses to review a running todo and needs a worktree to review', () => {
+    const orca = reviewOrca();
+    seedReview([baseItem(1, { state: 'running', worktreePath: wt(), reviewConfig: { enabled: true } })]);
+    expect(() => review(1, { run: orca.run })).toThrow(/only a done todo|review starts after/);
+    expect(orca.launches).toEqual([]);
+
+    seedReview([finished({ worktreePath: null, reviewConfig: { enabled: true } })]);
+    expect(() => review(1, { run: orca.run })).toThrow(/no worktree to review/);
+    expect(loadTodos(home).items[0].review?.state).toBe('blocked');
+    expect(orca.launches).toEqual([]);
+  });
+
+  it('parses only well-formed mail blocks and keeps the last one', () => {
+    const text = [
+      'noise <intec-mail kind="nope">x</intec-mail>',
+      findings(2, 'first'),
+      'more noise',
+      verdict(true),
+    ].join('\n');
+    expect(parseMailBlocks(text)).toEqual([
+      { kind: 'findings', text: 'first', blocking: 2 },
+      { kind: 'verdict', text: 'pass: còn 1 điểm' },
+    ]);
+    expect(parseMailBlocks('nothing here')).toEqual([]);
+  });
+
+  it('still falls back to the terminal when orca agent read exits non-zero for a pi agent', () => {
+    const orca = reviewOrca({ replies: { 'term-rev': [findings(2), verdict(true)], 'term-main': [fix(), answer()] } });
+    const run: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'agent' && args[1] === 'read') {
+        throw new Error('Command failed: orca-ide agent read\n{"ok":false,"error":{"code":"agent_no_transcript","message":"Orca can\'t read pi transcripts"}}');
+      }
+      return orca.run(_cmd, args);
+    };
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 3 } })]);
+    const item = review(1, { run });
+    expect(orca.reads.some((args) => args[0] === 'agent' && args[1] === 'read')).toBe(false);
+    expect(orca.reads.some((args) => args[0] === 'terminal' && args[1] === 'read')).toBe(true);
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.messages.map((m) => `${m.from}:${m.kind}`)).toEqual([
+      'reviewer:findings', 'main:fix', 'reviewer:verdict', 'main:answer',
+    ]);
+  });
+
+  it('records the orca error code instead of the exit, for a real agent read failure', () => {
+    const orca = reviewOrca();
+    const run: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'agent' && args[1] === 'read') {
+        return JSON.stringify({ ok: false, error: { code: 'agent_not_found', message: 'no such agent' } });
+      }
+      return orca.run(_cmd, args);
+    };
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => review(1, { run })).toThrow(/agent_not_found/);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.error).toContain('no such agent');
+    expect(item.review?.error).toContain('agent_not_found');
+  });
+
+  it('reads a pi reply from the session file when Orca has no transcript and the screen is bare', () => {
+    // Only the session file grows; a terminal read stays empty, so a pass proves the jsonl channel.
+    const orca = jsonlOrca({
+      reviewer: (nonce) => `<intec-mail nonce="${nonce}" kind="verdict">\npass\n</intec-mail>`,
+      worker: (nonce) => `<intec-mail nonce="${nonce}" kind="answer">\nđồng ý\n</intec-mail>`,
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    const item = review(1, { run: orca.run });
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.messages.map((m) => `${m.from}:${m.kind}:${m.text}`)).toEqual([
+      'reviewer:verdict:pass', 'main:answer:đồng ý',
+    ]);
+    expect(item.review && 'readVia' in item.review).toBe(false);
+    expect(item.reviewChannel?.via).toBe('jsonl');
+    expect(item.reviewChannel?.source).toContain(path.join('.pi', 'agent', 'sessions', piSessionDirName(wt())));
+    expect(orca.terminalReads).toBe(0);
+  });
+
+  it('satisfies a second round from the second block, never from the first one', () => {
+    // Both rounds carry the same nonce, so only the consumed-block counter separates them.
+    const orca = jsonlOrca({
+      reviewer: (nonce) => `<intec-mail nonce="${nonce}" kind="findings" blocking="1">\nthiếu test\n</intec-mail>`,
+      worker: (nonce) => `<intec-mail nonce="${nonce}" kind="fix">\nđã thêm test\n</intec-mail>`,
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => review(1, { run: orca.run })).toThrow(/did not agree within 2 round/);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.messages.map((m) => `${m.from}:${m.kind}`)).toEqual([
+      'reviewer:findings', 'main:fix', 'reviewer:findings', 'main:fix',
+    ]);
+    expect(item.review?.round).toBe(2);
+    // The round-1 findings may not stand in for round 2, so the loop really advanced.
+    expect(item.review?.state).toBe('blocked');
+  });
+
+  it('never reads the example block of its own prompt as a finding', () => {
+    const item = finished({ reviewConfig: { enabled: true, rounds: 3 } });
+    seedReview([item]);
+    const nonce = 'a1b2c3d4e5f60718';
+    const prompt = buildReviewPrompt(item, resolveReview(item, loadTodos(home)), nonce);
+    expect(prompt).toContain(nonce);
+    expect(prompt).toContain('<intec-mail nonce="<nonce>" kind="findings"');
+    expect(parseMailBlocks(prompt, { nonce })).toEqual([]);
+  });
+
+  it('reads the real reply, not the echoed prompt, in a terminal that carries the nonce', () => {
+    const orca = echoOrca({
+      'term-rev': [
+        (nonce) => `<intec-mail nonce="${nonce}" kind="findings" blocking="1">\nthiếu test\n</intec-mail>`,
+        (nonce) => `<intec-mail nonce="${nonce}" kind="verdict">\npass\n</intec-mail>`,
+      ],
+      'term-main': [
+        (nonce) => `<intec-mail nonce="${nonce}" kind="fix">\nđã thêm\n</intec-mail>`,
+        (nonce) => `<intec-mail nonce="${nonce}" kind="answer">\nđồng ý\n</intec-mail>`,
+      ],
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 3 } })]);
+    const item = review(1, { run: orca.run });
+    expect(orca.prompts[0]).toContain('<intec-mail nonce="<nonce>" kind="findings"');
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.messages.map((m) => `${m.from}:${m.kind}:${m.text}`)).toEqual([
+      'reviewer:findings:thiếu test', 'main:fix:đã thêm', 'reviewer:verdict:pass', 'main:answer:đồng ý',
+    ]);
+  });
+
+  it('fails with the round nonce when a terminal only echoes the prompt', () => {
+    const orca = echoOrca({});
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => review(1, { run: orca.run })).toThrow(/review blocked/);
+    const nonce = /nonce ([0-9a-f]{16})/.exec(orca.prompts[0])?.[1] ?? '';
+    expect(nonce).toMatch(/^[0-9a-f]{16}$/);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.messages).toEqual([]);
+    expect(item.review?.error).toContain(nonce);
+    expect(item.review?.error).toContain('term-rev');
+  });
+
+  it('never accepts the placeholder block when a cursor delta starts mid-prompt', () => {
+    const orca = reviewOrca();
+    // What `terminal read --cursor` can return once the nonce line has scrolled past.
+    const placeholder = [
+      '<intec-mail nonce="<nonce>" kind="findings" blocking="2">',
+      'Tóm tắt ≤1000 ký tự: điểm chặn, kèm file/dòng.',
+      '</intec-mail>',
+    ];
+    const run: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'terminal' && args[1] === 'read') {
+        const handle = args[args.indexOf('--terminal') + 1];
+        return JSON.stringify({
+          ok: true,
+          result: { terminal: { handle, status: 'running', tail: placeholder, nextCursor: 1 } },
+        });
+      }
+      return orca.run(_cmd, args);
+    };
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => review(1, { run })).toThrow(/review blocked/);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.messages).toEqual([]);
+    expect(item.review?.error).toContain('sent no review mail block with nonce');
+  });
+
+  it('still parses a mail block written before the nonce protocol', () => {
+    const text = [
+      '<intec-mail kind="findings" blocking="1">\ncũ\n</intec-mail>',
+      '<intec-mail nonce="ffffffffffffffff" kind="verdict">\npass\n</intec-mail>',
+    ].join('\n');
+    expect(parseMailBlocks(text)).toEqual([
+      { kind: 'findings', text: 'cũ', blocking: 1 },
+      { kind: 'verdict', text: 'pass' },
+    ]);
+    expect(parseMailBlocks(text, { nonce: 'ffffffffffffffff' })).toEqual([{ kind: 'verdict', text: 'pass' }]);
+  });
+
+  it('tells a reused reviewer the nonce of this run before its first answer', () => {
+    const orca = reviewOrca({ storedReviewer: true, replies: { 'term-rev': [verdict(true)], 'term-main': [answer()] } });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      reviewOrcaSessionId: 's-rev',
+      review: { state: 'running', round: 1, attempt: 1, messages: [], reviewerTerminal: 'term-rev' },
+    })]);
+    expect(orca.launches).toEqual([]);
+    const item = review(1, { run: orca.run });
+    expect(orca.sends.map((args) => args[args.indexOf('--terminal') + 1])).toEqual(['term-rev', 'term-main']);
+    expect(orca.sends[0].join(' ')).toMatch(/\[intec-review vòng 1 nonce [0-9a-f]{16}\]/);
+    expect(item.review?.state).toBe('agreed');
+  });
+
+  it('reuses a reviewer whose terminal is still open even when Orca returned no session id', () => {
+    const orca = reviewOrca({ storedReviewer: true, replies: { 'term-rev': [verdict(true)], 'term-main': [answer()] } });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      reviewOrcaSessionId: null,
+      review: { state: 'running', round: 1, attempt: 1, messages: [], reviewerTerminal: 'term-rev' },
+    })]);
+    // Two pi terminals live in the worktree: the stored reviewer must not read as the worker.
+    const item = review(1, { run: orca.run });
+    expect(orca.launches).toEqual([]);
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.mainTerminal).toBe('term-main');
+  });
+
+  it('never reuses the terminal of a blocked attempt for the next attempt', () => {
+    const orca = reviewOrca({
+      storedReviewer: true,
+      replies: { 'term-rev': [verdict(true)], 'term-main': [answer()] },
+    });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      reviewOrcaSessionId: 's-old',
+      review: {
+        state: 'blocked', round: 2, attempt: 1, messages: [], reviewerTerminal: 'term-rev',
+      },
+    })]);
+    const item = review(1, { run: orca.run });
+    // No `--attempt`, so this opens attempt 2: a fresh reviewer is launched instead of typing into
+    // the terminal the blocked attempt left behind.
+    expect(orca.launches).toHaveLength(1);
+    expect(orca.launches[0][orca.launches[0].indexOf('--prompt') + 1]).toContain('attempt=2');
+    expect(item.review?.attempt).toBe(2);
+    expect(item.review?.state).toBe('agreed');
+  });
+
+  it('launches a new reviewer when the stored reviewer terminal is gone', () => {
+    const orca = reviewOrca({ replies: { 'term-rev': [verdict(true)], 'term-main': [answer()] } });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      reviewOrcaSessionId: 's-old',
+      review: { state: 'blocked', round: 1, attempt: 1, messages: [], reviewerTerminal: 'term-gone' },
+    })]);
+    const item = review(1, { run: orca.run });
+    expect(orca.launches).toHaveLength(1);
+    expect(item.review?.reviewerTerminal).toBe('term-rev');
+    expect(item.review?.state).toBe('agreed');
+  });
+
+  it('shows a simulated review tree with the real finding, not the prompt example', () => {
+    const orca = echoOrca({
+      'term-rev': [
+        (nonce) => `<intec-mail nonce="${nonce}" kind="findings" blocking="1">\nthiếu test cho send-id\n</intec-mail>`,
+        (nonce) => `<intec-mail nonce="${nonce}" kind="verdict">\npass\n</intec-mail>`,
+      ],
+      'term-main': [
+        (nonce) => `<intec-mail nonce="${nonce}" kind="fix">\nđã thêm test\n</intec-mail>`,
+        (nonce) => `<intec-mail nonce="${nonce}" kind="answer">\nđồng ý\n</intec-mail>`,
+      ],
+    });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 3 } })]);
+    review(1, { run: orca.run });
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, {}, ['show', '1']);
+    } finally {
+      console.log = original;
+    }
+    const shown = out.join('\n');
+    expect(shown).toContain('#1  job-1  done  branch feat/job-1');
+    expect(shown).toContain('review  agreed');
+    expect(shown).toContain('reviewer findings 1 blocking: thiếu test cho send-id');
+    expect(shown).toContain('main     fix');
+    expect(shown).toContain('⇒ reviewer pass + worker xác nhận');
+    expect(shown).not.toContain('Tóm tắt ≤1000');
+  });
+
+  /** A fake whose terminals echo everything typed into them, as a real terminal does. */
+  function echoOrca(replies: Record<string, ((nonce: string) => string)[]>): { run: OrcaRun; prompts: string[] } {
+    const prompts: string[] = [];
+    const sent: Record<string, string[]> = {};
+    const current: Record<string, string> = {};
+    const queue = new Map(Object.entries(replies).map(([handle, list]) => [handle, [...list]]));
+    const terminals = [{ handle: 'term-main', connected: true, writable: true, agentIdentity: 'pi' }];
+    const nonceOf = (): string => /nonce ([0-9a-f]{16})/.exec(prompts[0] ?? '')?.[1] ?? '';
+    const next = (handle: string): void => {
+      const template = queue.get(handle)?.shift();
+      current[handle] = template ? template(nonceOf()) : '';
+    };
+    const echo = (handle: string, text: string): void => {
+      sent[handle] = [...(sent[handle] ?? []), text];
+    };
+    const run: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'repo' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }] } });
+      }
+      if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+      if (args[0] === 'terminal' && args[1] === 'list') return JSON.stringify({ ok: true, result: { terminals } });
+      if (args[0] === 'agent' && args[1] === 'launch') {
+        const prompt = args[args.indexOf('--prompt') + 1];
+        prompts.push(prompt);
+        if (!terminals.some((t) => t.handle === 'term-rev')) {
+          terminals.push({ handle: 'term-rev', connected: true, writable: true, agentIdentity: 'pi' });
+        }
+        // The launched agent shows the brief in its terminal, exactly like a person would see it.
+        echo('term-rev', prompt);
+        next('term-rev');
+        return JSON.stringify({
+          ok: true,
+          result: {
+            launch: {
+              outcome: { kind: 'terminal', handle: 'term-rev', sessionId: 's-rev' },
+              prompt: { outcome: 'handed-to-terminal' },
+              receipt: { detail: 'started in a terminal' },
+              operationId: 'op-rev',
+            },
+          },
+        });
+      }
+      if (args[0] === 'terminal' && args[1] === 'send') {
+        const handle = args[args.indexOf('--terminal') + 1];
+        echo(handle, args[args.indexOf('--text') + 1]);
+        next(handle);
+        return JSON.stringify({ ok: true, result: {} });
+      }
+      if (args[0] === 'terminal' && args[1] === 'read') {
+        const handle = args[args.indexOf('--terminal') + 1];
+        const tail = [...(sent[handle] ?? []).join('\n').split('\n'), ...(current[handle] ?? '').split('\n')];
+        return JSON.stringify({ ok: true, result: { terminal: { handle, status: 'running', tail, nextCursor: 1 } } });
+      }
+      if (args[0] === 'agent' && args[1] === 'read') {
+        throw new Error('Command failed: orca-ide agent read\n{"ok":false,"error":{"code":"agent_no_transcript","message":"Orca can\'t read pi transcripts"}}');
+      }
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+    return { run, prompts };
+  }
+
+  /**
+   * A fake whose two agents answer only in pi's session file: no transcript, and a terminal with a
+   * bare screen. A review that agrees here proves the jsonl channel is what carried the mail.
+   */
+  function jsonlOrca(replies: { reviewer: (nonce: string) => string; worker: (nonce: string) => string }) {
+    let nonce = '';
+    let terminalReads = 0;
+    const terminals = [{ handle: 'term-main', connected: true, writable: true, agentIdentity: 'pi' }];
+    // pi keeps one session file per agent, so each terminal writes to its own file.
+    const append = (handle: string, role: 'user' | 'assistant', text: string): void => {
+      const dir = path.join(home, '.pi', 'agent', 'sessions', piSessionDirName(wt()));
+      fs.mkdirSync(dir, { recursive: true });
+      const line = JSON.stringify({ type: 'message', message: { role, content: [{ type: 'text', text }] } });
+      fs.appendFileSync(path.join(dir, `${handle}.jsonl`), `${line}\n`);
+    };
+    const run: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'repo' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }] } });
+      }
+      if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+      if (args[0] === 'terminal' && args[1] === 'list') return JSON.stringify({ ok: true, result: { terminals } });
+      if (args[0] === 'agent' && args[1] === 'read') {
+        return JSON.stringify({ ok: false, error: { code: 'agent_no_transcript', message: 'pi has no transcript' } });
+      }
+      if (args[0] === 'agent' && args[1] === 'launch') {
+        const prompt = args[args.indexOf('--prompt') + 1];
+        nonce = askedNonce(prompt) || nonce;
+        if (!terminals.some((t) => t.handle === 'term-rev')) {
+          terminals.push({ handle: 'term-rev', connected: true, writable: true, agentIdentity: 'pi' });
+        }
+        append('term-rev', 'user', prompt);
+        append('term-rev', 'assistant', replies.reviewer(nonce));
+        return JSON.stringify({
+          ok: true,
+          result: {
+            launch: {
+              outcome: { kind: 'terminal', handle: 'term-rev', sessionId: null },
+              prompt: { outcome: 'handed-to-terminal' },
+              receipt: { detail: 'started in a terminal' },
+              operationId: 'op-rev',
+            },
+          },
+        });
+      }
+      if (args[0] === 'terminal' && args[1] === 'send') {
+        const handle = args[args.indexOf('--terminal') + 1];
+        const text = args[args.indexOf('--text') + 1];
+        nonce = askedNonce(text) || nonce;
+        append(handle, 'user', text);
+        if (handle === 'term-main') append(handle, 'assistant', replies.worker(nonce));
+        if (handle === 'term-rev') append(handle, 'assistant', replies.reviewer(nonce));
+        return JSON.stringify({ ok: true, result: {} });
+      }
+      if (args[0] === 'terminal' && args[1] === 'read') {
+        terminalReads += 1;
+        const handle = args[args.indexOf('--terminal') + 1];
+        return JSON.stringify({
+          ok: true,
+          result: { terminal: { handle, status: 'running', tail: [], nextCursor: 1 } },
+        });
+      }
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+    return {
+      run,
+      get terminalReads(): number { return terminalReads; },
+    };
+  }
+});
+
+describe('review in a queue pass', () => {
+  const wt = (): string => worktreeFor('review-1');
+  const running = (reviewConfig?: TodoItem['reviewConfig']): TodoItem => baseItem(1, {
+    state: 'running',
+    worktreePath: wt(),
+    ...(reviewConfig ? { reviewConfig } : {}),
+  });
+
+  interface SpawnedJob { id: number; attempt: number; logPath: string }
+
+  /** The pass never spawns a real child in a test; it records the claim it would have spawned. */
+  function spawnRecorder(pid = 4242): { spawned: SpawnedJob[]; spawnReview: ReviewSpawn; pidAlive: (pid: number) => boolean } {
+    const spawned: SpawnedJob[] = [];
+    return {
+      spawned,
+      spawnReview: (job) => {
+        spawned.push({ id: job.id, attempt: job.attempt, logPath: job.logPath });
+        return { pid };
+      },
+      pidAlive: () => true,
+    };
+  }
+
+  it('launches nothing when review is off, and claims one detached attempt when it is on', () => {
+    const logs: string[] = [];
+    const off = reviewOrcaPass();
+    const offSpawn = spawnRecorder();
+    seed([running()]);
+    runQueue(home, {
+      run: off.run, cmd: 'orca-ide', log: (line) => logs.push(line), spawnReview: offSpawn.spawnReview,
+    });
+    expect(stateOf(1)).toBe('done');
+    expect(offSpawn.spawned).toEqual([]);
+    expect(off.launches).toEqual([]);
+
+    const on = reviewOrcaPass({ replies: { 'term-rev': ['<intec-mail kind="verdict">pass</intec-mail>'], 'term-main': ['<intec-mail kind="answer">ok</intec-mail>'] } });
+    seed([running({ enabled: true, rounds: 2 })]);
+    const spawn = spawnRecorder();
+    const report = runQueue(home, {
+      run: on.run, cmd: 'orca-ide', log: (line) => logs.push(line),
+      spawnReview: spawn.spawnReview, pidAlive: spawn.pidAlive,
+    });
+    expect(report.completed).toEqual([1]);
+    // The pass claims and spawns, and returns without launching anything itself.
+    expect(spawn.spawned).toHaveLength(1);
+    expect(spawn.spawned[0].attempt).toBe(1);
+    expect(on.launches).toEqual([]);
+    const claimed = loadTodos(home).items[0].review;
+    expect(claimed?.state).toBe('queued');
+    expect(claimed?.attempt).toBe(1);
+    expect(claimed?.pid).toBe(4242);
+    expect(claimed?.logPath).toBe(reviewLogPath(home, 1, 1));
+
+    // The detached child then runs the conversation for exactly that attempt.
+    const item = reviewTodo(home, 1, {
+      run: on.run, cmd: 'orca-ide', attempt: 1,
+      reviewSleep: () => {}, reviewPollMs: 10, reviewTimeoutMs: 1_000,
+      log: (line) => logs.push(line),
+    });
+    expect(on.launches).toHaveLength(1);
+    expect(on.launches[0][on.launches[0].indexOf('--worktree') + 1]).toBe(`path:${wt()}`);
+    expect(item.review?.state).toBe('agreed');
+  });
+
+  it('keeps the pass going when the review child fails to send', () => {
+    const logs: string[] = [];
+    const orca = reviewOrcaPass({
+      replies: { 'term-rev': ['<intec-mail kind="findings" blocking="1">x</intec-mail>'] },
+      failSend: 'terminal send failed',
+    });
+    seed([running({ enabled: true, rounds: 2 }), baseItem(2)], 2);
+    const spawn = spawnRecorder();
+    const report = runQueue(home, {
+      run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line),
+      spawnReview: spawn.spawnReview, pidAlive: spawn.pidAlive,
+    });
+    expect(report.dispatched).toEqual([2]);
+    expect(stateOf(1)).toBe('done');
+    // The child records its own stop reason; the pass itself never blocks on it.
+    expect(() => reviewTodo(home, 1, {
+      run: orca.run, cmd: 'orca-ide', attempt: 1,
+      reviewSleep: () => {}, reviewPollMs: 10, reviewTimeoutMs: 1_000,
+      log: (line) => logs.push(line),
+    })).toThrow(/review blocked/);
+    expect(loadTodos(home).items[0].review?.state).toBe('blocked');
+    expect(logs.join('\n')).toContain('review blocked');
+  });
+});
+
+
+describe('review lifecycle', () => {
+  /** Only `agent list` is reachable: nothing is dispatched in these passes. */
+  const idleOrca: OrcaRun = (_cmd, args) => {
+    if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+    throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+  };
+  const done = (overrides: Partial<TodoItem> = {}): TodoItem => baseItem(1, {
+    state: 'done',
+    worktreePath: worktreeFor('job-1'),
+    branch: 'feat/job-1',
+    orcaSessionId: 's-main',
+    reviewConfig: { enabled: true, rounds: 2 },
+    ...overrides,
+  });
+
+  function passOf(pid = 777): { spawned: { id: number; attempt: number; logPath: string }[]; opts: Parameters<typeof runQueue>[1] } {
+    const spawned: { id: number; attempt: number; logPath: string }[] = [];
+    return {
+      spawned,
+      opts: {
+        run: idleOrca,
+        cmd: 'orca-ide',
+        log: (line: string) => logs.push(line),
+        spawnReview: (job) => {
+          spawned.push({ id: job.id, attempt: job.attempt, logPath: job.logPath });
+          return { pid };
+        },
+        pidAlive: () => true,
+      },
+    };
+  }
+
+  it('round-trips attempt, pid, startedAt, logPath and the queued state', () => {
+    seed([done()]);
+    const queue = loadTodos(home);
+    queue.items[0].review = {
+      state: 'queued',
+      round: 0,
+      attempt: 3,
+      messages: [],
+      startedAt: '2026-12-04T01:00:00.000Z',
+      pid: 4242,
+      logPath: '/state/logs/review-1-3.log',
+    };
+    saveTodos(home, queue);
+    const review = loadTodos(home).items[0].review;
+    expect(review).toEqual({
+      state: 'queued',
+      round: 0,
+      attempt: 3,
+      messages: [],
+      startedAt: '2026-12-04T01:00:00.000Z',
+      pid: 4242,
+      logPath: '/state/logs/review-1-3.log',
+    });
+  });
+
+  it('starts for any done todo without a review, not only the one that just finished', () => {
+    // No worker finished in this pass: the todo was already done before the restart.
+    const pass = passOf();
+    seed([done()]);
+    runQueue(home, pass.opts);
+    expect(pass.spawned).toEqual([{ id: 1, attempt: 1, logPath: reviewLogPath(home, 1, 1) }]);
+    expect(loadTodos(home).items[0].review?.state).toBe('queued');
+  });
+
+  it('claims once across two passes and keeps the attempt monotonic', () => {
+    const pass = passOf();
+    seed([done()]);
+    runQueue(home, pass.opts);
+    runQueue(home, pass.opts);
+    expect(pass.spawned).toHaveLength(1);
+    expect(loadTodos(home).items[0].review?.attempt).toBe(1);
+    expect(reviewsToStart(loadTodos(home))).toEqual([]);
+  });
+
+  it('caps parallel reviews with defaults.review.maxParallel', () => {
+    seed([
+      done({ id: 1 }),
+      done({ id: 2, worktreePath: worktreeFor('job-2') }),
+      done({ id: 3, worktreePath: worktreeFor('job-3') }),
+    ], 2, {
+      agent: 'pi', model: 'litellm/m', effort: null, review: { enabled: true, maxParallel: 1 },
+    });
+    expect(maxParallelReviews(loadTodos(home))).toBe(1);
+    const pass = passOf();
+    runQueue(home, pass.opts);
+    expect(pass.spawned.map((job) => job.id)).toEqual([1]);
+    expect(loadTodos(home).items.map((item) => item.review?.state ?? '-')).toEqual(['queued', '-', '-']);
+  });
+
+  it('blocks a claim whose child died, quotes the log tail and notifies once', () => {
+    seed([done({ notifyThread: 'thread-1' })]);
+    const claim = passOf(999);
+    runQueue(home, claim.opts);
+    const logPath = loadTodos(home).items[0].review!.logPath!;
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.writeFileSync(logPath, 'starting review\nerror: boom in the reviewer\n');
+
+    const sent: { thread: string; text: string; sendId: string }[] = [];
+    const next = passOf(999);
+    const report = runQueue(home, {
+      ...next.opts,
+      pidAlive: () => false,
+      notify: (thread, text, sendId) => {
+        sent.push({ thread, text, sendId });
+        return { ok: true };
+      },
+    });
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.pid).toBeUndefined();
+    expect(item.review?.error).toContain('pid 999');
+    expect(item.review?.error).toContain('boom in the reviewer');
+    expect(report.blocked).toContain(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toContain('#1 review blocked · be');
+    expect(sent[0].sendId).toBe('intec-todo-1-review-blocked-a1');
+    expect(item.notified).toEqual(['review-blocked#1']);
+  });
+
+  it('blocks when the child cannot be spawned and notifies the blocked review', () => {
+    seed([done({ notifyThread: 'thread-1' })]);
+    const sent: { thread: string; text: string; sendId: string }[] = [];
+    const notify = (thread: string, text: string, sendId: string): { ok: true } => {
+      sent.push({ thread, text, sendId });
+      return { ok: true };
+    };
+    const jobs: { id: number; attempt: number; logPath: string }[] = [];
+    runQueue(home, {
+      run: idleOrca, cmd: 'orca-ide', log: (line) => logs.push(line), notify,
+      spawnReview: (job) => {
+        jobs.push({ id: job.id, attempt: job.attempt, logPath: job.logPath });
+        return { pid: null, error: 'spawn EACCES' };
+      },
+    });
+    expect(jobs).toHaveLength(1);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.error).toContain('spawn EACCES');
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toContain('review blocked');
+  });
+
+  it('exits quietly when a person approved while the review was queued', () => {
+    seed([done({ notifyThread: 'thread-1' })]);
+    const pass = passOf();
+    runQueue(home, pass.opts);
+    const queue = loadTodos(home);
+    queue.items[0].state = 'approved';
+    saveTodos(home, queue);
+
+    const sent: unknown[] = [];
+    const item = reviewTodo(home, 1, {
+      run: idleOrca, cmd: 'orca-ide', attempt: 1,
+      log: (line) => logs.push(line),
+      notify: (thread, text, sendId) => {
+        sent.push({ thread, text, sendId });
+        return { ok: true };
+      },
+    });
+    expect(item.review?.state).toBe('idle');
+    expect(sent).toEqual([]);
+    expect(logs.join('\n')).toContain('review bỏ qua');
+  });
+
+  it('blocks a done todo whose review cannot start (no worktree) and reports it once', () => {
+    seed([done({ worktreePath: null, notifyThread: 'thread-1' })]);
+    const sent: { thread: string; text: string; sendId: string }[] = [];
+    const spawned: unknown[] = [];
+    const report = runQueue(home, {
+      run: idleOrca,
+      cmd: 'orca-ide',
+      log: (line) => logs.push(line),
+      notify: (thread, text, sendId) => {
+        sent.push({ thread, text, sendId });
+        return { ok: true };
+      },
+      spawnReview: (job) => {
+        spawned.push(job);
+        return { pid: 5150 };
+      },
+      pidAlive: () => true,
+    });
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.attempt).toBe(1);
+    expect(item.review?.error).toContain('worktree');
+    expect(spawned).toEqual([]);
+    expect(report.blocked).toContain(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toContain('#1 review blocked · be');
+    expect(sent[0].sendId).toBe('intec-todo-1-review-blocked-a1');
+    expect(item.notified).toEqual(['review-blocked#1']);
+  });
+
+  it('blocks a done todo whose review has no model anywhere', () => {
+    seed([done({ notifyThread: 'thread-1' })], 2, {
+      agent: 'pi', model: null, effort: null, review: { enabled: true },
+    });
+    const sent: { text: string }[] = [];
+    runQueue(home, {
+      run: idleOrca,
+      cmd: 'orca-ide',
+      log: (line) => logs.push(line),
+      notify: (thread, text, sendId) => {
+        sent.push({ text });
+        return { ok: true };
+      },
+      spawnReview: () => ({ pid: 5151 }),
+      pidAlive: () => true,
+    });
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.error).toContain(MISSING_MODEL_ERROR);
+    expect(item.review?.error).toContain('review.model');
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toContain('review blocked');
+  });
+
+  it('does not reopen a concluded attempt when a late child arrives', () => {
+    seed([done({
+      review: { state: 'blocked', round: 2, attempt: 1, messages: [], error: 'old failure' },
+    })]);
+    const item = reviewTodo(home, 1, { run: idleOrca, cmd: 'orca-ide', attempt: 1, log: (line) => logs.push(line) });
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.attempt).toBe(1);
+    expect(item.review?.error).toBe('old failure');
+    expect(logs.join('\n')).toContain('attempt 1 đã bị thay');
+  });
+
+  it('opens attempt 2 by hand after a blocked attempt', () => {
+    seed([done({
+      notifyThread: 'thread-1',
+      notifyGaveUp: '2026-12-04T01:00:00.000Z',
+      notifyGaveUpKey: 'thread-1|review-blocked#1',
+      notifyAttempts: 3,
+      review: { state: 'blocked', round: 2, attempt: 1, messages: [], error: 'round limit' },
+    })]);
+    // No terminal exists in this fixture, so attempt 2 fails again — but it is a new attempt.
+    expect(() => reviewTodo(home, 1, {
+      run: idleOrca, cmd: 'orca-ide', reviewSleep: () => {}, reviewPollMs: 10, reviewTimeoutMs: 1_000,
+      log: (line) => logs.push(line),
+    })).toThrow(/review blocked/);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.attempt).toBe(2);
+    expect(item.review?.state).toBe('blocked');
+    // A new attempt is a new message: the give-up of attempt 1 does not carry over, and the
+    // retry budget starts again from 1 (the immediate blocked notification already used it).
+    expect(item.notifyGaveUp).toBeUndefined();
+    expect(item.notifyAttempts).toBe(1);
+  });
+});
+
+describe('review notifications', () => {
+  const done = (overrides: Partial<TodoItem> = {}): TodoItem => baseItem(1, {
+    state: 'done',
+    worktreePath: worktreeFor('job-1'),
+    branch: 'feat/job-1',
+    reviewConfig: { enabled: true },
+    notifyThread: 'thread-1',
+    ...overrides,
+  });
+
+  it('sends no done message while the review is missing, queued or running', () => {
+    for (const review of [
+      undefined,
+      { state: 'queued' as const, round: 0, attempt: 1, messages: [] },
+      { state: 'running' as const, round: 1, attempt: 1, messages: [] },
+    ]) {
+      seed([done(review ? { review } : {})]);
+      expect(pendingNotifications(loadTodos(home))).toEqual([]);
+    }
+  });
+
+  it('keeps the plain done message when review is disabled', () => {
+    seed([done({ reviewConfig: { enabled: false } })]);
+    const events = pendingNotifications(loadTodos(home));
+    expect(events.map((event) => event.key)).toEqual(['done#0']);
+  });
+
+  it('reports review agreed once, with its own send id, and never again', () => {
+    seed([done({ review: { state: 'agreed', round: 2, attempt: 1, messages: [] } })]);
+    const events = pendingNotifications(loadTodos(home));
+    expect(events).toHaveLength(1);
+    expect(events[0].key).toBe('review-agreed#1');
+    expect(events[0].line).toBe(`#1 review agreed · be · branch feat/job-1 · worktree ${worktreeFor('job-1')}`);
+    expect(notificationSendId(events)).toBe('intec-todo-1-review-agreed-a1');
+
+    const queue = loadTodos(home);
+    queue.items[0].notified = ['review-agreed#1'];
+    saveTodos(home, queue);
+    expect(pendingNotifications(loadTodos(home))).toEqual([]);
+  });
+
+  it('reports review blocked with the verbatim reason and reports the next attempt separately', () => {
+    seed([done({ review: { state: 'blocked', round: 2, attempt: 1, messages: [], error: 'review did not agree within 2 round(s)' } })]);
+    const first = pendingNotifications(loadTodos(home));
+    expect(first).toHaveLength(1);
+    expect(first[0].line).toBe('#1 review blocked · be: review did not agree within 2 round(s)');
+    expect(notificationSendId(first)).toBe('intec-todo-1-review-blocked-a1');
+
+    const queue = loadTodos(home);
+    queue.items[0].notified = ['review-blocked#1'];
+    queue.items[0].review = { state: 'agreed', round: 1, attempt: 2, messages: [] };
+    saveTodos(home, queue);
+    const second = pendingNotifications(loadTodos(home));
+    expect(second.map((event) => event.key)).toEqual(['review-agreed#2']);
+    expect(notificationSendId(second)).toBe('intec-todo-1-review-agreed-a2');
+    expect(SEND_ID_PATTERN.test(notificationSendId(second))).toBe(true);
+  });
+
+  it('falls back to defaults.notifyThread at send time and lets the item thread win', () => {
+    seed([done({ notifyThread: undefined })], 2, {
+      agent: 'pi', model: 'litellm/m', effort: null, notifyThread: 'thread-default', review: { enabled: true },
+    });
+    let item = loadTodos(home).items[0];
+    item.review = { state: 'agreed', round: 1, attempt: 1, messages: [] };
+    saveTodos(home, { ...loadTodos(home), items: [item] });
+    expect(pendingNotifications(loadTodos(home))[0].thread).toBe('thread-default');
+
+    item = loadTodos(home).items[0];
+    item.notifyThread = 'thread-own';
+    item.notified = ['review-agreed#1'];
+    item.review = { state: 'agreed', round: 1, attempt: 2, messages: [] };
+    saveTodos(home, { ...loadTodos(home), items: [item] });
+    const events = pendingNotifications(loadTodos(home));
+    expect(events[0].thread).toBe('thread-own');
+  });
+
+  it('re-arms a gave-up send when the attempt changes', () => {
+    seed([done({
+      notifyGaveUp: '2026-12-04T01:00:00.000Z',
+      notifyGaveUpKey: 'thread-1|review-agreed#1',
+      notifyAttempts: 3,
+      review: { state: 'agreed', round: 1, attempt: 1, messages: [] },
+    })]);
+    // The attempt that gave up stays unsent; a newer attempt is news again.
+    expect(pendingNotifications(loadTodos(home))).toEqual([]);
+    const queue = loadTodos(home);
+    queue.items[0].review = { state: 'agreed', round: 1, attempt: 2, messages: [] };
+    saveTodos(home, queue);
+    const events = pendingNotifications(loadTodos(home));
+    expect(events.map((event) => event.key)).toEqual(['review-agreed#2']);
+    expect(events[0].thread).toBe('thread-1');
+  });
+});
+
+describe('review display', () => {
+  const withReview = (): TodoItem => baseItem(1, {
+    state: 'done',
+    branch: 'fix/notify-send-id',
+    worktreePath: '/w/job-1',
+    review: {
+      state: 'agreed',
+      round: 2,
+      messages: [
+        { at: '2026-12-03T02:12:00.000Z', from: 'reviewer', kind: 'findings', text: 'send-id còn #', blocking: 2 },
+        { at: '2026-12-03T02:20:00.000Z', from: 'main', kind: 'fix', text: 'đã đổi sang [A-Za-z0-9_-]{16,80}' },
+        { at: '2026-12-03T02:28:00.000Z', from: 'reviewer', kind: 'verdict', text: 'pass' },
+      ],
+    },
+  });
+
+  it('names the channel that delivered the reply and the per-turn ceiling', () => {
+    const item = withReview();
+    item.reviewChannel = { via: 'jsonl', source: '/home/vif/.pi/agent/sessions/--w-job-1--/s.jsonl' };
+    seed([item], 2, { agent: 'pi', model: 'litellm/m', effort: null, review: { turnTimeoutSeconds: 2400 } });
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, {}, ['show', '1']);
+    } finally {
+      console.log = original;
+    }
+    expect(out.join('\n')).toContain(
+      '↳ đọc jsonl:/home/vif/.pi/agent/sessions/--w-job-1--/s.jsonl  ·  trần 2400s/lượt',
+    );
+  });
+
+  it('does not invent a channel for a review recorded before channels were kept', () => {
+    const item = withReview();
+    item.review = { ...item.review!, reviewerTerminal: 'term-rev' };
+    seed([item]);
+    const lines = todoShowLines(item, loadTodos(home));
+    const line = lines.find((l) => l.includes('trần ')) ?? '';
+    expect(line).toContain('↳ đọc chưa ghi');
+    expect(line).not.toContain('term-rev');
+    expect(line).toContain('trần 1800s/lượt');
+  });
+
+  it('prints the tree for todo show, and review: - without a review', () => {
+    seed([withReview(), baseItem(2, { state: 'done' })]);
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, {}, ['show', '1']);
+      const text = out.join('\n');
+      expect(text).toContain('#1  job-1  done  branch fix/notify-send-id');
+      expect(text).toContain('worktree /w/job-1');
+      expect(text).toMatch(/└─ review {2}agreed {2}\(attempt \d+, 2 lượt/);
+      expect(text).toMatch(/\d\d:\d\d reviewer findings 2 blocking: send-id còn #/);
+      expect(text).toContain('main     fix');
+      expect(text).toContain('⇒ reviewer pass + worker xác nhận');
+
+      out.length = 0;
+      todoCommand(home, {}, ['show', '2']);
+      expect(out.join('\n')).toContain('review: -');
+    } finally {
+      console.log = original;
+    }
+  });
+
+  it('shows a blocked review with its reason', () => {
+    const item = withReview();
+    item.review = { ...item.review!, state: 'blocked', error: 'review did not agree within 2 round(s)' };
+    seed([item]);
+    const lines = todoShowLines(item);
+    expect(lines.join('\n')).toContain('review  blocked');
+    expect(lines.join('\n')).toContain('✗ review did not agree within 2 round(s)');
+    expect(lines.join('\n')).toContain('⇒ dừng');
+  });
+
+  it('puts review in todo list --json and a short column in the table', () => {
+    seed([withReview(), baseItem(2, { state: 'done' })]);
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, { json: true }, ['list']);
+      const items = JSON.parse(out.join('\n')).items as { id: number; review?: { state: string } }[];
+      expect(items[0].review?.state).toBe('agreed');
+      expect(items[1].review).toBeUndefined();
+
+      out.length = 0;
+      todoCommand(home, {}, ['list']);
+      const table = out.join('\n');
+      expect(table).toMatch(/\breview\b/);
+      expect(table).toContain('agreed');
+    } finally {
+      console.log = original;
+    }
+  });
+});
+
+/** A pass-level fake: one main terminal, one reviewer launch, replies keyed by handle. */
+function reviewOrcaPass(options: {
+  replies?: Record<string, string[]>;
+  failSend?: string | null;
+} = {}): { run: OrcaRun; launches: string[][] } {
+  const launches: string[][] = [];
+  const queue = new Map(Object.entries(options.replies ?? {}).map(([key, value]) => [key, [...value]]));
+  const current: Record<string, string> = {};
+  const terminals = [{ handle: 'term-main', connected: true, writable: true, agentIdentity: 'pi' }];
+  let nonce = '';
+  const run: OrcaRun = (_cmd, args) => {
+    if (args[0] === 'repo' && args[1] === 'list') {
+      return JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }] } });
+    }
+    if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+    if (args[0] === 'terminal' && args[1] === 'list') return JSON.stringify({ ok: true, result: { terminals } });
+    if (args[0] === 'terminal' && args[1] === 'send') {
+      if (options.failSend) throw new Error(options.failSend);
+      nonce = askedNonce(args[args.indexOf('--text') + 1]) || nonce;
+      const handle = args[args.indexOf('--terminal') + 1];
+      current[handle] = queue.get(handle)?.shift() ?? '';
+      return JSON.stringify({ ok: true, result: {} });
+    }
+    if (args[0] === 'terminal' && args[1] === 'read') {
+      const handle = args[args.indexOf('--terminal') + 1];
+      const tail = withNonce(current[handle] ?? '', nonce);
+      return JSON.stringify({
+        ok: true,
+        result: { terminal: { handle, status: 'running', tail: tail.split('\n'), nextCursor: 3 } },
+      });
+    }
+    if (args[0] === 'agent' && args[1] === 'read') {
+      return JSON.stringify({ ok: false, error: { code: 'agent_no_transcript', message: 'no transcript' } });
+    }
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      launches.push(args);
+      nonce = askedNonce(args[args.indexOf('--prompt') + 1]) || nonce;
+      terminals.push({ handle: 'term-rev', connected: true, writable: true, agentIdentity: 'pi' });
+      current['term-rev'] = queue.get('term-rev')?.shift() ?? '';
+      return JSON.stringify({
+        ok: true,
+        result: {
+          launch: {
+            outcome: { kind: 'terminal', handle: 'term-rev', sessionId: 's-rev' },
+            prompt: { outcome: 'handed-to-terminal' },
+            receipt: { detail: 'started in a terminal' },
+          },
+        },
+      });
+    }
+    if (args[0] === 'worktree' && args[1] === 'create') {
+      const name = created(args);
+      const worktreePath = worktreeFor(name);
+      return JSON.stringify({
+        ok: true,
+        result: {
+          worktree: { id: `repo-be::${worktreePath}`, path: worktreePath, branch: `refs/heads/${name}` },
+          launch: { outcome: { kind: 'terminal', handle: `term-${name}` }, prompt: { outcome: 'handed-to-terminal' } },
+        },
+      });
+    }
+    throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+  };
+  return { run, launches };
+}
+
+describe('timetable', () => {
+  const readYaml = (): Record<string, unknown> =>
+    YAML.parse(fs.readFileSync(todosPath(home), 'utf-8')) as Record<string, unknown>;
+
+  it('accepts the documented interval bounds and rejects anything outside them', () => {
+    seed([]);
+    updateQueueSettings(home, { timer: { intervalSeconds: 30 } });
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 30 });
+    updateQueueSettings(home, { timer: { intervalSeconds: 900 } });
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 900 });
+
+    for (const bad of [29, 901, 90.5]) {
+      expect(() => updateQueueSettings(home, { timer: { intervalSeconds: bad } })).toThrow(/between 30 and 900 seconds/);
+      expect(loadTodos(home).timer).toEqual({ intervalSeconds: 900 });
+    }
+  });
+
+  it('rejects a malformed window and leaves the saved schedule untouched', () => {
+    seed([]);
+    updateQueueSettings(home, { timer: { intervalSeconds: 60, window: '08:00-18:00' } });
+    for (const bad of ['8-18', '08:00', '25:00-26:00', '08:00-18:00:00', '0800-1800']) {
+      expect(() => updateQueueSettings(home, { timer: { window: bad } })).toThrow(/HH:MM-HH:MM/);
+      expect(loadTodos(home).timer).toEqual({ intervalSeconds: 60, window: '08:00-18:00' });
+    }
+  });
+
+  it('keeps an overnight window and treats a blank one as 24/7', () => {
+    seed([]);
+    updateQueueSettings(home, { timer: { intervalSeconds: 45, window: ' 22:00-06:00 ' } });
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 45, window: '22:00-06:00' });
+
+    updateQueueSettings(home, { timer: { window: '   ' } });
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 45 });
+    updateQueueSettings(home, { timer: { intervalSeconds: null } });
+    expect(loadTodos(home).timer).toBeUndefined();
+    expect(readYaml().timer).toBeUndefined();
+  });
+
+  it('clears the whole block with timer: null and keeps item data', () => {
+    seed([baseItem(1)]);
+    // An empty patch creates no block at all, which is what an old reader would choke on.
+    updateQueueSettings(home, { timer: {} });
+    expect(loadTodos(home).timer).toBeUndefined();
+    expect(readYaml().timer).toBeUndefined();
+
+    updateQueueSettings(home, { timer: { intervalSeconds: 30, window: '08:00-18:00' } });
+    // A named field merges; a patch with no fields keeps the rest untouched.
+    updateQueueSettings(home, { timer: {} });
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 30, window: '08:00-18:00' });
+    updateQueueSettings(home, { timer: { window: null } });
+    expect(loadTodos(home).timer).toEqual({ intervalSeconds: 30 });
+
+    updateQueueSettings(home, { timer: null });
+    expect(loadTodos(home).timer).toBeUndefined();
+    expect(readYaml().timer).toBeUndefined();
+    expect(loadTodos(home).items.map((i) => i.id)).toEqual([1]);
+  });
+
+  it('names the file and the offending value when the YAML carries a bad timer', () => {
+    fs.writeFileSync(todosPath(home), YAML.stringify({ version: 1, maxParallel: 2, timer: { intervalSeconds: 5 }, items: [] }));
+    expect(() => loadTodos(home)).toThrow(new RegExp(`${todosPath(home).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: timer\\.intervalSeconds`));
+    expect(() => loadTodos(home)).toThrow(/got 5/);
+  });
+
+  it('loads a 0.9.0 queue with no timer block and never adds one to an unrelated save', () => {
+    fs.writeFileSync(
+      todosPath(home),
+      YAML.stringify({ version: 1, maxParallel: 2, defaults: { agent: 'pi', model: 'litellm/m', effort: null }, items: [] }),
+    );
+    expect(loadTodos(home).timer).toBeUndefined();
+    updateQueueSettings(home, { maxParallel: 3 });
+    expect(readYaml().timer).toBeUndefined();
+    expect(readYaml().maxParallel).toBe(3);
+  });
+
+  it('rejects an invalid timer in todos.yaml instead of silently dropping it', () => {
+    fs.writeFileSync(todosPath(home), YAML.stringify({ version: 1, maxParallel: 2, timer: { intervalSeconds: 5 }, items: [] }));
+    expect(() => loadTodos(home)).toThrow(/between 30 and 900 seconds/);
+    fs.writeFileSync(todosPath(home), YAML.stringify({ version: 1, maxParallel: 2, timer: { window: '8-18' }, items: [] }));
+    expect(() => loadTodos(home)).toThrow(/HH:MM-HH:MM/);
+  });
+
+  it('resolves absent fields to 90s and 24/7', () => {
+    expect(resolveTimer(undefined)).toEqual({ intervalSeconds: 90, window: null });
+    expect(resolveTimer({})).toEqual({ intervalSeconds: 90, window: null });
+    expect(resolveTimer({ intervalSeconds: 30 })).toEqual({ intervalSeconds: 30, window: null });
+  });
+
+  it('counts an overnight window as inside after the start and before the end', () => {
+    const at = (time: string): Date => new Date(`2026-12-04T${time}:00`);
+    expect(isWithinWindow('22:00-06:00', at('23:30'))).toBe(true);
+    expect(isWithinWindow('22:00-06:00', at('00:00'))).toBe(true);
+    expect(isWithinWindow('22:00-06:00', at('05:59'))).toBe(true);
+    // The end is exclusive, so 06:00 is already outside.
+    expect(isWithinWindow('22:00-06:00', at('06:00'))).toBe(false);
+    expect(isWithinWindow('22:00-06:00', at('21:59'))).toBe(false);
+    expect(isWithinWindow('22:00-06:00', at('12:00'))).toBe(false);
+    expect(isWithinWindow('08:00-18:00', at('08:00'))).toBe(true);
+    expect(isWithinWindow('08:00-18:00', at('18:00'))).toBe(false);
+    expect(isWithinWindow('00:00-00:00', at('13:00'))).toBe(true);
+  });
+
+  it('CLI todo timer show/set round-trips', () => {
+    seed([]);
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, {}, ['timer', 'show']);
+      expect(out).toEqual([`file: ${todosPath(home)}`, 'interval: 90s', 'window: 24/7']);
+
+      out.length = 0;
+      todoCommand(home, { interval: '60', window: '08:00-18:00' }, ['timer', 'set']);
+      expect(out.at(-1)).toBe('timer saved: interval 60s, window 08:00-18:00');
+      expect(loadTodos(home).timer).toEqual({ intervalSeconds: 60, window: '08:00-18:00' });
+
+      out.length = 0;
+      todoCommand(home, {}, ['timer', 'show']);
+      expect(out).toEqual([`file: ${todosPath(home)}`, 'interval: 60s', 'window: 08:00-18:00']);
+
+      out.length = 0;
+      todoCommand(home, { window: 'off' }, ['timer', 'set']);
+      expect(out.at(-1)).toBe('timer saved: interval 60s, window 24/7');
+      expect(loadTodos(home).timer).toEqual({ intervalSeconds: 60 });
+
+      expect(() => todoCommand(home, { interval: '29' }, ['timer', 'set'])).toThrow(/--interval must be an integer between 30 and 900/);
+      expect(() => todoCommand(home, { window: '8-18' }, ['timer', 'set'])).toThrow(/HH:MM-HH:MM/);
+      expect(() => todoCommand(home, {}, ['timer', 'set'])).toThrow(/usage: intec todo timer/);
+      expect(() => todoCommand(home, {}, ['timer'])).toThrow(/usage: intec todo timer/);
+      expect(loadTodos(home).timer).toEqual({ intervalSeconds: 60 });
+    } finally {
+      console.log = original;
+    }
   });
 });

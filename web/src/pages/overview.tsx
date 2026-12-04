@@ -1,5 +1,6 @@
-import { AlertTriangle, Hand, Loader2, ThumbsUp } from 'lucide-react';
-import { attentionSort, isRunning, statusOf } from '../lib/status';
+import { AlertTriangle, Ban, CheckCircle2, Loader2 } from 'lucide-react';
+import { attentionReason, type DashboardCounts } from '../lib/dashboard';
+import { attentionSort } from '../lib/status';
 import type { Snapshot, TodoView } from '../lib/types';
 import type { TodoFilter } from '../lib/url-state';
 import { cn } from '../lib/cn';
@@ -8,50 +9,32 @@ import { TodoTable } from '../components/todo-table';
 
 interface OverviewProps {
   snapshot: Snapshot;
+  /** Computed once in App from `countTodos`, so the sidebar badge and these cards agree. */
+  counts: DashboardCounts;
   onOpen: (todo: TodoView) => void;
   onFilterTodos?: (filter: TodoFilter) => void;
   onRetryLoad?: () => void;
 }
 
 /** The landing page answers one question first: what needs a human right now. */
-export function OverviewPage({ snapshot, onOpen, onFilterTodos, onRetryLoad }: OverviewProps) {
+export function OverviewPage({ snapshot, counts, onOpen, onFilterTodos, onRetryLoad }: OverviewProps) {
   const attention = snapshot.todos
-    .filter((todo) => statusOf(todo).attention !== null)
+    .filter((todo) => attentionReason(todo) !== null)
     .sort(attentionSort);
   const running = snapshot.todos
-    .filter((todo) => statusOf(todo).attention === null && (isRunning(todo) || todo.state === 'ready'))
+    .filter((todo) => attentionReason(todo) === null && (todo.state === 'running' || todo.state === 'dispatching' || todo.state === 'ready'))
     .sort((a, b) => a.id - b.id);
-  const counts = {
-    approve: attention.filter((todo) => statusOf(todo).attention === 'approve').length,
-    waiting: attention.filter((todo) => ['waiting', 'report-missing', 'stale'].includes(statusOf(todo).attention ?? '')).length,
-    failed: attention.filter((todo) => ['failed', 'blocked'].includes(statusOf(todo).attention ?? '')).length,
-    running: running.filter(isRunning).length,
-  };
   const firstAlias = snapshot.projects[0]?.name;
 
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <Stat
-          icon={<ThumbsUp size={14} />}
+          icon={<CheckCircle2 size={14} />}
           label="Chờ duyệt"
           value={counts.approve}
           tone="text-attention"
           onClick={() => onFilterTodos?.('approve')}
-        />
-        <Stat
-          icon={<Hand size={14} />}
-          label="Agent chờ bạn"
-          value={counts.waiting}
-          tone="text-attention"
-          onClick={() => onFilterTodos?.('all')}
-        />
-        <Stat
-          icon={<AlertTriangle size={14} />}
-          label="Lỗi / bị chặn"
-          value={counts.failed}
-          tone="text-danger"
-          onClick={() => onFilterTodos?.('problem')}
         />
         <Stat
           icon={<Loader2 size={14} />}
@@ -60,10 +43,24 @@ export function OverviewPage({ snapshot, onOpen, onFilterTodos, onRetryLoad }: O
           tone="text-progress"
           onClick={() => onFilterTodos?.('running')}
         />
+        <Stat
+          icon={<AlertTriangle size={14} />}
+          label="Lỗi / bị chặn"
+          value={counts.problem}
+          tone="text-danger"
+          onClick={() => onFilterTodos?.('problem')}
+        />
+        <Stat
+          icon={<Ban size={14} />}
+          label="Đã đóng"
+          value={counts.closed}
+          tone="text-ink-faint"
+          onClick={() => onFilterTodos?.('closed')}
+        />
       </div>
 
       <section>
-        <SectionHead title="Cần bạn xử lý" count={attention.length} />
+        <SectionHead title="Cần bạn xử lý" count={counts.needsYou} />
         <TodoTable rows={attention} onOpen={onOpen} emptyAlias={firstAlias} />
       </section>
 

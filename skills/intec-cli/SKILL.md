@@ -42,9 +42,15 @@ package (`intec list` in ra nguồn). Ở chế độ package, `new`/`remove` b�
 | `intec todo ask` | Liệt kê agent todo đang chờ người (Orca `blocked`/`waiting`) kèm câu hỏi cuối | `--json`; đồng bộ với Orca trước khi in |
 | `intec todo reply <id> <câu trả lời>` | Gõ câu trả lời vào terminal agent của todo và submit | `--text-file <f>\|-` cho câu trả lời dài; chỉ với todo `running` |
 | `intec todo add --notify-thread <id>` | Báo lại chat openmausbot khi todo `done`, `failed`/`cancelled`/`blocked`, hoặc agent hỏi | Gộp đúng một tin mỗi thread mỗi lượt, chống trùng bằng `--send-id`; chạy trong bot thì **luôn** truyền `--notify-thread "$OMB_THREAD_ID"` khi biến không rỗng, và **không** tự gọi `todo wait`/`todo list` để theo dõi |
+| `intec todo add --review` | Bật review hai phiên cho todo: worker (`main`) và một reviewer trong **cùng worktree** trao đổi mail tới khi reviewer `verdict pass` + worker xác nhận. Cờ chỉnh: `--review-rounds <1-10>`, `--review-agent`, `--review-model`, `--review-effort`; mặc định lấy từ `intec web` → Cài đặt (nhóm Review) |
+| `intec todo show <id>` / `intec todo review <id>` | In cây todo kèm toàn bộ mail review (`review: -` khi chưa có), hoặc chạy tay cuộc review cho một todo `done` |
 
 Flags: `--agent pi,omp,codex,claude` · `--skill a,b` · `--dry-run` · `--force` ·
 `--no-pull` · `--home <dir>` (test với HOME giả) · `--cwd`/`--role`/`--json` (project).
+
+Đọc trạng thái queue cho agent (không cần CLI): dashboard `intec web` phục vụ `/llms.txt` liệt kê
+endpoint + action, `/api/todos/<id>.md` là Markdown một todo, `/api/state?view=todos` là JSON rút gọn,
+và `/?format=md` cho bảng todo theo bộ lọc — tất cả sau cookie phiên đăng nhập.
 
 ## Layout đích (mặc định)
 

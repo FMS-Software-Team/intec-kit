@@ -17,10 +17,18 @@ import {
 } from './projects.js';
 import { expandHome, globalPrefix } from './paths.js';
 import {
-  addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, readBriefFile,
-  replyTodo, retryTodo, runQueue, sendTodo, todosNeedingInput, todosPath, unblockTodo, updateQueueSettings, waitForTodos,
-  WAIT_SUCCESS_STATES, type TodoDefaults, type TodoItem, type WaitOutcome,
+  addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile, requireTodo,
+  replyTodo, resolveReviewer, resolveRunner, resolveTimer, retryTodo, reviewTodo, runQueue, sendTodo,
+  todosNeedingInput, todosPath, todoShowLines, unblockTodo, updateQueueSettings, verifyConfigOf, verifyTodo,
+  waitForTodos, REVIEW_DEFAULT_ROUNDS, REVIEW_MAX_ROUNDS, REVIEW_MAX_TURN_TIMEOUT_S, REVIEW_MIN_ROUNDS,
+  REVIEW_MIN_TURN_TIMEOUT_S, TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
+  WAIT_SUCCESS_STATES, type ReviewConfig, type TimerPatch, type TodoDefaults, type TodoItem, type TodoQueue,
+  type WaitOutcome,
 } from './todos.js';
+import {
+  QA_LABEL, applyReap, capacityOf, diskGate, execDocker, listStackContainers, pickVerifySlot, planReap,
+  qaContainers, reapLine, suspectedOrphanStacks, verifyOutDir, type StackContainer,
+} from './verify.js';
 import { DEFAULT_HOST, DEFAULT_PORT, modeFromEnv, startWebServer, type Log, type WebServerHandle } from './dashboard/server.js';
 import { loadAuth, promptNewPassword, setPassword, webConfigPath } from './dashboard/auth.js';
 import {
@@ -379,10 +387,24 @@ const TODO_USAGE = `usage: intec todo <command>
 
 commands:
   add                   queue a settled brief: --brief-file <f>|- --project a[,b]
-                        [--agent pi] [--model <id>] [--effort <level>] [--name <name>]
-                        [--after 1,2] [--notify-thread <id>] [--now]
+                        [--agent pi] [--name <name>]
+                        [--after 1,2] [--notify-thread <id>] [--now] [--verify]
+                        [--review] [--review-rounds <1-${REVIEW_DEFAULT_ROUNDS}>] [--review-agent <id>]
+                        model/effort không truyền ở đây: khai runner:/review: trong
+                        ~/.config/intec/projects.yaml hoặc đặt defaults ở intec web (Cài đặt)
+  verify <id>           run the project's own verify: up/health/seed/test/down in the worker's
+                        worktree, QA_* env, exit code decides (--json, --dry-run prints the plan)
+  stack list            QA stacks (intec.qa=1) plus containers that look like forgotten stacks;
+                        read only, nothing is ever removed by this command
+  stack reap [--apply]  dry run by default: print the stacks the five reaper conditions pick;
+                        --apply removes them (only containers labelled intec.qa=1)
   list                  queued work (--json, --all includes approved/cancelled)
   ask                   running agents waiting for you, with their question (--json)
+  show <id>             one todo as a tree: state, branch, worktree and the review mail
+  review <id>           run the two-session review now: one reviewer beside the worker
+                        in the same worktree, exchanging mail until both agree;
+                        opens a new attempt (--attempt <n> is the settled child's claim)
+                        [--review-timeout <giây>]
   reply <id> <answer>   type the answer into that agent's terminal and submit it
                         (or --text-file <f>|-)
   send <id> <request>   hand more work to a done/failed worker and run it again: types
@@ -390,7 +412,13 @@ commands:
                         (or --text-file <f>|-)
   run                   one pass: reconcile running agents, then dispatch to fill slots;
                         reports done/failed/questions to each --notify-thread, one
-                        message per thread
+                        message per thread; after defaults.notify.maxAttempts failures
+                        (1..10, default 3) the event is marked notifyGaveUp and not retried
+  timer show            print the dispatch schedule: seconds between passes and the run window
+  timer set             change it: [--interval <${TIMER_INTERVAL_MIN}-${TIMER_INTERVAL_MAX}>] [--window <HH:MM-HH:MM>|off]
+                        (off or an empty window means 24/7; the next pass picks it up)
+  notify-test           check the notify setup without sending: --thread <id> runs
+                        openmausbot send --dry-run and prints the CLI and send id
   retry <id>            requeue a failed todo
   cancel <id>           cancel a ready/failed/blocked/done todo
   approve <id>          mark a done todo reviewed+merged, unlocking its dependents
@@ -420,28 +448,93 @@ function parseAfter(value: string | boolean | undefined): number[] {
   });
 }
 
+function parseReviewRoundsFlag(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const rounds = Number(value);
+  if (!Number.isInteger(rounds) || rounds < REVIEW_MIN_ROUNDS || rounds > REVIEW_MAX_ROUNDS) {
+    throw new Error(`--review-rounds must be an integer between ${REVIEW_MIN_ROUNDS} and ${REVIEW_MAX_ROUNDS}, got "${value}"`);
+  }
+  return rounds;
+}
+
+/** `--review-timeout` is per run; the stored default lives in `defaults.review.turnTimeoutSeconds`. */
+function parseReviewTimeoutFlag(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (!Number.isInteger(seconds) || seconds < REVIEW_MIN_TURN_TIMEOUT_S || seconds > REVIEW_MAX_TURN_TIMEOUT_S) {
+    throw new Error(`--review-timeout must be an integer number of seconds between ${REVIEW_MIN_TURN_TIMEOUT_S} and ${REVIEW_MAX_TURN_TIMEOUT_S}, got "${value}"`);
+  }
+  return seconds;
+}
+
+/** `--attempt` names the claim a detached child was spawned for; a person never needs it. */
+function parseAttemptFlag(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const attempt = Number(value);
+  if (!Number.isInteger(attempt) || attempt < 1) {
+    throw new Error(`--attempt must be a positive integer, got "${value}"`);
+  }
+  return attempt;
+}
+
+/** Model and effort are resolved at run time, so `todo add` refuses to pin them per todo. */
+const RUN_MODEL_FLAGS: readonly string[] = ['model', 'effort', 'review-model', 'review-effort'];
+
+function rejectRunModelFlags(flags: Record<string, string | boolean>): void {
+  const named = RUN_MODEL_FLAGS.filter((key) => flags[key] !== undefined);
+  if (named.length === 0) return;
+  throw new Error(`intec todo add không nhận ${named.map((key) => `--${key}`).join(', ')}: `
+    + 'model/effort được resolve lúc chạy từ ~/.config/intec/projects.yaml (runner:/review:) '
+    + 'và defaults — khai ở đó hoặc ở intec web → Cài đặt');
+}
+
+/** Only flags the caller passed are stored; `--review` turns it on, `--review=off` turns it off. */
+function reviewConfigFromFlags(flags: Record<string, string | boolean>): ReviewConfig | undefined {
+  const rounds = parseReviewRoundsFlag(optionalFlag(flags, 'review-rounds'));
+  const agent = optionalFlag(flags, 'review-agent');
+  const model = optionalFlag(flags, 'review-model');
+  const effort = optionalFlag(flags, 'review-effort');
+  const raw = flags.review;
+  let enabled: boolean | undefined;
+  if (raw === true) enabled = true;
+  else if (raw === 'off' || raw === 'false') enabled = false;
+  if (enabled === undefined && rounds === undefined && !agent && !model && !effort) return undefined;
+  return {
+    ...(enabled === undefined ? {} : { enabled }),
+    ...(rounds === undefined ? {} : { rounds }),
+    ...(agent ? { agent } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+  };
+}
+
 function todoAdd(home: string, flags: Record<string, string | boolean>): void {
   const file = optionalFlag(flags, 'brief-file');
   if (!file) throw new Error(`intec todo add requires --brief-file <f>|-\n\n${TODO_USAGE}`);
+  rejectRunModelFlags(flags);
+  const review = reviewConfigFromFlags(flags);
   const item = addTodo(home, {
     projects: csvFlag(flags.project) ?? [],
     brief: readBriefFile(home, file),
     // Absent flags stay undefined so the queue defaults from `intec web` Settings apply.
     agent: optionalFlag(flags, 'agent') ?? undefined,
-    model: optionalFlag(flags, 'model') ?? undefined,
-    effort: optionalFlag(flags, 'effort') ?? undefined,
     name: optionalFlag(flags, 'name'),
     after: parseAfter(flags.after),
     // Kept raw so a blank value is rejected instead of silently dropping the thread.
     notifyThread: typeof flags['notify-thread'] === 'string' ? flags['notify-thread'] : undefined,
+    review,
   });
-  const modelNote = item.model
-    ? ` (${item.model}${item.effort ? `, effort ${item.effort}` : ''})`
+  const { registry } = readRegistry(home);
+  const queue = loadTodos(home);
+  const effective = resolveRunner(registry, item, queue);
+  const modelNote = effective.model
+    ? ` (runner ${effective.model}${effective.effort ? `, effort ${effective.effort}` : ''})`
     : '';
   console.log(`todo #${item.id} added: ${item.name} [${item.projects.join(',')}]${modelNote} — ${item.state}`);
+  if (flags.verify === true) console.log(`  verify: ${verifyNote(home, item)}`);
   if (item.notifyThread) console.log(`  reports to chat thread ${item.notifyThread} when it ends or asks`);
-  if (!item.model) {
-    console.log('warning: chưa cấu hình model mặc định; todo sẽ không chạy cho tới khi đặt model ở intec web (Cài đặt) hoặc truyền --model <provider/id>');
+  if (!effective.model) {
+    console.log('warning: chưa cấu hình model; todo sẽ không chạy cho tới khi khai runner.model trong ~/.config/intec/projects.yaml hoặc đặt defaults.model ở intec web (Cài đặt)');
   }
   if (flags.now !== true) {
     console.log('queued; intec web dispatches it at the next 90s pass (or run: intec todo run)');
@@ -451,13 +544,170 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
   console.log(`dispatched #${sent.id} → ${sent.worktreePath ?? '(no path)'} (${sent.agent}${sent.branch ? `, ${sent.branch}` : ''})`);
 }
 
+/** Every notify field is explicit, so a script sees them even before the first report. */
+function withNotifyState(item: TodoItem, queue: TodoQueue, registry: ProjectRegistry | null): Record<string, unknown> {
+  return {
+    ...item,
+    verify: item.verify ?? null,
+    verifySlot: item.verifySlot ?? null,
+    verifyOut: item.verifyOut ?? null,
+    notifyThread: item.notifyThread ?? null,
+    notified: item.notified ?? [],
+    notifyError: item.notifyError ?? null,
+    notifyAttempts: item.notifyAttempts ?? 0,
+    lastNotifyAt: item.lastNotifyAt ?? null,
+    notifyGaveUp: item.notifyGaveUp ?? null,
+    notifyGaveUpKey: item.notifyGaveUpKey ?? null,
+    // The effective models of the next run, so a script never re-implements the precedence.
+    runner: resolveRunner(registry, item, queue),
+    reviewer: resolveReviewer(registry, item, queue),
+  };
+}
+
+/** The registry as the CLI sees it: a broken file is reported, never read as "no verify block". */
+function readRegistry(home: string): { registry: ProjectRegistry | null; error: string | null } {
+  try {
+    return { registry: loadRegistry(home), error: null };
+  } catch (e) {
+    return { registry: null, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** `--verify` states an intent; only a project that declares the block actually runs it. */
+function verifyNote(home: string, item: TodoItem): string {
+  const { registry, error } = readRegistry(home);
+  if (error) return `registry không đọc được: ${error}`;
+  const config = verifyConfigOf(registry, item);
+  if (!config) return `dự án "${item.projects[0]}" chưa khai verify: trong projects.yaml — bỏ qua bước verify`;
+  return `${config.kind} · test "${config.test}" chạy sau khi worker xong`;
+}
+
+function todoVerify(home: string, arg: string | undefined, flags: Record<string, string | boolean>): void {
+  const id = parseTodoId(arg, 'usage: intec todo verify <id> [--dry-run] [--json]');
+  if (flags['dry-run'] === true) {
+    verifyDryRun(home, id);
+    return;
+  }
+  const outcome = verifyTodo(home, id, { log: (line) => console.log(line) });
+  const item = outcome.item;
+  if (!outcome.ran && !item.verify) {
+    console.log(`#${id}: dự án chưa khai verify: — không có gì để chạy`);
+    return;
+  }
+  if (flags.json === true) {
+    console.log(JSON.stringify({
+      id: item.id, state: item.state, verify: item.verify ?? null, verifySlot: item.verifySlot ?? null,
+      verifyOut: item.verifyOut ?? null, error: item.error,
+    }, null, 2));
+    return;
+  }
+  for (const line of todoShowLines(item, loadTodos(home), readRegistry(home).registry)) console.log(line);
+  if (item.verify?.state !== 'passed') process.exitCode = 1;
+}
+
+/**
+ * Prints the plan and runs nothing: the ceiling, the port slot, the disk gate and every command
+ * the project declared. For a `kind: none` project it says so, because "no stack" is a decision.
+ */
+function verifyDryRun(home: string, id: number): void {
+  const item = requireTodo(loadTodos(home), id);
+  const { registry, error } = readRegistry(home);
+  if (error) {
+    console.log(`#${id}: registry không đọc được: ${error}`);
+    process.exitCode = 1;
+    return;
+  }
+  const config = verifyConfigOf(registry, item);
+  if (!config) {
+    console.log(`#${id}: dự án "${item.projects[0]}" chưa khai verify: — không có gì để chạy`);
+    return;
+  }
+  const capacity = capacityOf(registry ?? {});
+  console.log(diskGate(capacity.disk_floor_gb, { docker: execDocker }).detail);
+  const usedSlots = loadTodos(home).items
+    .filter((i) => i.id !== id && i.verify?.state === 'running' && typeof i.verifySlot === 'number')
+    .map((i) => i.verifySlot as number);
+  const slot = pickVerifySlot({ ports: config.ports, capacity, usedSlots });
+  console.log(`#${id} ${item.name} · ${config.kind} · worktree ${item.worktreePath ?? '-'}`);
+  if (config.kind === 'none') console.log('không có stack, dùng test đơn vị');
+  else console.log(`${config.kind}: up → health → seed → test${config.warm ? '' : ' → down'}`);
+  for (const step of ['up', 'health', 'seed', 'test', 'down'] as const) {
+    const command = config[step];
+    if (command) console.log(`  ${step}: ${command}`);
+  }
+  const outDir = verifyOutDir(home, id, new Date());
+  console.log(`  slot ${slot ?? '(hết slot)'} · QA_PROJECT ${config.namespace}-${slot ?? '?'} · out ${outDir}`);
+  console.log('dry-run: chưa chạy lệnh nào');
+}
+
+/** Read-only by default; only containers that carry `intec.qa=1` can ever be removed. */
+function todoStack(home: string, flags: Record<string, string | boolean>, args: string[]): void {
+  const action = args[0];
+  const usage = 'usage: intec todo stack list | intec todo stack reap [--apply]';
+  if (action !== 'list' && action !== 'reap') throw new Error(usage);
+  const { registry, error } = readRegistry(home);
+  if (error) console.log(`registry không đọc được, dùng capacity mặc định: ${error}`);
+  const capacity = capacityOf(registry ?? {});
+  const docker = execDocker;
+  const listed = listStackContainers(docker);
+  if (listed.error) {
+    console.log(`docker: ${listed.error}`);
+    process.exitCode = 1;
+    return;
+  }
+  const gate = diskGate(capacity.disk_floor_gb, { docker });
+  console.log(gate.detail);
+  const containers = listed.containers;
+  const running = containers.filter((c) => c.state === 'running');
+  const qa = qaContainers(containers);
+  if (action === 'list') {
+    console.log(`${containers.length} container, ${running.length} đang chạy, ${qa.length} có nhãn ${QA_LABEL}=1`);
+    console.log('QA stacks (chỉ những container này mới có thể bị reaper dọn):');
+    console.log(renderTable(['name', 'state', 'image', 'todo', 'age'], qa.map(stackRow)));
+    const suspects = suspectedOrphanStacks(containers);
+    console.log(`nghi stack bỏ quên (không có nhãn, ${suspects.length}) — chỉ để đọc, không bao giờ tự dọn:`);
+    console.log(renderTable(['name', 'state', 'image', 'compose project', 'age'], suspects.map((c) => [
+      c.name, c.state, c.image, c.labels['com.docker.compose.project'] ?? '-', c.status || c.createdAt,
+    ])));
+    return;
+  }
+  const queue = fs.existsSync(todosPath(home)) ? loadTodos(home) : null;
+  const todoState = (id: number): string | null => queue?.items.find((i) => i.id === id)?.state ?? null;
+  const plan = planReap({
+    containers, capacity, todoState, now: Date.now(), freeDiskGb: gate.freeGb,
+  });
+  if (plan.length === 0) {
+    console.log('không có stack QA nào cần dọn');
+    return;
+  }
+  for (const candidate of plan) console.log(reapLine(candidate));
+  if (flags.apply !== true) {
+    console.log(`dry-run: ${plan.length} stack sẽ dọn, chưa xoá gì (thêm --apply để dọn thật)`);
+    return;
+  }
+  const result = applyReap(plan, docker);
+  for (const name of result.reaped) console.log(`đã dọn: ${name}`);
+  for (const failure of result.failed) console.log(`không dọn được ${failure.name}: ${failure.error}`);
+  if (result.failed.length) process.exitCode = 1;
+}
+
+function stackRow(container: StackContainer): string[] {
+  const todo = container.labels['intec.todo'] ?? '-';
+  return [container.name, container.state, container.image, todo, container.status || container.createdAt];
+}
+
 function todoList(home: string, flags: Record<string, string | boolean>): void {
   const queue = loadTodos(home);
+  const { registry } = readRegistry(home);
   const items = flags.all === true
     ? queue.items
     : queue.items.filter((i) => i.state !== 'approved' && i.state !== 'cancelled');
   if (flags.json === true) {
-    console.log(JSON.stringify({ version: queue.version, maxParallel: queue.maxParallel, items }, null, 2));
+    console.log(JSON.stringify({
+      version: queue.version,
+      maxParallel: queue.maxParallel,
+      items: items.map((item) => withNotifyState(item, queue, registry)),
+    }, null, 2));
     return;
   }
   const active = queue.items.filter((i) => i.state === 'running').length;
@@ -467,17 +717,58 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
     return;
   }
   console.log(renderTable(
-    ['id', 'state', 'projects', 'name', 'after', 'worktree', 'note'],
+    ['id', 'state', 'projects', 'name', 'model', 'after', 'worktree', 'verify', 'review', 'notify', 'note'],
     items.map((i) => [
       `#${i.id}`,
       i.state === 'running' && i.needsInput ? 'running (chờ bạn)' : i.state,
       i.projects.join(','),
       i.name,
+      // Runner model of the next run; a reviewer that uses the same one adds nothing.
+      resolveRunner(registry, i, queue).model ?? '-',
       i.after.map((n) => `#${n}`).join(' ') || '-',
       i.worktreePath ?? '-',
+      i.verify ? `${i.verify.state}${i.verifySlot === undefined ? '' : `@${i.verifySlot}`}` : '-',
+      reviewStateLabel(i.review?.state ?? null),
+      // A short marker only; the full error stays in the note column and in list --json.
+      notifyMarker(i),
       i.state === 'running' && i.needsInput ? `intec todo ask / reply ${i.id}` : i.error ?? '',
     ]),
   ));
+}
+
+/** Table cell for the review column: absent means no review, `queued` reads as waiting. */
+function reviewStateLabel(state: string | null): string {
+  if (!state) return '-';
+  return state === 'queued' ? 'cho-review' : state;
+}
+
+/** One table cell: `bỏ` once the queue gave up, `!<attempts>` while it still retries, `-` otherwise. */
+function notifyMarker(item: TodoItem): string {
+  if (item.notifyGaveUp) return 'bỏ';
+  if (item.notifyError) return `!${item.notifyAttempts ?? 1}`;
+  return '-';
+}
+
+function todoShow(home: string, arg: string | undefined): void {
+  const id = parseTodoId(arg, 'usage: intec todo show <id>');
+  const queue = loadTodos(home);
+  const { registry } = readRegistry(home);
+  for (const line of todoShowLines(requireTodo(queue, id), queue, registry)) console.log(line);
+}
+
+/** The manual entry point: ignores `review.enabled` but still refuses a todo that is running. */
+function todoReview(home: string, arg: string | undefined, flags: Record<string, string | boolean>): void {
+  const id = parseTodoId(arg, 'usage: intec todo review <id> [--review-timeout <giây>] [--attempt <n>]');
+  const seconds = parseReviewTimeoutFlag(optionalFlag(flags, 'review-timeout'));
+  const attempt = parseAttemptFlag(optionalFlag(flags, 'attempt'));
+  const item = reviewTodo(home, id, {
+    log: (line) => console.log(line),
+    ...(seconds === undefined ? {} : { reviewTimeoutMs: seconds * 1000 }),
+    ...(attempt === undefined ? {} : { attempt }),
+  });
+  const review = item.review;
+  console.log(`review #${item.id}: ${review?.state ?? 'idle'} attempt ${review?.attempt ?? 0} — ${review?.messages.length ?? 0} mail, ${review?.round ?? 0} round(s)`);
+  for (const line of todoShowLines(item, loadTodos(home), readRegistry(home).registry)) console.log(line);
 }
 
 function todoAsk(home: string, flags: Record<string, string | boolean>): void {
@@ -534,8 +825,24 @@ function todoSend(home: string, flags: Record<string, string | boolean>, args: s
   console.log(`  follow it with: intec todo wait ${result.item.id}`);
 }
 
-function todoRun(home: string): void {
-  const report = runQueue(home, { log: (line) => console.log(line) });
+/** `intec todo notify-test`: proves the notify path works without posting a message. */
+function todoNotifyTest(home: string, flags: Record<string, string | boolean>): void {
+  const thread = optionalFlag(flags, 'thread');
+  if (!thread) throw new Error('usage: intec todo notify-test --thread <chat-thread-id>');
+  const probe = probeNotifyThread(home, thread);
+  console.log(`thread: ${thread}`);
+  console.log(`openmausbot: ${probe.cli ?? '(not found)'}`);
+  console.log(`send-id: ${probe.sendId}`);
+  if (probe.output) console.log(probe.output.split('\n').map((line) => `  ${line}`).join('\n'));
+  if (!probe.ok) {
+    console.log('notify: FAILED — nothing was sent');
+    process.exitCode = 1;
+    return;
+  }
+  console.log('notify: dry-run ok — nothing was sent');
+}
+
+function todoRun(home: string): void {  const report = runQueue(home, { log: (line) => console.log(line) });
   const queue = loadTodos(home);
   for (const id of report.dispatched) {
     const item = queue.items.find((i) => i.id === id);
@@ -549,6 +856,38 @@ function todoRun(home: string): void {
     console.log(`  interrupted: ${report.interrupted.map((n) => `#${n}`).join(', ')} — check Orca, then retry`);
   }
   console.log(`slots: ${report.active}/${report.maxParallel}`);
+}
+
+/** `intec todo timer`: the dispatch schedule the `intec web` runner reads on every pass. */
+function todoTimer(home: string, flags: Record<string, string | boolean>, args: string[]): void {
+  const usage = `usage: intec todo timer <show|set>
+  show                  print the dispatch schedule
+  set                   [--interval <${TIMER_INTERVAL_MIN}-${TIMER_INTERVAL_MAX}>] [--window <HH:MM-HH:MM>|off]`;
+  const [action] = args;
+  if (action === 'show') {
+    const timer = resolveTimer(loadTodos(home).timer);
+    console.log(`file: ${todosPath(home)}`);
+    console.log(`interval: ${timer.intervalSeconds}s`);
+    console.log(`window: ${timer.window ?? '24/7'}`);
+    return;
+  }
+  if (action !== 'set') throw new Error(usage);
+  const rawInterval = optionalFlag(flags, 'interval');
+  const rawWindow = optionalFlag(flags, 'window');
+  if (rawInterval === null && rawWindow === null) throw new Error(usage);
+  const patch: TimerPatch = {};
+  if (rawInterval !== null) {
+    const intervalSeconds = Number(rawInterval);
+    if (!Number.isInteger(intervalSeconds)
+      || intervalSeconds < TIMER_INTERVAL_MIN || intervalSeconds > TIMER_INTERVAL_MAX) {
+      throw new Error(`--interval must be an integer between ${TIMER_INTERVAL_MIN} and ${TIMER_INTERVAL_MAX} seconds, got "${rawInterval}"`);
+    }
+    patch.intervalSeconds = intervalSeconds;
+  }
+  // `off` is the only way to pass an empty value, since an empty flag is a parse error.
+  if (rawWindow !== null) patch.window = rawWindow.toLowerCase() === 'off' ? null : rawWindow;
+  const timer = resolveTimer(updateQueueSettings(home, { timer: patch }).timer);
+  console.log(`timer saved: interval ${timer.intervalSeconds}s, window ${timer.window ?? '24/7'}`);
 }
 
 function todoStateChange(home: string, sub: string, arg: string | undefined): void {
@@ -632,6 +971,12 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
     case 'ask':
       todoAsk(home, flags);
       return;
+    case 'show':
+      todoShow(home, arg);
+      return;
+    case 'review':
+      todoReview(home, arg, flags);
+      return;
     case 'reply':
       todoReply(home, flags, positional.slice(1));
       return;
@@ -640,6 +985,18 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       return;
     case 'run':
       todoRun(home);
+      return;
+    case 'timer':
+      todoTimer(home, flags, positional.slice(1));
+      return;
+    case 'notify-test':
+      todoNotifyTest(home, flags);
+      return;
+    case 'verify':
+      todoVerify(home, arg, flags);
+      return;
+    case 'stack':
+      todoStack(home, flags, positional.slice(1));
       return;
     case 'retry':
     case 'cancel':

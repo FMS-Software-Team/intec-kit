@@ -1,14 +1,24 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
 import { acquireFileLock } from './flock.js';
+import { patchReviewerRun, writeReviewerRun } from './dashboard/runs.js';
+import { readPiSessionMail } from './pi-session.js';
 import {
   execOrca, findOnPath, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolveProjects,
-  type OrcaRepo, type OrcaRun, type ProjectRegistry,
+  type OrcaRepo, type OrcaRun, type ProjectEntry, type ProjectRegistry,
 } from './projects.js';
+import {
+  VERIFY_COST_DEFAULTS, capacityOf, pickVerifySlot,
+  runVerifyPlan, spawnCommandRunner, execDocker, defaultStatfs, diskGate, verifyEnv, verifyOutDir,
+  writeVerifyLog,
+  type Capacity, type CommandRunner, type DiskGate, type DockerRun, type StatfsFn, type VerifyConfig,
+  type VerifyCost, type VerifyPlanResult,
+} from './verify.js';
 
 /**
  * Per-machine queue of briefs that are already agreed and waiting for an agent slot.
@@ -17,17 +27,114 @@ import {
 
 export type TodoState =
   | 'ready' | 'dispatching' | 'running' | 'done' | 'approved'
-  | 'failed' | 'blocked' | 'cancelled';
+  | 'failed' | 'blocked' | 'cancelled'
+  /** The agent finished but the project's verify step has not passed yet. */
+  | 'work-done'
+  /** Waiting for the CPU, disk or port slot a verify run needs. */
+  | 'verify-queued';
 
 export const TODO_STATES: TodoState[] = [
   'ready', 'dispatching', 'running', 'done', 'approved', 'failed', 'blocked', 'cancelled',
+  'work-done', 'verify-queued',
 ];
+
+/** The conclusion of one `verify:` run; `running` only marks a run in flight. */
+export type VerifyRunState = 'queued' | 'running' | 'passed' | 'failed' | 'blocked';
+
+export const VERIFY_RUN_STATES: readonly VerifyRunState[] = ['queued', 'running', 'passed', 'failed', 'blocked'];
+
+/** What the project's five commands concluded, kept on the todo so `list`/`show` can name it. */
+export interface TodoVerifyResult {
+  state: VerifyRunState;
+  /** Why it did not pass; the raw output lives in `log`. */
+  reason?: string;
+  /** Path of the run log under `verifyOut`. */
+  log?: string;
+  slot?: number;
+  at?: string;
+  /** Set while the commands run, so admission counts this item's cpu cost. */
+  startedAt?: string;
+}
 
 /** One request handed to a finished worker, kept so the queue explains why it runs again. */
 export interface TodoFollowUp {
   at: string;
   text: string;
   via: 'terminal' | 'launch';
+}
+
+/** Where one review conversation stands; `idle` only appears on a queue that names it explicitly. */
+export type ReviewState = 'idle' | 'queued' | 'running' | 'agreed' | 'blocked';
+
+/** `queued` is claimed by a pass before the detached child starts; `agreed`/`blocked` are terminal. */
+export const REVIEW_STATES: readonly ReviewState[] = ['idle', 'queued', 'running', 'agreed', 'blocked'];
+
+/** Only these five kinds travel over the review mail, so the tree and the web drawer can name them. */
+export type TodoMailKind = 'findings' | 'question' | 'answer' | 'fix' | 'verdict';
+
+export const TODO_MAIL_KINDS: readonly TodoMailKind[] = ['findings', 'question', 'answer', 'fix', 'verdict'];
+
+/** One message between the two sessions of a todo review. */
+export interface TodoMail {
+  at: string;
+  from: 'main' | 'reviewer';
+  kind: TodoMailKind;
+  /** At most REVIEW_TEXT_MAX characters; the reviewer's job is to be short. */
+  text: string;
+  /** How many findings the reviewer calls blocking; absent outside `findings`. */
+  blocking?: number;
+}
+
+/** The review sub-process of one todo: its standing and the whole exchange. */
+export interface TodoReview {
+  state: ReviewState;
+  /** Round reached by the review that is running (or last ran). */
+  round: number;
+  /** Monotonic attempt number; `intec todo review` opens the next one. 0 only on old records. */
+  attempt: number;
+  messages: TodoMail[];
+  /** Why the review stopped at `blocked`; one short line. */
+  error?: string;
+  /** Handles of the two sessions, so a later round types into the right terminal. */
+  mainTerminal?: string;
+  reviewerTerminal?: string;
+  /** Pid of the detached `intec todo review` child that owns this attempt. */
+  pid?: number;
+  /** When this attempt was claimed (or started by hand). */
+  startedAt?: string;
+  /** stdout/stderr of the detached child, so a crash explains itself. */
+  logPath?: string;
+}
+
+/** Where a party's reply can be read: pi's own session file, the Orca transcript, or the terminal. */
+export type ReviewVia = 'jsonl' | 'transcript' | 'terminal';
+
+export const REVIEW_VIAS: readonly ReviewVia[] = ['jsonl', 'transcript', 'terminal'];
+
+/**
+ * The channel that delivered the last accepted review reply, kept on the todo rather than inside
+ * `review` so the stored review shape the dashboard reads does not change.
+ */
+export interface ReviewChannel {
+  via: ReviewVia;
+  /** Session file, transcript session id or terminal handle the reply came from. */
+  source: string | null;
+}
+
+/**
+ * Review settings, on the queue defaults or on one todo. Every field is optional so a
+ * per-todo flag only overrides the one value it names.
+ */
+export interface ReviewConfig {
+  enabled?: boolean;
+  rounds?: number;
+  agent?: string;
+  model?: string | null;
+  effort?: string | null;
+  /** Ceiling of one review turn in seconds; 60..7200, default 1800. */
+  turnTimeoutSeconds?: number;
+  /** How many reviews may run at once; 1..10, default 2. */
+  maxParallel?: number;
 }
 
 export interface TodoItem {
@@ -61,6 +168,38 @@ export interface TodoItem {
   notifyThread?: string;
   /** Event keys already reported to `notifyThread`, so a pass never sends the same news twice. */
   notified?: string[];
+  /** The reviewer's Orca session; one per todo, launched once for the whole conversation. */
+  reviewOrcaSessionId?: string | null;
+  /** Per-todo review flags; absent falls back to `queue.defaults.review`. */
+  reviewConfig?: ReviewConfig;
+  /** The review sub-process, absent until a review has run. */
+  review?: TodoReview;
+  /** Channel that delivered the last review reply, so `todo show` names it instead of guessing. */
+  reviewChannel?: ReviewChannel;
+  /** Outcome of the project's `verify:` step; absent means the project declares none. */
+  verify?: TodoVerifyResult;
+  /** Slot of the port band the run used, so a later pass names the same stack. */
+  verifySlot?: number;
+  /** Directory holding run.log and whatever evidence the project writes. */
+  verifyOut?: string;
+  /** Last send error, so a broken notify path is visible from `todo list` instead of the service log. */
+  notifyError?: string;
+  /** Failed sends since the last success; absent when the last send worked. */
+  notifyAttempts?: number;
+  /** When the last send was attempted, success or not. */
+  lastNotifyAt?: string;
+  /**
+   * Set once the send failed `defaults.notify.maxAttempts` times: the event stays unsent and a
+   * later pass stops calling the chat CLI for it, because retrying forever only floods the log.
+   */
+  notifyGaveUp?: string;
+  /** `<thread>|<event key>` that gave up; a new attempt or a new thread re-arms the send. */
+  notifyGaveUpKey?: string;
+}
+
+/** How many failed sends one event may cost before the queue stops retrying it. */
+export interface NotifyConfig {
+  maxAttempts?: number;
 }
 
 /** What `intec todo add` uses when a flag is absent; edited from `intec web` Settings. */
@@ -68,12 +207,36 @@ export interface TodoDefaults {
   agent: string;
   model: string | null;
   effort: string | null;
+  /** Chat thread a new todo reports to when `--notify-thread` is not passed. */
+  notifyThread?: string | null;
+  /** Absent keeps the review off, so a queue written before it exists behaves as before. */
+  review?: ReviewConfig;
+  /** Absent keeps the default retry cap, so an older queue keeps its old behaviour. */
+  notify?: NotifyConfig;
+}
+
+/**
+ * When `intec web` dispatches. Both fields are optional, so a queue written before the
+ * timer existed keeps the old 90s/24-7 behaviour.
+ */
+export interface TodoTimer {
+  /** Seconds between dispatch passes; absent means TIMER_INTERVAL_DEFAULT. */
+  intervalSeconds?: number;
+  /** `HH:MM-HH:MM` in the machine's local time; absent means 24/7. */
+  window?: string;
+}
+
+/** A settings patch can clear one field with `null`, or the whole block with `timer: null`. */
+export interface TimerPatch {
+  intervalSeconds?: number | null;
+  window?: string | null;
 }
 
 export interface TodoQueue {
   version: 1;
   maxParallel: number;
   defaults?: TodoDefaults;
+  timer?: TodoTimer;
   items: TodoItem[];
 }
 
@@ -82,12 +245,50 @@ export const DEFAULT_AGENT = 'pi';
 /** Only pi runs todo work; the web UI shows this as a read-only runner badge. */
 export const ALLOWED_RUNNERS: readonly string[] = ['pi'];
 export const DEFAULT_DEFAULTS: TodoDefaults = { agent: DEFAULT_AGENT, model: null, effort: null };
+/** Failed sends allowed per event before the item stops retrying; 1..10. */
+export const NOTIFY_DEFAULT_MAX_ATTEMPTS = 3;
+export const NOTIFY_MIN_ATTEMPTS = 1;
+export const NOTIFY_MAX_ATTEMPTS = 10;
+/** How long a notify record waits for a busy queue lock before it gives up loudly. */
+export const NOTIFY_LOCK_RETRY_MS = 2000;
+export const NOTIFY_LOCK_RETRY_INTERVAL_MS = 50;
+/** Rounds a review runs by default, and the hard limits `--review-rounds` accepts. */
+/** Dispatch rhythm: the default, and the range `--interval` / the Settings field accept. */
+export const TIMER_INTERVAL_DEFAULT = 90;
+export const TIMER_INTERVAL_MIN = 30;
+export const TIMER_INTERVAL_MAX = 900;
+
+/** Rounds a review runs by default, and the hard limits `--review-rounds` accepts. */
+export const REVIEW_DEFAULT_ROUNDS = 4;
+export const REVIEW_MIN_ROUNDS = 1;
+export const REVIEW_MAX_ROUNDS = 10;
+/** Longest mail text kept; anything longer is cut when it is read. */
+export const REVIEW_TEXT_MAX = 1000;
+/** How often a waiting review re-reads an agent, and how long one reply may take. */
+export const REVIEW_POLL_MS = 10_000;
+/** Historical ceiling of one turn, kept so a caller that imports it still compiles. */
+export const REVIEW_TURN_TIMEOUT_MS = 600_000;
+/** Effective default per-turn ceiling, in seconds, when neither the todo nor the queue names one. */
+export const REVIEW_DEFAULT_TURN_TIMEOUT_S = 1800;
+export const REVIEW_MIN_TURN_TIMEOUT_S = 60;
+export const REVIEW_MAX_TURN_TIMEOUT_S = 7200;
+export const REVIEW_TERMINAL_ROWS = 400;
+export const REVIEW_TRANSCRIPT_LIMIT = 40;
+export const REVIEW_ERROR_MAX = 300;
+/** How many reviews run at once when neither the queue nor a caller names a cap. */
+export const REVIEW_DEFAULT_MAX_PARALLEL = 2;
+export const REVIEW_MIN_MAX_PARALLEL = 1;
+export const REVIEW_MAX_MAX_PARALLEL = 10;
+/** A queued claim with no live child for this long is a lost review, not a waiting one. */
+export const REVIEW_QUEUED_TIMEOUT_MS = 120_000;
+/** How many trailing log lines a blocked review quotes as its reason. */
+export const REVIEW_LOG_TAIL_LINES = 5;
 /** Prompt outcomes that prove the brief reached the agent. */
 export const DELIVERED_OUTCOMES = ['handed-to-terminal', 'journaled'];
 /** A launched follow-up agent needs time to appear in `orca agent list` before it reads as done. */
 export const SEND_GRACE_MS = 60_000;
 export const MISSING_MODEL_ERROR =
-  'Chưa cấu hình model: hãy đặt model mặc định tại intec web (Cài đặt) hoặc truyền --model <provider/id> trước khi chạy agent';
+  'Chưa cấu hình model: hãy đặt model mặc định tại intec web (Cài đặt) hoặc khai runner.model/review.model cho dự án trong ~/.config/intec/projects.yaml';
 
 export function normalizeOptional(value: string | null | undefined): string | null {
   if (typeof value !== 'string') return null;
@@ -95,18 +296,137 @@ export function normalizeOptional(value: string | null | undefined): string | nu
   return trimmed ? trimmed : null;
 }
 
-export function resolveItemModel(
-  item: Pick<TodoItem, 'model'>,
-  queue: Pick<TodoQueue, 'defaults'>,
-): string | null {
-  return normalizeOptional(item.model) ?? normalizeOptional(queue.defaults?.model);
+/** Agent/model/effort a run will actually use; resolved from config every time it is needed. */
+export interface EffectiveModel {
+  agent: string;
+  model: string | null;
+  effort: string | null;
 }
 
-export function resolveItemEffort(
-  item: Pick<TodoItem, 'effort'>,
+/** The project that hosts the worker; the first alias is always the main repo. */
+export function projectOf(
+  registry: ProjectRegistry | null | undefined,
+  item: Pick<TodoItem, 'projects'>,
+): ProjectEntry | null {
+  if (!registry) return null;
+  return registry.sessions.find((entry) => entry.name === item.projects[0]) ?? null;
+}
+
+/**
+ * Worker resolution, read at run time: `project.runner` → `todos.yaml defaults` → pi.
+ * The item's own `model`/`effort` are only a trace of the last run and never lock a new one.
+ */
+export function resolveRunner(
+  registry: ProjectRegistry | null | undefined,
+  item: Pick<TodoItem, 'projects'>,
   queue: Pick<TodoQueue, 'defaults'>,
-): string | null {
-  return normalizeOptional(item.effort) ?? normalizeOptional(queue.defaults?.effort);
+): EffectiveModel {
+  const runner = projectOf(registry, item)?.runner ?? {};
+  const defaults = queue.defaults ?? DEFAULT_DEFAULTS;
+  return {
+    agent: normalizeOptional(runner.agent) ?? normalizeOptional(defaults.agent) ?? DEFAULT_AGENT,
+    model: normalizeOptional(runner.model) ?? normalizeOptional(defaults.model),
+    effort: normalizeOptional(runner.effort) ?? normalizeOptional(defaults.effort),
+  };
+}
+
+/**
+ * Reviewer resolution: `project.review` → `defaults.review` → the worker's own resolved values.
+ * A project that pins only `runner.model` therefore still reviews with that model.
+ */
+export function resolveReviewer(
+  registry: ProjectRegistry | null | undefined,
+  item: Pick<TodoItem, 'projects'>,
+  queue: Pick<TodoQueue, 'defaults'>,
+): EffectiveModel {
+  const review = projectOf(registry, item)?.review ?? {};
+  const shared = queue.defaults?.review ?? {};
+  const worker = resolveRunner(registry, item, queue);
+  return {
+    agent: normalizeOptional(review.agent) ?? normalizeOptional(shared.agent) ?? worker.agent,
+    model: normalizeOptional(review.model) ?? normalizeOptional(shared.model) ?? worker.model,
+    effort: normalizeOptional(review.effort) ?? normalizeOptional(shared.effort) ?? worker.effort,
+  };
+}
+
+/**
+ * The one error shape for a run with no model: it names the project and every key that could
+ * have supplied one, so a person knows exactly which line of `projects.yaml` is missing.
+ */
+export function missingModelError(projectName: string | undefined, keys: readonly string[]): string {
+  const where = projectName ? `dự án "${projectName}"` : 'todo';
+  return `${MISSING_MODEL_ERROR} (${where} thiếu ${keys.join(' hoặc ')})`;
+}
+
+const LEGACY_MODEL_WARNED = new Set<string>();
+
+/**
+ * `model`/`effort` used to be copied onto the todo and onto `reviewConfig`; both are ignored now.
+ * One line per todo and role, because a queue full of old items must not flood every pass.
+ */
+export function warnLegacyModelFields(
+  home: string,
+  item: TodoItem,
+  log: (line: string) => void,
+): void {
+  const fields: string[] = [];
+  if (normalizeOptional(item.model)) fields.push('model');
+  if (normalizeOptional(item.effort)) fields.push('effort');
+  if (normalizeOptional(item.reviewConfig?.model)) fields.push('reviewConfig.model');
+  if (normalizeOptional(item.reviewConfig?.effort)) fields.push('reviewConfig.effort');
+  if (normalizeOptional(item.reviewConfig?.agent)) fields.push('reviewConfig.agent');
+  if (fields.length === 0) return;
+  const key = `${home}\u0000${item.id}`;
+  if (LEGACY_MODEL_WARNED.has(key)) return;
+  LEGACY_MODEL_WARNED.add(key);
+  log(`todo #${item.id}: bỏ qua ${fields.join(', ')} (legacy) — model/effort đọc từ projects.yaml (runner:/review:) và defaults lúc chạy`);
+}
+
+/** The effective review settings of one todo after project → defaults → runner → hardcoded fallbacks. */
+export interface ResolvedReview {
+  enabled: boolean;
+  rounds: number;
+  agent: string;
+  model: string | null;
+  effort: string | null;
+}
+
+/**
+ * Review enablement and rounds stay on the queue (`--review` / `defaults.review`); the model side
+ * reads `projects.yaml` first, then the queue defaults, then whatever the worker resolved.
+ */
+export function resolveReview(
+  item: TodoItem,
+  queue: Pick<TodoQueue, 'defaults'>,
+  registry?: ProjectRegistry | null,
+): ResolvedReview {
+  const own = item.reviewConfig ?? {};
+  const shared = queue.defaults?.review ?? {};
+  const effective = resolveReviewer(registry, item, queue);
+  return {
+    enabled: own.enabled ?? shared.enabled ?? false,
+    rounds: own.rounds ?? shared.rounds ?? REVIEW_DEFAULT_ROUNDS,
+    agent: effective.agent,
+    model: effective.model,
+    effort: effective.effort,
+  };
+}
+
+/** The per-turn ceiling in seconds: the todo's flag, then the queue default, then 1800. */
+export function resolveTurnTimeoutSeconds(item: TodoItem, queue?: Pick<TodoQueue, 'defaults'>): number {
+  return item.reviewConfig?.turnTimeoutSeconds
+    ?? queue?.defaults?.review?.turnTimeoutSeconds
+    ?? REVIEW_DEFAULT_TURN_TIMEOUT_S;
+}
+
+/** The millisecond ceiling of one turn; a caller's explicit override wins over the configured value. */
+export function resolveReviewTimeoutMs(
+  item: TodoItem,
+  queue?: Pick<TodoQueue, 'defaults'>,
+  overrideMs?: number,
+): number {
+  if (overrideMs !== undefined && Number.isFinite(overrideMs) && overrideMs > 0) return Math.trunc(overrideMs);
+  return resolveTurnTimeoutSeconds(item, queue) * 1000;
 }
 
 export function todosPath(home: string): string {
@@ -156,6 +476,14 @@ function optionalStringList(value: unknown, where: string): string[] {
   return value.map((v, i) => requiredString(v, `${where}[${i}]`));
 }
 
+function optionalCount(value: unknown, where: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new Error(`${where} must be a non-negative integer`);
+  }
+  return value;
+}
+
 function parseNotified(value: unknown, where: string): string[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new Error(`${where} must be a list of event keys`);
@@ -179,6 +507,110 @@ function parseFollowUps(value: unknown, where: string): TodoFollowUp[] {
   });
 }
 
+function parseReviewRounds(value: unknown, where: string, min = REVIEW_MIN_ROUNDS): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)
+    || value < min || value > REVIEW_MAX_ROUNDS) {
+    throw new Error(`${where} must be an integer between ${min} and ${REVIEW_MAX_ROUNDS}`);
+  }
+  return value;
+}
+
+/** A turn ceiling outside 60..7200 is a typo, so it is rejected instead of quietly replaced. */
+function parseTurnTimeoutSeconds(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)
+    || value < REVIEW_MIN_TURN_TIMEOUT_S || value > REVIEW_MAX_TURN_TIMEOUT_S) {
+    throw new Error(`${where} must be an integer number of seconds between ${REVIEW_MIN_TURN_TIMEOUT_S} and ${REVIEW_MAX_TURN_TIMEOUT_S}`);
+  }
+  return value;
+}
+
+/** Only the fields the YAML actually carries, so an untouched queue gains no empty block. */
+function parseReviewConfig(raw: unknown, where: string): ReviewConfig {
+  const o = asRecord(raw, where);
+  const out: ReviewConfig = {};
+  if (o.enabled !== undefined) {
+    if (typeof o.enabled !== 'boolean') throw new Error(`${where}.enabled must be true or false`);
+    out.enabled = o.enabled;
+  }
+  if (o.rounds !== undefined) out.rounds = parseReviewRounds(o.rounds, `${where}.rounds`);
+  if (o.agent !== undefined) out.agent = requiredString(o.agent, `${where}.agent`);
+  if (o.model !== undefined) out.model = optionalString(o.model);
+  if (o.effort !== undefined) out.effort = optionalString(o.effort);
+  if (o.turnTimeoutSeconds !== undefined) {
+    out.turnTimeoutSeconds = parseTurnTimeoutSeconds(o.turnTimeoutSeconds, `${where}.turnTimeoutSeconds`);
+  }
+  if (o.maxParallel !== undefined) {
+    out.maxParallel = parseMaxParallelReviews(o.maxParallel, `${where}.maxParallel`);
+  }
+  return out;
+}
+
+/** A review concurrency outside 1..10 is a typo, so it is rejected instead of clamped. */
+function parseMaxParallelReviews(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)
+    || value < REVIEW_MIN_MAX_PARALLEL || value > REVIEW_MAX_MAX_PARALLEL) {
+    throw new Error(`${where} must be an integer between ${REVIEW_MIN_MAX_PARALLEL} and ${REVIEW_MAX_MAX_PARALLEL}`);
+  }
+  return value;
+}
+
+function parseMail(raw: unknown, where: string): TodoMail {
+  const o = asRecord(raw, where);
+  const from = requiredString(o.from, `${where}.from`);
+  if (from !== 'main' && from !== 'reviewer') {
+    throw new Error(`${where}.from "${from}" is unknown (expected: main, reviewer)`);
+  }
+  const kind = requiredString(o.kind, `${where}.kind`) as TodoMailKind;
+  if (!TODO_MAIL_KINDS.includes(kind)) {
+    throw new Error(`${where}.kind "${kind}" is unknown (expected: ${TODO_MAIL_KINDS.join(', ')})`);
+  }
+  const blocking = o.blocking === undefined || o.blocking === null ? undefined : o.blocking;
+  if (blocking !== undefined && (typeof blocking !== 'number' || !Number.isInteger(blocking) || blocking < 0)) {
+    throw new Error(`${where}.blocking must be a non-negative integer`);
+  }
+  return {
+    at: requiredString(o.at, `${where}.at`),
+    from,
+    kind,
+    text: requiredString(o.text, `${where}.text`).slice(0, REVIEW_TEXT_MAX),
+    ...(blocking === undefined ? {} : { blocking }),
+  };
+}
+
+function parseReview(raw: unknown, where: string): TodoReview {
+  const o = asRecord(raw, where);
+  const state = requiredString(o.state, `${where}.state`) as ReviewState;
+  if (!REVIEW_STATES.includes(state)) {
+    throw new Error(`${where}.state "${state}" is unknown (expected: ${REVIEW_STATES.join(', ')})`);
+  }
+  // 0 means no round has run yet, so a review that never started still loads.
+  const round = o.round === undefined ? 0 : parseReviewRounds(o.round, `${where}.round`, 0);
+  // 0 means the record was written before attempts existed; it is still readable.
+  const attempt = o.attempt === undefined ? 0 : optionalCount(o.attempt, `${where}.attempt`);
+  if (o.messages !== undefined && !Array.isArray(o.messages)) {
+    throw new Error(`${where}.messages must be a list of mail`);
+  }
+  const messages = (o.messages ?? []).map((entry: unknown, i: number) => parseMail(entry, `${where}.messages[${i}]`));
+  const error = optionalString(o.error);
+  const mainTerminal = optionalString(o.mainTerminal);
+  const reviewerTerminal = optionalString(o.reviewerTerminal);
+  const pid = o.pid === undefined ? undefined : optionalCount(o.pid, `${where}.pid`);
+  const startedAt = optionalString(o.startedAt);
+  const logPath = optionalString(o.logPath);
+  return {
+    state,
+    round,
+    attempt: attempt ?? 0,
+    messages,
+    ...(error ? { error } : {}),
+    ...(mainTerminal ? { mainTerminal } : {}),
+    ...(reviewerTerminal ? { reviewerTerminal } : {}),
+    ...(pid === undefined ? {} : { pid }),
+    ...(startedAt ? { startedAt } : {}),
+    ...(logPath ? { logPath } : {}),
+  };
+}
+
 function parseDefaults(raw: unknown, where: string): TodoDefaults {
   if (raw === undefined || raw === null) return { ...DEFAULT_DEFAULTS };
   const o = asRecord(raw, where);
@@ -186,7 +618,32 @@ function parseDefaults(raw: unknown, where: string): TodoDefaults {
   if (!ALLOWED_RUNNERS.includes(agent)) {
     throw new Error(`${where}.agent "${agent}" is not supported (expected: ${ALLOWED_RUNNERS.join(', ')})`);
   }
-  return { agent, model: optionalString(o.model), effort: optionalString(o.effort) };
+  const notifyThread = normalizeOptional(optionalString(o.notifyThread));
+  return {
+    agent,
+    model: optionalString(o.model),
+    effort: optionalString(o.effort),
+    ...(notifyThread ? { notifyThread } : {}),
+    ...(o.review === undefined || o.review === null ? {} : { review: parseReviewConfig(o.review, `${where}.review`) }),
+    ...(o.notify === undefined || o.notify === null ? {} : { notify: parseNotifyConfig(o.notify, `${where}.notify`) }),
+  };
+}
+
+/** Absent keeps the default cap; a value outside 1..10 is a config mistake, not a silent clamp. */
+function parseNotifyConfig(raw: unknown, where: string): NotifyConfig {
+  const o = asRecord(raw, where);
+  if (o.maxAttempts === undefined || o.maxAttempts === null) return {};
+  const maxAttempts = o.maxAttempts;
+  if (typeof maxAttempts !== 'number' || !Number.isInteger(maxAttempts)
+    || maxAttempts < NOTIFY_MIN_ATTEMPTS || maxAttempts > NOTIFY_MAX_ATTEMPTS) {
+    throw new Error(`${where}.maxAttempts must be an integer ${NOTIFY_MIN_ATTEMPTS}..${NOTIFY_MAX_ATTEMPTS}`);
+  }
+  return { maxAttempts };
+}
+
+/** `defaults.notify.maxAttempts`, or the default when the queue does not name one. */
+export function resolveNotifyMaxAttempts(queue: Pick<TodoQueue, 'defaults'>): number {
+  return queue.defaults?.notify?.maxAttempts ?? NOTIFY_DEFAULT_MAX_ATTEMPTS;
 }
 
 function parseItem(raw: unknown, where: string): TodoItem {
@@ -198,6 +655,18 @@ function parseItem(raw: unknown, where: string): TodoItem {
     throw new Error(`${where}.state "${state}" is unknown (expected: ${TODO_STATES.join(', ')})`);
   }
   const notifyThread = optionalString(o.notifyThread);
+  const reviewOrcaSessionId = optionalString(o.reviewOrcaSessionId);
+  const reviewConfig = o.reviewConfig === undefined ? null : parseReviewConfig(o.reviewConfig, `${where}.reviewConfig`);
+  const review = o.review === undefined ? null : parseReview(o.review, `${where}.review`);
+  const reviewChannel = parseReviewChannel(o.reviewChannel, `${where}.reviewChannel`);
+  const notifyError = optionalString(o.notifyError);
+  const notifyAttempts = optionalCount(o.notifyAttempts, `${where}.notifyAttempts`);
+  const lastNotifyAt = optionalString(o.lastNotifyAt);
+  const notifyGaveUp = optionalString(o.notifyGaveUp);
+  const notifyGaveUpKey = optionalString(o.notifyGaveUpKey);
+  const verify = o.verify === undefined ? null : parseVerifyResult(o.verify, `${where}.verify`);
+  const verifySlot = o.verifySlot === undefined ? undefined : optionalCount(o.verifySlot, `${where}.verifySlot`);
+  const verifyOut = optionalString(o.verifyOut);
   return {
     id,
     projects: stringList(o.projects, `${where}.projects`),
@@ -219,7 +688,88 @@ function parseItem(raw: unknown, where: string): TodoItem {
     ...(o.followUps === undefined ? {} : { followUps: parseFollowUps(o.followUps, `${where}.followUps`) }),
     ...(notifyThread ? { notifyThread } : {}),
     ...(o.notified === undefined ? {} : { notified: parseNotified(o.notified, `${where}.notified`) }),
+    ...(notifyError ? { notifyError } : {}),
+    ...(notifyAttempts === undefined ? {} : { notifyAttempts }),
+    ...(lastNotifyAt ? { lastNotifyAt } : {}),
+    ...(notifyGaveUp ? { notifyGaveUp } : {}),
+    ...(notifyGaveUpKey ? { notifyGaveUpKey } : {}),
+    ...(reviewOrcaSessionId ? { reviewOrcaSessionId } : {}),
+    ...(reviewConfig && Object.keys(reviewConfig).length ? { reviewConfig } : {}),
+    ...(review ? { review } : {}),
+    ...(reviewChannel ? { reviewChannel } : {}),
+    ...(verify ? { verify } : {}),
+    ...(verifySlot === undefined ? {} : { verifySlot }),
+    ...(verifyOut ? { verifyOut } : {}),
   };
+}
+
+/** `HH:MM-HH:MM` on a 24-hour clock; the same shape the Settings field and `--window` accept. */
+const TIMER_WINDOW_RE = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/;
+
+export function parseTimerInterval(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)
+    || value < TIMER_INTERVAL_MIN || value > TIMER_INTERVAL_MAX) {
+    throw new Error(`${where} must be an integer between ${TIMER_INTERVAL_MIN} and ${TIMER_INTERVAL_MAX} seconds, got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+/** Blank means 24/7, so clearing the field needs no special value. */
+export function parseTimerWindow(value: unknown, where: string): string | undefined {
+  if (typeof value !== 'string') {
+    throw new Error(`${where} must be "HH:MM-HH:MM" (for example "08:00-18:00")`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (!TIMER_WINDOW_RE.test(trimmed)) {
+    throw new Error(`${where} must be "HH:MM-HH:MM" (for example "08:00-18:00"), got "${trimmed}"`);
+  }
+  return trimmed;
+}
+
+/** Only the fields the YAML actually carries, so an untouched queue gains no empty block. */
+function parseTimer(raw: unknown, where: string): TodoTimer {
+  const o = asRecord(raw, where);
+  const out: TodoTimer = {};
+  if (o.intervalSeconds !== undefined && o.intervalSeconds !== null) {
+    out.intervalSeconds = parseTimerInterval(o.intervalSeconds, `${where}.intervalSeconds`);
+  }
+  if (o.window !== undefined && o.window !== null) {
+    const window = parseTimerWindow(o.window, `${where}.window`);
+    if (window) out.window = window;
+  }
+  return out;
+}
+
+/** What the runner and the UI use: the queue values, or the documented defaults. */
+export interface ResolvedTimer {
+  intervalSeconds: number;
+  /** `null` means 24/7. */
+  window: string | null;
+}
+
+export function resolveTimer(timer: TodoTimer | undefined): ResolvedTimer {
+  return {
+    intervalSeconds: timer?.intervalSeconds ?? TIMER_INTERVAL_DEFAULT,
+    window: timer?.window ?? null,
+  };
+}
+
+/**
+ * True when `date` falls inside the window. The end is exclusive, and a window that
+ * crosses midnight (`22:00-06:00`) is inside when it is after the start or before the end.
+ */
+export function isWithinWindow(window: string, date: Date): boolean {
+  const match = TIMER_WINDOW_RE.exec(window.trim());
+  // A window that cannot be read never blocks the queue; loadTodos rejects it before this runs.
+  if (!match) return true;
+  const minutes = (hour: string, minute: string): number => Number(hour) * 60 + Number(minute);
+  const start = minutes(match[1], match[2]);
+  const end = minutes(match[3], match[4]);
+  if (start === end) return true;
+  const now = date.getHours() * 60 + date.getMinutes();
+  if (start < end) return now >= start && now < end;
+  return now >= start || now < end;
 }
 
 /** Absent file = an empty queue with the default slot count. */
@@ -244,7 +794,14 @@ export function loadTodos(home: string): TodoQueue {
   items.sort((a, b) => a.id - b.id);
   assertDependencies(items);
   const defaults = parseDefaults(raw.defaults, `${file}: defaults`);
-  return { version: 1, maxParallel, defaults, items };
+  const timer = raw.timer === undefined || raw.timer === null ? undefined : parseTimer(raw.timer, `${file}: timer`);
+  return {
+    version: 1,
+    maxParallel,
+    defaults,
+    items,
+    ...(timer && Object.keys(timer).length ? { timer } : {}),
+  };
 }
 
 function serializeItem(item: TodoItem): Record<string, unknown> {
@@ -269,6 +826,71 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.followUps?.length ? { followUps: item.followUps } : {}),
     ...(item.notifyThread ? { notifyThread: item.notifyThread } : {}),
     ...(item.notified?.length ? { notified: item.notified } : {}),
+    ...(item.notifyError ? { notifyError: item.notifyError } : {}),
+    ...(item.notifyAttempts ? { notifyAttempts: item.notifyAttempts } : {}),
+    ...(item.lastNotifyAt ? { lastNotifyAt: item.lastNotifyAt } : {}),
+    ...(item.notifyGaveUp ? { notifyGaveUp: item.notifyGaveUp } : {}),
+    ...(item.notifyGaveUpKey ? { notifyGaveUpKey: item.notifyGaveUpKey } : {}),
+    ...(item.reviewOrcaSessionId ? { reviewOrcaSessionId: item.reviewOrcaSessionId } : {}),
+    ...(item.reviewConfig && Object.keys(item.reviewConfig).length ? { reviewConfig: item.reviewConfig } : {}),
+    ...(item.review ? { review: serializeReview(item.review) } : {}),
+    ...(item.reviewChannel ? { reviewChannel: item.reviewChannel } : {}),
+    ...(item.verify ? { verify: item.verify } : {}),
+    ...(item.verifySlot === undefined ? {} : { verifySlot: item.verifySlot }),
+    ...(item.verifyOut ? { verifyOut: item.verifyOut } : {}),
+  };
+}
+
+function serializeReview(review: TodoReview): Record<string, unknown> {
+  return {
+    state: review.state,
+    round: review.round,
+    attempt: review.attempt,
+    messages: review.messages.map((mail) => ({
+      at: mail.at,
+      from: mail.from,
+      kind: mail.kind,
+      text: mail.text,
+      ...(mail.blocking === undefined ? {} : { blocking: mail.blocking }),
+    })),
+    ...(review.error ? { error: review.error } : {}),
+    ...(review.mainTerminal ? { mainTerminal: review.mainTerminal } : {}),
+    ...(review.reviewerTerminal ? { reviewerTerminal: review.reviewerTerminal } : {}),
+    ...(review.pid === undefined ? {} : { pid: review.pid }),
+    ...(review.startedAt ? { startedAt: review.startedAt } : {}),
+    ...(review.logPath ? { logPath: review.logPath } : {}),
+  };
+}
+
+/** Only a channel name the queue format knows survives; anything else is treated as not recorded. */
+function parseReviewChannel(raw: unknown, where: string): ReviewChannel | null {
+  if (raw === undefined || raw === null) return null;
+  const o = asRecord(raw, where);
+  if (!REVIEW_VIAS.includes(o.via as ReviewVia)) {
+    throw new Error(`${where}.via "${String(o.via)}" is unknown (expected: ${REVIEW_VIAS.join(', ')})`);
+  }
+  return { via: o.via as ReviewVia, source: optionalString(o.source) };
+}
+
+/** Only the fields the YAML carries survive, so an untouched item gains no empty block. */
+function parseVerifyResult(raw: unknown, where: string): TodoVerifyResult {
+  const o = asRecord(raw, where);
+  const state = requiredString(o.state, `${where}.state`) as VerifyRunState;
+  if (!VERIFY_RUN_STATES.includes(state)) {
+    throw new Error(`${where}.state "${state}" is unknown (expected: ${VERIFY_RUN_STATES.join(', ')})`);
+  }
+  const slot = o.slot === undefined ? undefined : optionalCount(o.slot, `${where}.slot`);
+  const reason = optionalString(o.reason);
+  const log = optionalString(o.log);
+  const at = optionalString(o.at);
+  const startedAt = optionalString(o.startedAt);
+  return {
+    state,
+    ...(reason ? { reason } : {}),
+    ...(log ? { log } : {}),
+    ...(slot === undefined ? {} : { slot }),
+    ...(at ? { at } : {}),
+    ...(startedAt ? { startedAt } : {}),
   };
 }
 
@@ -281,6 +903,7 @@ export function saveTodos(home: string, queue: TodoQueue): string {
       version: queue.version,
       maxParallel: queue.maxParallel,
       defaults: queue.defaults ?? DEFAULT_DEFAULTS,
+      ...(queue.timer && Object.keys(queue.timer).length ? { timer: queue.timer } : {}),
       items: queue.items.map(serializeItem),
     },
     { lineWidth: 0 },
@@ -291,21 +914,43 @@ export function saveTodos(home: string, queue: TodoQueue): string {
   return file;
 }
 
-/** O_EXCL lock, so a scheduled web pass and a manual run never dispatch the same item twice. */
-export function acquireLock(home: string): () => void {
+/**
+ * O_EXCL lock, so a scheduled web pass and a manual run never dispatch the same item twice.
+ * A lock left behind by a killed run is stolen, because a dead pid can never release it.
+ */
+export function acquireLock(home: string, log?: (line: string) => void): () => void {
   return acquireFileLock(todosLockPath(home), {
     label: 'intec todo',
     hint: 'delete the file only if that command crashed',
+    stealIfDead: true,
+    ...(log ? { log } : {}),
   });
 }
 
 /** Read-modify-write under the lock, so an add never loses a concurrent run's update. */
-function withLock<T>(home: string, mutate: () => T): T {
-  const release = acquireLock(home);
+function withLock<T>(home: string, mutate: () => T, log?: (line: string) => void): T {
+  const release = acquireLock(home, log);
   try {
     return mutate();
   } finally {
     release();
+  }
+}
+
+/**
+ * A notify record runs after the message already left, so it waits a moment for a busy queue
+ * instead of dropping what it learned. Only contention retries; every other error is real.
+ */
+function withLockRetry<T>(home: string, mutate: () => T, log?: (line: string) => void): T {
+  const deadline = Date.now() + NOTIFY_LOCK_RETRY_MS;
+  for (;;) {
+    try {
+      return withLock(home, mutate, log);
+    } catch (e) {
+      const busy = e instanceof Error && e.message.startsWith('another ');
+      if (!busy || Date.now() >= deadline) throw e;
+      sleepSync(NOTIFY_LOCK_RETRY_INTERVAL_MS);
+    }
   }
 }
 
@@ -336,9 +981,14 @@ export function assertDependencies(items: TodoItem[]): void {
   for (const item of items) visit(item.id, []);
 }
 
-/** Pure: a ready item may start once every dependency is approved. */
+/**
+ * Pure: a ready item may start once every dependency is approved. A `verify-queued` item only
+ * re-enters the queue when it never got a worktree; once it worked somewhere, the queued state
+ * belongs to the verify step and must not be dispatched again as fresh work.
+ */
 export function isEligible(item: TodoItem, items: TodoItem[]): boolean {
-  if (item.state !== 'ready') return false;
+  if (item.state !== 'ready' && item.state !== 'verify-queued') return false;
+  if (item.state === 'verify-queued' && item.worktreePath) return false;
   return item.after.every((id) => items.find((i) => i.id === id)?.state === 'approved');
 }
 
@@ -383,20 +1033,98 @@ export function defaultName(brief: string, id: number): string {
 export interface AddTodoInput {
   projects: string[];
   brief: string;
-  /** Absent fields fall back to the queue defaults, so the web Settings page drives both. */
+  /** Only `pi` runs todo work; absent falls back to the queue defaults. */
   agent?: string;
+  /**
+   * Legacy: accepted but never stored. A model is chosen from `projects.yaml` and the queue
+   * defaults at run time, so an old caller cannot freeze one onto a new todo.
+   */
   model?: string | null;
   effort?: string | null;
   name?: string | null;
   after?: number[];
   /** Chat thread to report this todo to; empty text is rejected instead of silently dropped. */
   notifyThread?: string | null;
+  /** Review flags from `intec todo add`; only the keys the caller names are stored. */
+  review?: ReviewConfig | null;
+}
+
+/** Keeps only the values a caller passed, and rejects a round count outside 1..10. */
+function buildReviewConfig(input: ReviewConfig | null | undefined): ReviewConfig | null {
+  if (!input) return null;
+  const out: ReviewConfig = {};
+  if (input.enabled !== undefined) out.enabled = input.enabled;
+  if (input.rounds !== undefined) out.rounds = parseReviewRounds(input.rounds, '--review-rounds');
+  const agent = normalizeOptional(input.agent);
+  if (agent) out.agent = agent;
+  const model = normalizeOptional(input.model);
+  if (model) out.model = model;
+  const effort = normalizeOptional(input.effort);
+  if (effort) out.effort = effort;
+  return Object.keys(out).length ? out : null;
 }
 
 /** Settings the web UI edits; every field is optional so a partial update keeps the rest. */
 export interface QueueSettings {
   maxParallel?: number;
-  defaults?: Partial<TodoDefaults>;
+  /** `review: null` removes the review block from the defaults. */
+  defaults?: Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread'>> & { review?: ReviewConfig | null };
+  /** `timer: null` removes the block; a field set to `null` clears just that field. */
+  timer?: TimerPatch | null;
+}
+
+/** Validates a timer patch and keeps every field the patch does not name. */
+function mergeTimer(current: TodoTimer | undefined, patch: TimerPatch | null): TodoTimer | undefined {
+  if (patch === null) return undefined;
+  const next: TodoTimer = { ...(current ?? {}) };
+  if ('intervalSeconds' in patch) {
+    if (patch.intervalSeconds === null || patch.intervalSeconds === undefined) delete next.intervalSeconds;
+    else next.intervalSeconds = parseTimerInterval(patch.intervalSeconds, 'timer.intervalSeconds');
+  }
+  if ('window' in patch) {
+    if (patch.window === null) delete next.window;
+    else {
+      const window = parseTimerWindow(patch.window, 'timer.window');
+      if (window) next.window = window;
+      else delete next.window;
+    }
+  }
+  return Object.keys(next).length ? next : undefined;
+}
+
+/** Only the keys a settings patch actually names survive, so a partial save keeps the rest. */
+function mergeReviewConfig(current: ReviewConfig | undefined, patch: ReviewConfig | null): ReviewConfig | undefined {
+  if (patch === null) return undefined;
+  const next: ReviewConfig = { ...(current ?? {}) };
+  if ('enabled' in patch) {
+    if (typeof patch.enabled !== 'boolean') throw new Error('review.enabled must be true or false');
+    next.enabled = patch.enabled;
+  }
+  if ('rounds' in patch && patch.rounds !== undefined) {
+    next.rounds = parseReviewRounds(patch.rounds, 'review.rounds');
+  }
+  if ('agent' in patch) {
+    const agent = normalizeOptional(patch.agent);
+    if (agent) next.agent = agent;
+    else delete next.agent;
+  }
+  if ('model' in patch) {
+    const model = normalizeOptional(patch.model);
+    if (model) next.model = model;
+    else delete next.model;
+  }
+  if ('effort' in patch) {
+    const effort = normalizeOptional(patch.effort);
+    if (effort) next.effort = effort;
+    else delete next.effort;
+  }
+  if ('turnTimeoutSeconds' in patch && patch.turnTimeoutSeconds !== undefined) {
+    next.turnTimeoutSeconds = parseTurnTimeoutSeconds(patch.turnTimeoutSeconds, 'review.turnTimeoutSeconds');
+  }
+  if ('maxParallel' in patch && patch.maxParallel !== undefined) {
+    next.maxParallel = parseMaxParallelReviews(patch.maxParallel, 'review.maxParallel');
+  }
+  return Object.keys(next).length ? next : undefined;
 }
 
 export function updateQueueSettings(home: string, patch: QueueSettings): TodoQueue {
@@ -420,10 +1148,25 @@ export function updateQueueSettings(home: string, patch: QueueSettings): TodoQue
       if ('effort' in patch.defaults) {
         next.effort = normalizeOptional(patch.defaults.effort);
       }
+      if ('notifyThread' in patch.defaults) {
+        const thread = normalizeOptional(patch.defaults.notifyThread);
+        if (thread) next.notifyThread = thread;
+        else delete next.notifyThread;
+      }
+      if ('review' in patch.defaults) {
+        const review = mergeReviewConfig(current.review, patch.defaults.review ?? null);
+        if (review) next.review = review;
+        else delete next.review;
+      }
       if (!ALLOWED_RUNNERS.includes(next.agent)) {
         throw new Error(`runner "${next.agent}" is not supported (expected: ${ALLOWED_RUNNERS.join(', ')})`);
       }
       queue.defaults = next;
+    }
+    if ('timer' in patch) {
+      const timer = mergeTimer(queue.timer, patch.timer ?? null);
+      if (timer) queue.timer = timer;
+      else delete queue.timer;
     }
     saveTodos(home, queue);
     return queue;
@@ -442,7 +1185,6 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
   return withLock(home, () => {
     const brief = input.brief.trim();
     if (!brief) throw new Error('--brief-file is empty');
-    const notifyThread = requireNotifyThread(input.notifyThread);
     const projects = [...new Set(input.projects.map((p) => p.trim()).filter(Boolean))];
     if (projects.length === 0) throw new Error('at least one --project alias is required');
     const reg = loadRegistry(home);
@@ -460,19 +1202,19 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
     if (!ALLOWED_RUNNERS.includes(agent)) {
       throw new Error(`runner "${agent}" is not supported (expected: ${ALLOWED_RUNNERS.join(', ')})`);
     }
+    const notifyThread = input.notifyThread === undefined
+      ? normalizeOptional(defaults.notifyThread)
+      : requireNotifyThread(input.notifyThread);
     const id = nextId(queue.items);
-    const model = input.model === undefined
-      ? normalizeOptional(defaults.model)
-      : normalizeOptional(input.model);
-    const effort = input.effort === undefined
-      ? normalizeOptional(defaults.effort)
-      : normalizeOptional(input.effort);
+    // The effective agent/model/effort is resolved at dispatch time from projects.yaml and
+    // defaults; nothing is frozen onto the todo, so editing either file changes the next run.
+    const reviewConfig = buildReviewConfig(input.review);
     const item: TodoItem = {
       id,
       projects,
       agent,
-      model,
-      effort,
+      model: null,
+      effort: null,
       name: input.name?.trim() || defaultName(brief, id),
       brief,
       after: input.after ?? [],
@@ -485,6 +1227,7 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
       branch: null,
       error: null,
       ...(notifyThread ? { notifyThread } : {}),
+      ...(reviewConfig ? { reviewConfig } : {}),
     };
     const items = [...queue.items, item];
     assertDependencies(items);
@@ -541,6 +1284,11 @@ export function retryTodo(home: string, id: number): TodoItem {
     item.orcaSessionId = null;
     item.operationId = null;
     item.branch = null;
+    clearVerifyResult(item);
+    // A new attempt gets a fresh notify budget; otherwise a gave-up item never reports again.
+    item.notifyGaveUp = undefined;
+    item.notifyAttempts = undefined;
+    item.notifyError = undefined;
     saveTodos(home, queue);
     return item;
   });
@@ -553,6 +1301,7 @@ export function unblockTodo(home: string, id: number): TodoItem {
     if (item.state !== 'blocked') throw new Error(`todo #${id} is ${item.state}; only a blocked todo can be unblocked`);
     item.state = 'ready';
     item.error = null;
+    clearVerifyResult(item);
     saveTodos(home, queue);
     return item;
   });
@@ -728,6 +1477,24 @@ export interface RunOptions {
   now?: () => number;
   /** Test seam: replace the chat CLI that reports todo changes to openmausbot. */
   notify?: Notify;
+  /** Test seam: the review loop's blocking wait between reads, and its clock limits. */
+  reviewSleep?: (ms: number) => void;
+  reviewPollMs?: number;
+  reviewTimeoutMs?: number;
+  /** Test seam: every verify command goes through this runner instead of a real shell. */
+  verifyRunner?: CommandRunner;
+  /** Test seam: docker calls (root dir, container list, remove). */
+  docker?: DockerRun;
+  /** Test seam: free space of the filesystem holding DockerRootDir. */
+  statfs?: StatfsFn;
+  /** Test seam: `git status --porcelain` of a worktree. */
+  gitStatus?: (worktree: string) => string;
+  /** Test seam / L2 override: where the run log and evidence of a verify live. */
+  verifyOutDir?: (home: string, id: number, at: Date) => string;
+  /** Test seam: starts the detached child that runs one review attempt. */
+  spawnReview?: ReviewSpawn;
+  /** Test seam: whether a pid is still alive (the reconcile decides by this). */
+  pidAlive?: (pid: number) => boolean;
 }
 
 function makeContext(home: string, options: RunOptions): DispatchContext {
@@ -738,6 +1505,223 @@ function makeContext(home: string, options: RunOptions): DispatchContext {
   const cmd = options.cmd ?? orcaCommand();
   const run = options.run ?? execOrca;
   return { home, cmd, run, registry, repos: listOrcaRepos(cmd, run) };
+}
+
+// ---------------------------------------------------------------------------
+// capacity: one admission decision shared by every path that fills a slot
+
+export type AdmissionReason = 'over-slot' | 'over-cpu' | 'over-disk';
+
+export interface AdmissionSnapshot {
+  /** Items holding a worker slot right now. */
+  active: number;
+  /** Sum of `cost.cpu` over the verifies that are running. */
+  cpuUsed: number;
+  /** Free GB on the filesystem that holds DockerRootDir; null when it cannot be measured. */
+  freeDiskGb: number | null;
+}
+
+export type Admission = { ok: true } | { ok: false; reason: AdmissionReason; detail: string };
+
+/** The project entry that hosts the worker's worktree; the first alias is always the main repo. */
+export function verifyConfigOf(registry: ProjectRegistry | null, item: TodoItem): VerifyConfig | null {
+  if (!registry) return null;
+  const name = item.projects[0];
+  return registry.sessions.find((e) => e.name === name)?.verify ?? null;
+}
+
+export interface RegistryRead {
+  registry: ProjectRegistry | null;
+  /** Why the file could not be read; a pass must not treat that as "this project declares none". */
+  error: string | null;
+}
+
+function registryFor(home: string, log: (line: string) => void): RegistryRead {
+  try {
+    return { registry: loadRegistry(home), error: null };
+  } catch (e) {
+    const error = errorText(e);
+    log(`registry unreadable, verify và capacity không quyết được: ${error}`);
+    return { registry: null, error };
+  }
+}
+
+function cpuCostInUse(
+  queue: Pick<TodoQueue, 'items'>,
+  configOf: (item: TodoItem) => VerifyConfig | null,
+  now: number,
+): number {
+  let total = 0;
+  for (const item of queue.items) {
+    if (item.verify?.state !== 'running') continue;
+    const config = configOf(item);
+    if (staleVerifyMarker(item, config, now)) continue;
+    total += (config ? config.cost : VERIFY_COST_DEFAULTS).cpu;
+  }
+  return total;
+}
+
+/**
+ * One call site shape: the project's own cost, then the shared decision.
+ *
+ * A project that declares no `verify:` starts no stack and runs no test server, so its dispatch
+ * only has to respect the slot ceiling (R2: it must behave exactly as before). Measuring docker's
+ * disk for it would let a full image store on an unrelated project stop the whole queue.
+ */
+function admissionFor(
+  capacity: CapacityContext,
+  queue: Pick<TodoQueue, 'maxParallel' | 'items'>,
+  item: TodoItem,
+  mode: 'dispatch' | 'verify' = 'dispatch',
+): Admission {
+  const config = capacity.configOf(item);
+  if (!config) {
+    return canDispatch(queue, capacity.capacity, {
+      active: countActive(queue.items), cpuUsed: 0, freeDiskGb: null,
+    }, { cpu: 0, ram_mb: 0, disk_mb: 0 }, mode);
+  }
+  return canDispatch(queue, capacity.capacity, capacity.snapshot(queue, item.id), config.cost, mode);
+}
+
+/** Sum of the declared ceilings plus a margin: longer than this and the marker is a leftover. */
+function staleVerifyMs(config: VerifyConfig): number {
+  return (config.timeout.up + config.timeout.seed + config.timeout.test + 60) * 1000;
+}
+
+/** A killed `todo verify` must not hold cpu forever; age past every ceiling proves it is dead. */
+function staleVerifyMarker(item: TodoItem, config: VerifyConfig | null, now: number): boolean {
+  if (item.verify?.state !== 'running' || !config) return false;
+  const started = Date.parse(item.verify.startedAt ?? '');
+  return !Number.isFinite(started) || now - started > staleVerifyMs(config);
+}
+
+/** Clears leftover `running` markers before anything reads them as live cpu. */
+function clearStaleVerifyMarkers(
+  home: string,
+  queue: TodoQueue,
+  configOf: (item: TodoItem) => VerifyConfig | null,
+  now: number,
+  log: (line: string) => void,
+): void {
+  for (const item of queue.items) {
+    const config = configOf(item);
+    if (!staleVerifyMarker(item, config, now)) continue;
+    item.verify = { state: 'queued', reason: 'verify trước bị bỏ dở (quá mọi timeout)' };
+    item.state = item.worktreePath ? 'work-done' : 'verify-queued';
+    saveTodos(home, queue);
+    log(`todo #${item.id}: verify trước bị bỏ dở, đánh dấu lại để chạy tiếp`);
+  }
+}
+
+/**
+ * The single admission decision. `fillSlots`, `dispatchNow`, `sendTodo` and the verify step all
+ * ask this one function, so the three ceilings can never drift apart.
+ */
+export function canDispatch(
+  queue: Pick<TodoQueue, 'maxParallel'>,
+  capacity: Capacity,
+  snapshot: AdmissionSnapshot,
+  cost: VerifyCost = VERIFY_COST_DEFAULTS,
+  mode: 'dispatch' | 'verify' = 'dispatch',
+): Admission {
+  if (mode === 'dispatch' && snapshot.active >= queue.maxParallel) {
+    return { ok: false, reason: 'over-slot', detail: `${snapshot.active}/${queue.maxParallel} slot đang chạy` };
+  }
+  if (snapshot.cpuUsed + cost.cpu > capacity.cpu_budget) {
+    return {
+      ok: false, reason: 'over-cpu',
+      detail: `cpu đang dùng ${snapshot.cpuUsed} + ${cost.cpu} > cpu_budget ${capacity.cpu_budget}`,
+    };
+  }
+  if (snapshot.freeDiskGb !== null && snapshot.freeDiskGb < capacity.disk_floor_gb + cost.disk_mb / 1024) {
+    const free = Math.round(snapshot.freeDiskGb * 10) / 10;
+    return {
+      ok: false, reason: 'over-disk',
+      detail: `đĩa docker còn ${free}GB < floor ${capacity.disk_floor_gb}GB`,
+    };
+  }
+  return { ok: true };
+}
+
+export interface CapacityContext {
+  capacity: Capacity;
+  registry: ProjectRegistry | null;
+  configOf: (item: TodoItem) => VerifyConfig | null;
+  /** Free disk is measured at most once per pass, and the detail line is logged every time. */
+  snapshot: (queue: Pick<TodoQueue, 'items'>, excludeId?: number) => AdmissionSnapshot;
+}
+
+function capacityContext(home: string, options: RunOptions, log: (line: string) => void): CapacityContext {
+  const read = registryFor(home, log);
+  const registry = read.registry;
+  const capacity = capacityOf(registry ?? {});
+  let gate: DiskGate | null = null;
+  const configOf = (item: TodoItem): VerifyConfig | null => verifyConfigOf(registry, item);
+  return {
+    capacity,
+    registry,
+    configOf,
+    snapshot: (queue, excludeId) => {
+      gate ??= diskGate(capacity.disk_floor_gb, { docker: options.docker, statfs: options.statfs });
+      log(gate.detail);
+      const others = excludeId === undefined ? queue.items : queue.items.filter((i) => i.id !== excludeId);
+      return {
+        active: countActive(queue.items),
+        cpuUsed: cpuCostInUse({ items: others }, configOf, Date.now()),
+        freeDiskGb: gate.skipped ? null : gate.freeGb,
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// verify: run the project's own five commands in the worker's worktree
+
+export interface VerifyDeps {
+  runner: CommandRunner;
+  docker: DockerRun;
+  statfs: StatfsFn;
+  gitStatus: (worktree: string) => string;
+  log: (line: string) => void;
+}
+
+/** The real worktree check; `plans/` untracked output is allowed because every worker writes it. */
+function defaultGitStatus(worktree: string): string {
+  return execFileSync('git', ['-C', worktree, 'status', '--porcelain'], {
+    encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000,
+  });
+}
+
+function verifyDeps(options: RunOptions, log: (line: string) => void): VerifyDeps {
+  return {
+    runner: options.verifyRunner ?? spawnCommandRunner,
+    docker: options.docker ?? execDocker,
+    statfs: options.statfs ?? defaultStatfs,
+    gitStatus: options.gitStatus ?? defaultGitStatus,
+    log,
+  };
+}
+
+export interface WorktreeChanges {
+  clean: boolean;
+  count: number;
+  files: string[];
+  error: string | null;
+}
+
+/** Untracked `plans/` output is the one thing a worker may leave behind (R8). */
+export function worktreeChanges(worktree: string | null, gitStatus: (path: string) => string = defaultGitStatus): WorktreeChanges {
+  if (!worktree) return { clean: false, count: 0, files: [], error: 'worktree không tồn tại' };
+  if (!fs.existsSync(worktree)) return { clean: false, count: 0, files: [], error: `worktree không tồn tại: ${worktree}` };
+  let porcelain: string;
+  try {
+    porcelain = gitStatus(worktree);
+  } catch (e) {
+    return { clean: false, count: 0, files: [], error: `không đọc được git status: ${errorText(e)}` };
+  }
+  const files = porcelain.split('\n').map((line) => line.trimEnd()).filter(Boolean)
+    .filter((line) => !/^\?\? plans\//.test(line));
+  return { clean: files.length === 0, count: files.length, files, error: null };
 }
 
 /** Runs an Orca mutation, and replays it once with the same operation id when the reply is lost. */
@@ -764,16 +1748,18 @@ function launchWithReplay(ctx: Pick<DispatchContext, 'cmd' | 'run'>, args: strin
 
 /** One dispatch path for both `run` and `--now`. Throws after recording a failure. */
 function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): void {
-  const model = resolveItemModel(item, queue);
-  const effort = resolveItemEffort(item, queue);
-  if (!model) {
+  const effective = resolveRunner(ctx.registry, item, queue);
+  if (!effective.model) {
+    const error = missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model']);
     item.state = 'failed';
-    item.error = MISSING_MODEL_ERROR;
+    item.error = error;
     saveTodos(ctx.home, queue);
-    throw new Error(`todo #${item.id}: ${MISSING_MODEL_ERROR}`);
+    throw new Error(`todo #${item.id}: ${error}`);
   }
+  const model = effective.model;
+  // A trace of the run that is starting; the next run resolves again, so this never locks it.
   item.model = model;
-  item.effort = effort;
+  item.effort = effective.effort;
   item.state = 'dispatching';
   item.error = null;
   saveTodos(ctx.home, queue);
@@ -805,7 +1791,7 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
       '--agent', item.agent,
       '--model', model,
     ];
-    if (effort) args.push('--effort', effort);
+    if (effective.effort) args.push('--effort', effective.effort);
     args.push('--prompt', buildStartPrompt(item.brief, extras), '--json');
 
     const launched = launchWithReplay(ctx, args, 'worktree create');
@@ -852,7 +1838,30 @@ function withinSendGrace(item: TodoItem, now: number): boolean {
   return Number.isFinite(at) && now - at < SEND_GRACE_MS;
 }
 
-function reconcileRunning(queue: TodoQueue, cmd: string, run: OrcaRun, report: RunReport, now: number): void {
+export interface FinishContext {
+  verifyOf: (item: TodoItem) => VerifyConfig | null;
+  gitStatus: (worktree: string) => string;
+  /** Set when the registry itself is broken: nothing can be decided, so nothing counts as done. */
+  registryError?: string | null;
+}
+
+function finishContext(home: string, options: RunOptions, log: (line: string) => void): FinishContext {
+  const read = registryFor(home, log);
+  return {
+    verifyOf: (item) => verifyConfigOf(read.registry, item),
+    gitStatus: options.gitStatus ?? defaultGitStatus,
+    registryError: read.error,
+  };
+}
+
+function reconcileRunning(
+  queue: TodoQueue,
+  cmd: string,
+  run: OrcaRun,
+  report: RunReport,
+  now: number,
+  finish: FinishContext,
+): void {
   let agents: AgentRow[] | null = null;
   for (const item of queue.items) {
     if (item.state !== 'running' && item.state !== 'dispatching') continue;
@@ -870,9 +1879,7 @@ function reconcileRunning(queue: TodoQueue, cmd: string, run: OrcaRun, report: R
         clearNeedsInput(item);
         continue;
       }
-      item.state = 'done';
-      clearNeedsInput(item);
-      report.completed.push(item.id);
+      settleFinished(item, finish, report);
       continue;
     }
     if (!item.orcaSessionId && agent.orcaSessionId) item.orcaSessionId = agent.orcaSessionId;
@@ -882,9 +1889,7 @@ function reconcileRunning(queue: TodoQueue, cmd: string, run: OrcaRun, report: R
         clearNeedsInput(item);
         continue;
       }
-      item.state = 'done';
-      clearNeedsInput(item);
-      report.completed.push(item.id);
+      settleFinished(item, finish, report);
     } else {
       item.state = 'running';
       if (agent.state && NEEDS_INPUT_AGENT_STATES.includes(agent.state)) {
@@ -895,6 +1900,43 @@ function reconcileRunning(queue: TodoQueue, cmd: string, run: OrcaRun, report: R
       }
     }
   }
+}
+
+/**
+ * The agent stopped. Without a `verify:` block nothing changes: the item is done.
+ * With one, `done` needs a passed verify and a committed worktree; until then the item waits in
+ * `work-done`, which is what makes the definition of done mean something.
+ */
+function settleFinished(item: TodoItem, finish: FinishContext, report: RunReport): void {
+  clearNeedsInput(item);
+  if (finish.registryError) {
+    // A verify block with a typo must never read as "this project declares none" (R7).
+    item.state = 'blocked';
+    item.error = `registry không đọc được, không biết dự án cần verify gì: ${finish.registryError}`;
+    report.blocked.push(item.id);
+    return;
+  }
+  if (!finish.verifyOf(item)) {
+    item.state = 'done';
+    report.completed.push(item.id);
+    return;
+  }
+  if (item.verify?.state !== 'passed') {
+    item.state = 'work-done';
+    item.error = null;
+    report.completed.push(item.id);
+    return;
+  }
+  const changes = worktreeChanges(item.worktreePath, finish.gitStatus);
+  if (!changes.clean) {
+    item.state = 'blocked';
+    item.error = changes.error ?? `worktree còn ${changes.count} file chưa commit`;
+    report.blocked.push(item.id);
+    return;
+  }
+  item.state = 'done';
+  item.error = null;
+  report.completed.push(item.id);
 }
 
 function blockDependents(queue: TodoQueue, report: RunReport): void {
@@ -920,14 +1962,28 @@ function fillSlots(
   if (free <= 0) return;
   const eligible = queue.items.filter((item) => isEligible(item, queue.items));
   if (eligible.length === 0) return;
-  const ctx = eligible.some((item) => Boolean(resolveItemModel(item, queue))) ? makeContext(home, options) : null;
+  const read = registryFor(home, log);
+  const ctx = eligible.some((item) => Boolean(resolveRunner(read.registry, item, queue).model))
+    ? makeContext(home, options)
+    : null;
+  const capacity = capacityContext(home, options, log);
   for (const item of eligible) {
     if (free <= 0) break;
-    if (!resolveItemModel(item, queue)) {
+    warnLegacyModelFields(home, item, log);
+    const admission = admissionFor(capacity, queue, item);
+    if (!admission.ok) {
+      // A full slot list just stops this pass; a cpu or disk shortfall is a wait state that the
+      // next `todo run` retries, not a failure of the todo (R13b).
+      if (admission.reason === 'over-slot') break;
+      queueAsWaiting(home, queue, item, admission, log);
+      continue;
+    }
+    if (!resolveRunner(read.registry, item, queue).model) {
+      const error = missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model']);
       item.state = 'failed';
-      item.error = MISSING_MODEL_ERROR;
+      item.error = error;
       saveTodos(home, queue);
-      log(`todo #${item.id}: ${MISSING_MODEL_ERROR}`);
+      log(`todo #${item.id}: ${error}`);
       continue;
     }
     try {
@@ -940,10 +1996,260 @@ function fillSlots(
   }
 }
 
+/** Records why the item is not running yet, without pretending the work failed. */
+function queueAsWaiting(
+  home: string,
+  queue: TodoQueue,
+  item: TodoItem,
+  admission: { reason: AdmissionReason; detail: string },
+  log: (line: string) => void,
+): void {
+  item.state = 'verify-queued';
+  item.error = `chờ tài nguyên (${admission.reason}): ${admission.detail}`;
+  saveTodos(home, queue);
+  log(`todo #${item.id} verify-queued: ${admission.detail}`);
+}
+
+/** Where a detached review child writes its stdout/stderr, so a crash explains itself. */
+export function reviewLogPath(home: string, id: number, attempt: number): string {
+  return path.join(home, '.local', 'state', 'intec', 'logs', `review-${id}-${attempt}.log`);
+}
+
+/** How many reviews may run at once: `defaults.review.maxParallel`, else 2. */
+export function maxParallelReviews(queue: Pick<TodoQueue, 'defaults'>): number {
+  return queue.defaults?.review?.maxParallel ?? REVIEW_DEFAULT_MAX_PARALLEL;
+}
+
+function reviewsInFlight(queue: Pick<TodoQueue, 'items'>): number {
+  return queue.items.filter((item) => item.review
+    && (item.review.state === 'queued' || item.review.state === 'running')).length;
+}
+
+/**
+ * Automatic review starts for any `done` todo that has a worktree and review enabled but no
+ * review yet — never only for the todo that finished in this tick, because a restart between the
+ * worker finishing and the tick that follows must still start its review (R8).
+ */
+export function reviewsToStart(queue: TodoQueue): number[] {
+  const slots = Math.max(0, maxParallelReviews(queue) - reviewsInFlight(queue));
+  const out: number[] = [];
+  if (slots === 0) return out;
+  for (const item of queue.items) {
+    if (out.length >= slots) break;
+    if (!item.worktreePath) continue;
+    if (item.state !== 'done') continue;
+    if (!resolveReview(item, queue).enabled) continue;
+    if (item.review) continue;
+    out.push(item.id);
+  }
+  return out;
+}
+
+export interface ReviewJob {
+  id: number;
+  attempt: number;
+  logPath: string;
+}
+
+export interface ReviewSpawnResult {
+  pid: number | null;
+  error?: string;
+}
+
+/** Test seam: starts the detached child that runs one review attempt. */
+export type ReviewSpawn = (job: ReviewJob & { home: string }) => ReviewSpawnResult;
+
+/** Starts `intec todo review <id> --attempt <n>` detached, with its output in the review log. */
+function defaultSpawnReview(job: ReviewJob & { home: string }): ReviewSpawnResult {
+  fs.mkdirSync(path.dirname(job.logPath), { recursive: true });
+  const fd = fs.openSync(job.logPath, 'a');
+  try {
+    const cli = process.argv[1];
+    if (!cli) throw new Error('cannot locate the intec CLI to start a review child');
+    const args = [cli, 'todo', 'review', String(job.id), '--attempt', String(job.attempt)];
+    // The queue is per-machine, so a service for another home must name it explicitly.
+    if (path.resolve(job.home) !== path.resolve(os.homedir())) args.push('--home', job.home);
+    const child = spawn(process.execPath, args, {
+      cwd: process.cwd(),
+      detached: true,
+      stdio: ['ignore', fd, fd],
+      env: { ...process.env, INTEC_HOME: job.home },
+    });
+    child.unref();
+    return { pid: child.pid ?? null };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Queue-lock claim of every review this pass may start; nothing is spawned while holding it. */
+function claimReviews(home: string, now: number, log: (line: string) => void): ReviewJob[] {
+  // A pass with nothing to review must not touch the lock: another command may hold it while
+  // recording a notification, and waiting there would only delay this pass for nothing.
+  if (reviewsToStart(loadTodos(home)).length === 0) return [];
+  return withLock(home, () => {
+    const queue = loadTodos(home);
+    const jobs: ReviewJob[] = [];
+    for (const id of reviewsToStart(queue)) {
+      const item = requireTodo(queue, id);
+      const attempt = (item.review?.attempt ?? 0) + 1;
+      const logPath = reviewLogPath(home, id, attempt);
+      item.review = {
+        state: 'queued',
+        round: 0,
+        attempt,
+        messages: [],
+        startedAt: new Date(now).toISOString(),
+        logPath,
+      };
+      jobs.push({ id, attempt, logPath });
+      log(`todo #${id}: xếp review attempt ${attempt} (chạy nền, log ${logPath})`);
+    }
+    if (jobs.length) saveTodos(home, queue);
+    return jobs;
+  }, log);
+}
+
+/** Blocks a claim whose child never started; the next pass reports it exactly once. */
+function blockReviewJob(home: string, job: ReviewJob, reason: string, log: (line: string) => void): void {
+  const message = shorten(reason, REVIEW_ERROR_MAX);
+  patchReview(home, job.id, { state: 'blocked', error: message, attempt: job.attempt, pid: null });
+  log(`todo #${job.id}: review blocked — ${message}`);
+}
+
+/** Runs the claimed attempts outside the queue lock, so `todo run` returns in under two seconds. */
+function spawnReviews(home: string, jobs: ReviewJob[], options: RunOptions, log: (line: string) => void): void {
+  if (jobs.length === 0) return;
+  const spawnReview = options.spawnReview ?? defaultSpawnReview;
+  for (const job of jobs) {
+    let result: ReviewSpawnResult;
+    try {
+      result = spawnReview({ ...job, home });
+    } catch (e) {
+      result = { pid: null, error: errorText(e) };
+    }
+    if (!result.pid) {
+      blockReviewJob(home, job, result.error ?? 'không spawn được tiến trình review', log);
+      // The review never started, so nothing else will report it; say it now instead of starving.
+      flushReviewNotifications(home, job.id, options, log);
+      continue;
+    }
+    const pid = result.pid;
+    withLock(home, () => {
+      const queue = loadTodos(home);
+      const item = queue.items.find((i) => i.id === job.id);
+      if (!item?.review || item.review.attempt !== job.attempt) return;
+      item.review.pid = pid;
+      saveTodos(home, queue);
+    }, log);
+    log(`todo #${job.id}: review attempt ${job.attempt} chạy nền (pid ${pid})`);
+  }
+}
+
+/** `process.kill(pid, 0)`: a reviewer child that no longer exists cannot finish its attempt. */
+export function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** The last lines the child wrote, quoted so `blocked` says why instead of only "it died". */
+function reviewLogTail(logPath: string | undefined): string {
+  if (!logPath) return '';
+  try {
+    const lines = fs.readFileSync(logPath, 'utf-8')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    return lines.slice(-REVIEW_LOG_TAIL_LINES).join(' / ');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * A claimed review whose child died would stay `queued` forever, so every pass checks the pid:
+ * a dead child, or a queued claim that never got one, ends at `blocked` with its log tail.
+ */
+export function reconcileReviewChildren(
+  queue: TodoQueue,
+  now: number,
+  log: (line: string) => void,
+  alive: (pid: number) => boolean = pidAlive,
+): number[] {
+  const blocked: number[] = [];
+  for (const item of queue.items) {
+    const review = item.review;
+    if (!review || (review.state !== 'queued' && review.state !== 'running')) continue;
+    // A person already settled the todo; the next `reviewTodo` exits quietly instead.
+    if (item.state === 'approved' || item.state === 'cancelled') continue;
+    let reason: string | null = null;
+    if (typeof review.pid === 'number') {
+      if (!alive(review.pid)) reason = `tiến trình review (pid ${review.pid}) đã dừng trước khi kết luận`;
+    } else if (review.state === 'queued') {
+      const startedAt = Date.parse(review.startedAt ?? '');
+      if (!Number.isFinite(startedAt) || now - startedAt > REVIEW_QUEUED_TIMEOUT_MS) {
+        reason = 'review đã xếp hàng nhưng không có tiến trình nào nhận';
+      }
+    }
+    if (!reason) continue;
+    const tail = reviewLogTail(review.logPath);
+    review.state = 'blocked';
+    review.error = shorten(tail ? `${reason} — log: ${tail}` : reason, REVIEW_ERROR_MAX);
+    delete review.pid;
+    blocked.push(item.id);
+    log(`todo #${item.id}: review blocked — ${review.error}`);
+  }
+  return blocked;
+}
+
+/**
+ * A `done` todo with review enabled must end in `agreed` or `blocked`. When the review cannot even
+ * start (no worktree, no model), it is marked `blocked` here — inside the pass lock, before
+ * notifications are computed — so the chat gets one message instead of the todo sitting silent.
+ */
+function blockUnstartableReviews(
+  home: string,
+  queue: TodoQueue,
+  now: number,
+  log: (line: string) => void,
+): number[] {
+  const registry = registryFor(home, log).registry;
+  const blocked: number[] = [];
+  for (const item of queue.items) {
+    if (item.state !== 'done' || item.review) continue;
+    const config = resolveReview(item, queue, registry);
+    if (!config.enabled) continue;
+    let reason: string | null = null;
+    if (!normalizeOptional(item.worktreePath)) {
+      reason = 'không có worktree để review; worker chưa tạo worktree';
+    } else if (!config.model) {
+      reason = missingModelError(item.projects[0], REVIEW_MODEL_KEYS);
+    }
+    if (reason === null) continue;
+    item.review = {
+      state: 'blocked',
+      round: 0,
+      attempt: 1,
+      messages: [],
+      error: shorten(reason, REVIEW_ERROR_MAX),
+      startedAt: new Date(now).toISOString(),
+    };
+    blocked.push(item.id);
+    log(`todo #${item.id}: review blocked — ${item.review.error}`);
+  }
+  return blocked;
+}
+
 /**
  * One pass: reconcile running items with `orca agent list`, free their slots, then
- * dispatch eligible items in id order until `maxParallel` is reached. The chat message
- * about what changed goes out after the lock is released.
+ * dispatch eligible items in id order until `maxParallel` is reached. Afterwards the project's
+ * own verify commands run for every `work-done` todo whose capacity gate allows it, and only then
+ * may an enabled review start. The chat message about what changed goes out after the lock.
  */
 export function runQueue(home: string, options: RunOptions = {}): RunReport {
   const log = options.log ?? (() => {});
@@ -958,39 +2264,238 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
     const report: RunReport = {
       maxParallel: queue.maxParallel, active: 0, completed: [], interrupted: [], blocked: [], dispatched: [],
     };
-    reconcileRunning(queue, options.cmd ?? orcaCommand(), options.run ?? execOrca, report, (options.now ?? Date.now)());
+    const finish = finishContext(home, options, log);
+    const now = (options.now ?? Date.now)();
+    clearStaleVerifyMarkers(home, queue, finish.verifyOf, now, log);
+    reconcileRunning(
+      queue, options.cmd ?? orcaCommand(), options.run ?? execOrca,
+      report, now, finish,
+    );
+    // A child that died leaves a `queued`/`running` claim behind; settle it before notifications.
+    const lost = reconcileReviewChildren(queue, now, log, options.pidAlive ?? pidAlive);
+    for (const id of lost) if (!report.blocked.includes(id)) report.blocked.push(id);
+    // A review that cannot start is blocked now, so its one report leaves in this same pass.
+    const unstartable = blockUnstartableReviews(home, queue, now, log);
+    for (const id of unstartable) if (!report.blocked.includes(id)) report.blocked.push(id);
     blockDependents(queue, report);
     saveTodos(home, queue);
     fillSlots(home, queue, options, report, log);
     report.active = countActive(queue.items);
     saveTodos(home, queue);
-    return { report, pending: pendingNotifications(queue) };
+    return { report, pending: pendingNotifications(queue), toVerify: verifiableIds(queue) };
   });
-  notifyThreads(home, pass.pending, options, log);
+  notifyThreads(home, pass.pending, options, log, new Date((options.now ?? Date.now)()).toISOString());
+
+  // Verify first, review second (R12); a verify never holds the queue lock while commands run.
+  for (const id of pass.toVerify) {
+    try {
+      const outcome = verifyTodo(home, id, { ...options, log });
+      if (outcome.ran && outcome.item.state === 'done') pass.report.completed.push(id);
+    } catch (e) {
+      log(`todo #${id}: verify lỗi: ${errorText(e)}`);
+    }
+  }
+  // A review runs in a detached child: `todo run` claims it, spawns it, and returns immediately.
+  const jobs = claimReviews(home, (options.now ?? Date.now)(), log);
+  spawnReviews(home, jobs, options, log);
   return pass.report;
+}
+
+/** Todos whose worker finished but the project's verify step has not concluded yet. */
+export function verifiableIds(queue: TodoQueue): number[] {
+  return queue.items
+    .filter((i) => i.state === 'work-done' || i.state === 'verify-queued')
+    .filter((i) => Boolean(i.worktreePath))
+    .map((i) => i.id);
+}
+
+/** Slots already claimed by a live verify; the slot itself is the only machine-wide key. */
+function usedVerifySlots(queue: TodoQueue, excludeId: number): number[] {
+  return queue.items
+    .filter((i) => i.id !== excludeId && i.verify?.state === 'running' && typeof i.verifySlot === 'number')
+    .map((i) => i.verifySlot as number);
+}
+
+export interface VerifyOutcome {
+  item: TodoItem;
+  /** False when the project declares no `verify:` block, so nothing ran. */
+  ran: boolean;
+}
+
+interface StartedVerify {
+  item: TodoItem;
+  config: VerifyConfig;
+  env: Record<string, string>;
+  outDir: string;
+}
+
+/**
+ * Layer 1 of the harness: the project's own `up/health/seed/test/down` run in the worker's
+ * worktree, with exactly the six QA_* variables, and the conclusion comes from exit codes.
+ *
+ * L1: state comes from exit codes only; the verdict.md requirement belongs to the agent-tester layer.
+ */
+export function verifyTodo(home: string, id: number, options: RunOptions = {}): VerifyOutcome {
+  const log = options.log ?? (() => {});
+  const now = options.now ?? Date.now;
+  const deps = verifyDeps(options, log);
+  const capacity = capacityContext(home, options, log);
+  const outDirOf = options.verifyOutDir ?? verifyOutDir;
+  const read = registryFor(home, log);
+
+  const started = withLock(home, (): StartedVerify | null => {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id);
+    if (read.error) {
+      const reason = `registry không đọc được: ${read.error}`;
+      item.state = 'blocked';
+      item.error = reason;
+      item.verify = { state: 'blocked', reason, at: new Date(now()).toISOString() };
+      saveTodos(home, queue);
+      return null;
+    }
+    const config = capacity.configOf(item);
+    if (!config) {
+      log(`todo #${id}: dự án chưa khai verify: — bỏ qua verify`);
+      return null;
+    }
+    const stamp = new Date(now()).toISOString();
+    if (!item.worktreePath) {
+      // Nothing has run yet: this is a dispatch wait, not a failed verify.
+      const reason = 'chưa có worktree (chờ giao việc)';
+      item.state = 'verify-queued';
+      item.error = reason;
+      item.verify = { state: 'queued', reason, at: stamp };
+      saveTodos(home, queue);
+      log(`todo #${id}: ${reason}`);
+      return null;
+    }
+    const admission = admissionFor(capacity, queue, item, 'verify');
+    if (!admission.ok) {
+      item.state = 'verify-queued';
+      item.verify = { state: 'queued', reason: admission.detail, at: stamp };
+      item.error = `verify chờ tài nguyên (${admission.reason}): ${admission.detail}`;
+      saveTodos(home, queue);
+      log(`todo #${id} verify-queued: ${admission.detail}`);
+      return null;
+    }
+    const slot = pickVerifySlot({
+      ports: config.ports, capacity: capacity.capacity, usedSlots: usedVerifySlots(queue, id),
+    });
+    if (slot === null) {
+      const [start, end] = capacity.capacity.port_band;
+      const reason = `hết slot trong port_band ${start}-${end}`;
+      item.state = 'verify-queued';
+      item.verify = { state: 'queued', reason, at: stamp };
+      item.error = `verify chờ tài nguyên: ${reason}`;
+      saveTodos(home, queue);
+      log(`todo #${id} verify-queued: ${reason}`);
+      return null;
+    }
+    const outDir = outDirOf(home, id, new Date(now()));
+    const env = verifyEnv({
+      namespace: config.namespace, slot, ports: config.ports, todoId: id,
+      worktree: item.worktreePath, out: outDir,
+    });
+    item.verifySlot = slot;
+    item.verifyOut = outDir;
+    item.verify = { state: 'running', slot, startedAt: stamp };
+    item.error = null;
+    saveTodos(home, queue);
+    log(`todo #${id}: verify ${config.kind} · slot ${slot} · QA_PROJECT ${env.QA_PROJECT}`);
+    return { item, config, env, outDir };
+  });
+
+  if (!started) return { item: requireTodo(loadTodos(home), id), ran: false };
+  const worktree = started.item.worktreePath as string;
+  const plan: VerifyPlanResult = runVerifyPlan(started.config, {
+    cwd: worktree,
+    env: started.env,
+    runner: deps.runner,
+    // The console keeps the step lines; the full output goes to run.log.
+    log: (line) => {
+      if (line.startsWith('[verify]')) log(line);
+    },
+  });
+
+  let logPath: string | null = null;
+  try {
+    logPath = writeVerifyLog(started.outDir, plan.log);
+  } catch (e) {
+    log(`todo #${id}: không ghi được run.log: ${errorText(e)}`);
+  }
+
+  const stamp = new Date(now()).toISOString();
+  const finished = withLock(home, (): TodoItem => {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id);
+    item.verify = {
+      state: plan.state,
+      at: stamp,
+      ...(plan.reason ? { reason: plan.reason } : {}),
+      ...(logPath ? { log: logPath } : {}),
+      ...(item.verifySlot === undefined ? {} : { slot: item.verifySlot }),
+    };
+    if (plan.state === 'passed') {
+      const changes = worktreeChanges(item.worktreePath, deps.gitStatus);
+      if (changes.clean) {
+        item.state = 'done';
+        item.error = null;
+      } else {
+        item.state = 'blocked';
+        item.error = changes.error ?? `worktree còn ${changes.count} file chưa commit`;
+      }
+    } else {
+      item.state = 'blocked';
+      item.error = `verify ${plan.state}: ${plan.reason ?? 'không rõ lý do'}`;
+    }
+    // An empty QA_OUT only costs the evidence file; it never changes the verdict.
+    if (!started.outDir.trim()) {
+      item.error = [item.error, 'cảnh báo: QA_OUT rỗng, không ghi được evidence'].filter(Boolean).join(' · ');
+    }
+    saveTodos(home, queue);
+    return item;
+  });
+  log(`todo #${id}: verify ${plan.state}${plan.reason ? ` — ${plan.reason}` : ''}`);
+  return { item: finished, ran: true };
 }
 
 /** `--now`: dispatch one item and ignore the slot count. */
 export function dispatchNow(home: string, id: number, options: RunOptions = {}): TodoItem {
+  const log = options.log ?? (() => {});
   const release = acquireLock(home);
   try {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id);
-    if (item.state !== 'ready') {
+    // A `verify-queued` item that never got a worktree only waited for resources (R13c).
+    const waitingForCapacity = item.state === 'verify-queued' && !item.worktreePath;
+    if (item.state !== 'ready' && !waitingForCapacity) {
       throw new Error(`todo #${id} is ${item.state}; only a ready todo can be dispatched now (use retry for a failed one)`);
     }
-    // --now only bypasses the slot limit; it must not jump an unapproved dependency.
+    // --now only reorders the queue; it never jumps a dependency nor a ceiling.
     const waiting = item.after.filter((depId) => queue.items.find((i) => i.id === depId)?.state !== 'approved');
     if (waiting.length) {
-      throw new Error(`todo #${id} waits for ${waiting.map((n) => `#${n}`).join(', ')} to be approved; --now only bypasses the slot limit`);
+      throw new Error(`todo #${id} waits for ${waiting.map((n) => `#${n}`).join(', ')} to be approved; --now chỉ xét trước hàng đợi`);
     }
-    if (!resolveItemModel(item, queue)) {
+    const capacity = capacityContext(home, options, log);
+    const admission = admissionFor(capacity, queue, item);
+    if (!admission.ok) {
+      if (admission.reason === 'over-slot') {
+        throw new Error(`todo #${id}: ${admission.detail}; --now chỉ xét trước hàng đợi, vẫn tôn trọng maxParallel (nâng maxParallel nếu thật sự cần)`);
+      }
+      queueAsWaiting(home, queue, item, admission, log);
+      return item;
+    }
+    warnLegacyModelFields(home, item, log);
+    if (!resolveRunner(capacity.registry, item, queue).model) {
+      const error = missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model']);
       item.state = 'failed';
-      item.error = MISSING_MODEL_ERROR;
+      item.error = error;
       saveTodos(home, queue);
-      throw new Error(`todo #${id}: ${MISSING_MODEL_ERROR}`);
+      throw new Error(`todo #${id}: ${error}`);
     }
     dispatchItem(queue, item, makeContext(home, options));
+    log(`dispatched #${id} via --now`);
     return item;
   } finally {
     release();
@@ -1007,8 +2512,12 @@ export type NotifyResult = { ok: true } | { ok: false; error: string };
 export type Notify = (thread: string, text: string, sendId: string) => NotifyResult;
 
 export const NOTIFY_TIMEOUT_MS = 60_000;
-/** Longest readable `--send-id`; past this the joined keys are hashed instead. */
-const SEND_ID_MAX = 120;
+/** `openmausbot send --send-id` accepts 16-80 of these letters, digits, `-` and `_`. */
+export const SEND_ID_PATTERN = /^[A-Za-z0-9_-]{16,80}$/;
+const SEND_ID_PREFIX = 'intec-todo-';
+const SEND_ID_MAX = 80;
+const SEND_ID_JOIN = '_';
+const SEND_ID_HASH_CHARS = 16;
 const NOTIFY_ERROR_MAX = 200;
 const NOTIFY_QUESTION_MAX = 500;
 const NOTIFY_FOOTER = '→ Báo người dùng ngắn gọn (≤5 dòng mỗi todo).'
@@ -1031,17 +2540,25 @@ function shorten(value: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-function shortHash(value: string): string {
-  return createHash('sha1').update(value).digest('hex').slice(0, 8);
+function shortHash(value: string, chars = 8): string {
+  return createHash('sha1').update(value).digest('hex').slice(0, chars);
 }
 
 /**
- * `done#<n>` / `failed#<n>` / `ask#<n>:<hash>`; `<n>` counts follow-ups, so work handed
- * to a finished worker by `todo send` reports its next ending too.
+ * `done#<n>` / `failed#<n>` / `ask#<n>:<hash>` / `review-agreed#<attempt>`; `<n>` counts
+ * follow-ups, so work handed to a finished worker by `todo send` reports its next ending too.
  */
-function eventKey(item: TodoItem, kind: 'done' | 'failed' | 'ask', question: string | null): string {
+type NotifyKind = 'done' | 'failed' | 'ask' | 'review-agreed' | 'review-blocked';
+
+function eventKey(item: TodoItem, kind: NotifyKind, question: string | null): string {
+  if (kind === 'review-agreed' || kind === 'review-blocked') return `${kind}#${item.review?.attempt ?? 1}`;
   const round = item.followUps?.length ?? 0;
   return kind === 'ask' ? `ask#${round}:${shortHash(question ?? '')}` : `${kind}#${round}`;
+}
+
+/** Review enablement stays on the queue, so notifications read the same source as the dispatcher. */
+function reviewEnabled(item: TodoItem, queue: Pick<TodoQueue, 'defaults'>): boolean {
+  return item.reviewConfig?.enabled ?? queue.defaults?.review?.enabled ?? false;
 }
 
 function doneLine(item: TodoItem): string {
@@ -1059,20 +2576,50 @@ function askLine(item: TodoItem): string {
   return `#${item.id} cần trả lời: "${shorten(item.question ?? '', NOTIFY_QUESTION_MAX)}"`;
 }
 
-/** Events this pass would report; nothing is remembered until a send succeeds. */
+function reviewAgreedLine(item: TodoItem): string {
+  const branch = item.branch ? ` · branch ${item.branch}` : '';
+  const worktree = item.worktreePath ? ` · worktree ${item.worktreePath}` : '';
+  return `#${item.id} review agreed · ${item.projects.join(',')}${branch}${worktree}`;
+}
+
+function reviewBlockedLine(item: TodoItem): string {
+  const why = item.review?.error ? `: ${shorten(item.review.error, NOTIFY_ERROR_MAX)}` : '';
+  return `#${item.id} review blocked · ${item.projects.join(',')}${why}`;
+}
+
+/**
+ * Events this pass would report; nothing is remembered until a send succeeds.
+ *
+ * With review enabled, `done` is not news yet: the message waits for `agreed` or `blocked`, so a
+ * chat never sees "done" for work that a reviewer is about to reject.
+ */
 export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
   const out: TodoNotification[] = [];
   for (const item of queue.items) {
-    const thread = normalizeOptional(item.notifyThread);
+    // The thread is resolved now, so a new `defaults.notifyThread` reaches an old todo too.
+    const thread = normalizeOptional(item.notifyThread) ?? normalizeOptional(queue.defaults?.notifyThread);
     if (!thread) continue;
     const reported = new Set(item.notified ?? []);
-    const add = (kind: 'done' | 'failed' | 'ask', line: string): void => {
+    const add = (kind: NotifyKind, line: string): void => {
       const key = eventKey(item, kind, kind === 'ask' ? item.question ?? null : null);
       if (reported.has(key)) return;
+      // A gave-up event stays unsent until the attempt (or the thread) changes; a record written
+      // before the key existed keeps the old behaviour of stopping every event of that todo.
+      if (item.notifyGaveUp && (item.notifyGaveUpKey === undefined
+        || item.notifyGaveUpKey === `${thread}|${key}`)) return;
       out.push({ item, thread, key, line });
     };
-    if (item.state === 'done') add('done', doneLine(item));
-    else if (NOTIFY_FAILED_STATES.includes(item.state)) add('failed', failedLine(item));
+    if (item.state === 'done') {
+      if (!reviewEnabled(item, queue)) {
+        add('done', doneLine(item));
+        continue;
+      }
+      // `queued`/`running` mean the news is not final yet; a failed review reports its own line.
+      if (item.review?.state === 'agreed') add('review-agreed', reviewAgreedLine(item));
+      else if (item.review?.state === 'blocked') add('review-blocked', reviewBlockedLine(item));
+      continue;
+    }
+    if (NOTIFY_FAILED_STATES.includes(item.state)) add('failed', failedLine(item));
     else if (item.state === 'running' && item.needsInput && item.question) add('ask', askLine(item));
   }
   return out;
@@ -1087,11 +2634,37 @@ export function buildNotificationText(events: TodoNotification[]): string {
   ].join('\n');
 }
 
-/** One id for the whole message, built from its keys, so a retry never posts twice. */
+/**
+ * One id for the whole message, so a retry never posts twice. It reads as
+ * `intec-todo-<id>-<kind>-r<round>` (plus `-<question hash>` for `ask`) and joins several
+ * events with `_`; past 80 characters the joined keys are hashed instead. Deterministic, and
+ * every branch stays inside the `openmausbot send --send-id` charset.
+ */
 export function notificationSendId(events: TodoNotification[]): string {
-  const keys = events.map((e) => `${e.item.id}-${e.key}`).sort();
-  const joined = keys.join('+');
-  return `intec-todo-${joined.length > SEND_ID_MAX ? shortHash(joined) : joined}`;
+  const parts = events
+    .map((event) => ({ id: event.item.id, part: eventSendIdPart(event) }))
+    .sort((a, b) => (a.id - b.id) || a.part.localeCompare(b.part))
+    .map((entry) => entry.part);
+  const joined = parts.join(SEND_ID_JOIN);
+  return joined.length + SEND_ID_PREFIX.length > SEND_ID_MAX
+    ? `${SEND_ID_PREFIX}${shortHash(joined, SEND_ID_HASH_CHARS)}`
+    : `${SEND_ID_PREFIX}${joined}`;
+}
+
+/** `22-done-r0` / `22-ask-r0-<hash6>` / `22-review-agreed-a2`; deterministic per event. */
+function eventSendIdPart(event: TodoNotification): string {
+  const review = /^review-(agreed|blocked)#(\d+)$/.exec(event.key);
+  if (review) return `${event.item.id}-review-${review[1]}-a${review[2]}`;
+  const match = /^(done|failed|ask)#(\d+)(?::([0-9a-f]+))?$/.exec(event.key);
+  if (!match) return `${event.item.id}-event-${shortHash(event.key, 6)}`;
+  const [, kind, round, questionHash] = match;
+  const tail = kind === 'ask' ? `-${(questionHash ?? shortHash('')).slice(0, 6)}` : '';
+  return `${event.item.id}-${kind}-r${round}${tail}`;
+}
+
+/** A known-good id for `intec todo notify-test`; derived from the thread, never from time. */
+export function notifyTestSendId(thread: string): string {
+  return `${SEND_ID_PREFIX}notifytest-${shortHash(thread, 8)}`;
 }
 
 function isExecutableFile(file: string): boolean {
@@ -1119,6 +2692,32 @@ export function resolveNotifyExecutable(home: string): string | null {
   return isExecutableFile(global) ? global : null;
 }
 
+/** The CLI needs node; a service PATH does not always carry the running one. */
+function notifyEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH ?? ''].join(path.delimiter) };
+}
+
+/** stderr/stdout arrive as a string or a buffer depending on the spawn options. */
+function textOf(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value instanceof Uint8Array) return Buffer.from(value).toString('utf-8');
+  return '';
+}
+
+/** The CLI's own reason, without the exec wrapper's echoed command line and message text. */
+function notifyErrorText(e: unknown): string {
+  const o = (e && typeof e === 'object' ? e : {}) as { stderr?: unknown; stdout?: unknown; message?: unknown; status?: unknown };
+  for (const key of ['stderr', 'stdout'] as const) {
+    const line = textOf(o[key]).split('\n').map((l) => l.trim()).find(Boolean);
+    if (line) return line;
+  }
+  const message = typeof o.message === 'string' ? o.message : String(e);
+  // `Command failed: <cmd>` carries the message body and send id, so it says nothing repeatable.
+  const reason = message.split('\n').map((l) => l.trim()).filter(Boolean).find((l) => !l.startsWith('Command failed:'));
+  if (reason) return reason;
+  return `openmausbot send failed${typeof o.status === 'number' ? ` (exit ${o.status})` : ''}`;
+}
+
 /** One chat message; a missing CLI or a failed send comes back as a result, never as a throw. */
 export function sendChatMessage(home: string, thread: string, text: string, sendId: string): NotifyResult {
   const cmd = resolveNotifyExecutable(home);
@@ -1130,59 +2729,176 @@ export function sendChatMessage(home: string, thread: string, text: string, send
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: NOTIFY_TIMEOUT_MS,
-      // The CLI needs node; a service PATH does not always carry the running one.
-      env: { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH ?? ''].join(path.delimiter) },
+      env: notifyEnv(),
     });
     return { ok: true };
   } catch (e) {
-    return { ok: false, error: shorten(errorText(e), 300) };
+    return { ok: false, error: shorten(notifyErrorText(e), 300) };
   }
 }
 
-/** Marks the reported events as sent; one short lock after the message already left. */
-function recordNotified(home: string, events: TodoNotification[]): void {
-  withLock(home, () => {
+/** What `intec todo notify-test` found; nothing is ever sent for real. */
+export interface NotifyProbe {
+  ok: boolean;
+  cli: string | null;
+  sendId: string;
+  output: string;
+}
+
+/** Runs `openmausbot send --dry-run` with an id built the same way a real report builds it. */
+export function probeNotifyThread(home: string, thread: string): NotifyProbe {
+  const cli = resolveNotifyExecutable(home);
+  const sendId = notifyTestSendId(thread);
+  if (!cli) {
+    return {
+      ok: false,
+      cli: null,
+      sendId,
+      output: 'openmausbot not found (set OPENMAUSBOT_CLI_COMMAND or put it on PATH)',
+    };
+  }
+  const text = '[intec todo] notify test — no message is sent';
+  try {
+    const output = execFileSync(
+      cli,
+      ['send', '--thread', thread, '--text', text, '--send-id', sendId, '--dry-run'],
+      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: NOTIFY_TIMEOUT_MS, env: notifyEnv() },
+    );
+    return { ok: true, cli, sendId, output: output.trim() };
+  } catch (e) {
+    return { ok: false, cli, sendId, output: shorten(errorText(e), 500) };
+  }
+}
+
+/**
+ * Marks the reported events as sent, clears the last error, and stamps the send time.
+ * The message already left, so a busy queue is waited out instead of losing that fact.
+ */
+function recordNotified(home: string, events: TodoNotification[], nowIso: string, log: (line: string) => void): void {
+  withLockRetry(home, () => {
     const queue = loadTodos(home);
     let changed = false;
     for (const event of events) {
       const item = queue.items.find((i) => i.id === event.item.id);
       if (!item) continue;
       const keys = new Set(item.notified ?? []);
-      if (keys.has(event.key)) continue;
-      keys.add(event.key);
-      item.notified = [...keys];
+      if (!keys.has(event.key)) {
+        keys.add(event.key);
+        item.notified = [...keys];
+        changed = true;
+      }
+      item.notifyError = undefined;
+      item.notifyAttempts = undefined;
+      item.notifyGaveUp = undefined;
+      item.lastNotifyAt = nowIso;
       changed = true;
     }
     if (changed) saveTodos(home, queue);
-  });
+  }, log);
 }
 
-/** One message per thread, then one short lock to remember what went out. */
+/**
+ * Remembers a failed send on every item it covered, so `todo list` and the web drawer show it.
+ * Returns whether the error text is new, plus whether the item just reached the retry cap; the
+ * caller logs only then, so a broken notify path does not print the same line every 90s pass.
+ */
+function recordNotifyFailure(
+  home: string,
+  events: TodoNotification[],
+  error: string,
+  nowIso: string,
+  log: (line: string) => void,
+): { log: boolean; attempts: number; gaveUp: boolean } {
+  const text = shorten(error, NOTIFY_ERROR_MAX);
+  return withLockRetry(home, () => {
+    const queue = loadTodos(home);
+    const maxAttempts = resolveNotifyMaxAttempts(queue);
+    let log = false;
+    let attempts = 0;
+    let gaveUp = false;
+    for (const event of events) {
+      const item = queue.items.find((i) => i.id === event.item.id);
+      if (!item) continue;
+      const previous = item.notifyError ?? null;
+      const tag = `${event.thread}|${event.key}`;
+      // A new attempt or a new thread is a new message: its retry budget starts over, otherwise
+      // the cap reached by the previous one would swallow it on the very first failure.
+      const rearmed = item.notifyGaveUp !== undefined && item.notifyGaveUpKey !== undefined
+        && item.notifyGaveUpKey !== tag;
+      if (rearmed) {
+        item.notifyGaveUp = undefined;
+        item.notifyGaveUpKey = undefined;
+      }
+      const next = rearmed ? 1 : (item.notifyAttempts ?? 0) + 1;
+      item.notifyError = text;
+      item.notifyAttempts = next;
+      item.lastNotifyAt = nowIso;
+      attempts = Math.max(attempts, next);
+      if (previous !== text || next === 1) log = true;
+      if (next >= maxAttempts && item.notifyGaveUp === undefined) {
+        item.notifyGaveUp = nowIso;
+        item.notifyGaveUpKey = tag;
+        gaveUp = true;
+      }
+    }
+    saveTodos(home, queue);
+    return { log, attempts, gaveUp };
+  }, log);
+}
+
+/** One message per thread, then one short lock to remember what went out or what broke. */
 function notifyThreads(
   home: string,
   pending: TodoNotification[],
   options: RunOptions,
   log: (line: string) => void,
+  nowIso: string,
 ): void {
   if (pending.length === 0) return;
   const notify = options.notify ?? ((thread, text, sendId) => sendChatMessage(home, thread, text, sendId));
   const threads = new Map<string, TodoNotification[]>();
   for (const event of pending) threads.set(event.thread, [...(threads.get(event.thread) ?? []), event]);
-  const sent: TodoNotification[] = [];
+  const sentByThread = new Map<string, TodoNotification[]>();
   for (const [thread, events] of threads) {
     const result = notify(thread, buildNotificationText(events), notificationSendId(events));
-    if (!result.ok) {
-      log(`could not notify ${thread}: ${result.error} — the next pass sends it again`);
+    if (result.ok) {
+      sentByThread.set(thread, events);
       continue;
     }
-    sent.push(...events);
+    let firstAttempt = true;
+    let attempts = 0;
+    let gaveUp = false;
+    try {
+      const recorded = recordNotifyFailure(home, events, result.error, nowIso, log);
+      firstAttempt = recorded.attempts <= 1;
+      attempts = recorded.attempts;
+      gaveUp = recorded.gaveUp;
+      if (!recorded.log && !gaveUp) continue;
+    } catch (e) {
+      // Another pass holds the queue; still say it failed rather than swallow the only clue.
+      log(`could not record the notify failure for ${thread}: ${errorText(e)} — the next pass tries again`);
+    }
+    const suffix = firstAttempt || attempts <= 1 ? '' : ` (attempt ${attempts})`;
+    if (gaveUp) {
+      // One line per event: the queue stops calling the chat CLI until a person looks.
+      log(`could not notify ${thread}${suffix}: ${result.error} — gave up after ${attempts} attempt(s);`
+        + ` the queue will not send this event again (intec todo show ${events.map((e) => `#${e.item.id}`).join(', ')})`);
+      continue;
+    }
+    log(`could not notify ${thread}: ${result.error}${suffix} — the next pass sends it again`);
   }
+  const sent = [...sentByThread.values()].flat();
   if (sent.length === 0) return;
   try {
-    recordNotified(home, sent);
+    recordNotified(home, sent, nowIso, log);
+    for (const [thread, events] of sentByThread) {
+      log(`notified ${events.map((e) => `#${e.item.id}`).join(', ')} -> ${thread}`);
+    }
   } catch (e) {
-    // Another pass holds the queue; the same send id keeps the bot from posting twice.
-    log(`notified ${sent.map((s) => `#${s.item.id}`).join(', ')} but could not record it: ${errorText(e)}`);
+    // The message left but the queue could not record it; say so, because the next pass sends it
+    // again (the same send id keeps the bot from posting twice).
+    log(`notified ${sent.map((s) => `#${s.item.id}`).join(', ')} but could not record it`
+      + ` — the next pass sends it again: ${errorText(e)}`);
   }
 }
 
@@ -1203,6 +2919,7 @@ export const DEFAULT_WAIT_INTERVAL_MS = 15_000;
  */
 export function reconcileQueue(home: string, options: RunOptions = {}): RunReport | null {
   if (!fs.existsSync(todosPath(home))) return null;
+  const log = options.log ?? (() => {});
   let release: () => void;
   try {
     release = acquireLock(home);
@@ -1216,7 +2933,12 @@ export function reconcileQueue(home: string, options: RunOptions = {}): RunRepor
     const report: RunReport = {
       maxParallel: queue.maxParallel, active: 0, completed: [], interrupted: [], blocked: [], dispatched: [],
     };
-    reconcileRunning(queue, options.cmd ?? orcaCommand(), options.run ?? execOrca, report, (options.now ?? Date.now)());
+    const finish = finishContext(home, options, log);
+    clearStaleVerifyMarkers(home, queue, finish.verifyOf, (options.now ?? Date.now)(), log);
+    reconcileRunning(
+      queue, options.cmd ?? orcaCommand(), options.run ?? execOrca,
+      report, (options.now ?? Date.now)(), finish,
+    );
     blockDependents(queue, report);
     report.active = countActive(queue.items);
     // A waiter checks every few seconds; rewrite the queue only when a state actually moved.
@@ -1325,14 +3047,26 @@ function liveTerminals(item: TodoItem, cmd: string, run: OrcaRun): TerminalRow[]
 
 /** The live terminals that prove they run the todo's own agent; a plain shell never matches. */
 function ownAgentTerminals(item: TodoItem, cmd: string, run: OrcaRun): string[] {
+  const reviewer = reviewerHandles(item);
   return liveTerminals(item, cmd, run)
+    .filter((t) => !reviewer.includes(t.handle as string))
     .filter((t) => t.agentIdentity === item.agent)
     .map((t) => t.handle as string);
 }
 
+/**
+ * Terminals the review already claimed. A reviewer opens a terminal of the same agent in the same
+ * worktree, so it must never be mistaken for the worker, whether or not the review was reused.
+ */
+function reviewerHandles(item: TodoItem): string[] {
+  const handle = item.review?.reviewerTerminal;
+  return typeof handle === 'string' && handle ? [handle] : [];
+}
+
 /** The live, writable terminal of the todo's agent in its main worktree. */
 export function findAgentTerminal(item: TodoItem, cmd = orcaCommand(), run: OrcaRun = execOrca): string {
-  const live = liveTerminals(item, cmd, run);
+  const reviewer = reviewerHandles(item);
+  const live = liveTerminals(item, cmd, run).filter((row) => !reviewer.includes(row.handle as string));
   const own = live.filter((t) => t.agentIdentity === item.agent);
   let pick: TerminalRow | null = null;
   if (own.length === 1) pick = own[0];
@@ -1454,9 +3188,17 @@ function assertSendable(item: TodoItem): void {
   throw new Error(`todo #${item.id} is ${item.state}; only a done todo, or a failed one with a worktree, can take more work`);
 }
 
+/** A new attempt is unverified work: the old conclusion must never make it `done` (R8). */
+function clearVerifyResult(item: TodoItem): void {
+  item.verify = undefined;
+  item.verifySlot = undefined;
+  item.verifyOut = undefined;
+}
+
 function recordSend(item: TodoItem, text: string, via: 'terminal' | 'launch', now: number): void {
   item.state = 'running';
   item.error = null;
+  clearVerifyResult(item);
   clearNeedsInput(item);
   item.followUps = [...(item.followUps ?? []), { at: new Date(now).toISOString(), text, via }];
 }
@@ -1472,11 +3214,25 @@ export function sendTodo(home: string, id: number, request: string, options: Run
   if (!text) throw new Error('the follow-up request is empty');
   const cmd = options.cmd ?? orcaCommand();
   const run = options.run ?? execOrca;
+  const log = options.log ?? (() => {});
   const now = (options.now ?? Date.now)();
   return withLock(home, () => {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id);
     assertSendable(item);
+
+    // Running an item again costs a slot like any other dispatch, so it passes the same gate.
+    const capacity = capacityContext(home, options, log);
+    const admission = admissionFor(capacity, queue, item);
+    if (!admission.ok) {
+      // A follow-up has nowhere to wait: parking the todo would swallow the text the caller just
+      // typed, and `assertSendable` would refuse the re-send until a full verify ran. Refuse it and
+      // leave the todo exactly as it was.
+      const remedy = admission.reason === 'over-slot'
+        ? 'chờ một slot trống rồi gửi lại (hoặc nâng maxParallel)'
+        : 'chờ tài nguyên cpu/đĩa rồi gửi lại';
+      throw new Error(`todo #${id}: ${admission.detail}; ${remedy} — request không được xếp hàng`);
+    }
 
     // Only a terminal that proves it runs this todo's agent may be typed into; a plain shell never is.
     const own = ownAgentTerminals(item, cmd, run);
@@ -1490,9 +3246,10 @@ export function sendTodo(home: string, id: number, request: string, options: Run
       return { item, via: 'terminal', terminal: own[0], agentHandle: own[0] };
     }
 
-    const model = resolveItemModel(item, queue);
-    const effort = resolveItemEffort(item, queue);
-    if (!model) throw new Error(`todo #${id}: ${MISSING_MODEL_ERROR}`);
+    warnLegacyModelFields(home, item, log);
+    const effective = resolveRunner(capacity.registry, item, queue);
+    const model = effective.model;
+    if (!model) throw new Error(`todo #${id}: ${missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model'])}`);
     const args = [
       'agent', 'launch',
       '--agent', item.agent,
@@ -1500,12 +3257,12 @@ export function sendTodo(home: string, id: number, request: string, options: Run
       '--surface', 'terminal',
       '--model', model,
     ];
-    if (effort) args.push('--effort', effort);
+    if (effective.effort) args.push('--effort', effective.effort);
     args.push('--prompt', buildContinuePrompt(item, text), '--json');
     const launched = launchWithReplay({ cmd, run }, args, 'agent launch');
     requireDelivered(launched, 'Orca started the agent but the request');
     item.model = model;
-    item.effort = effort;
+    item.effort = effective.effort;
     item.orcaSessionId = launched.orcaSessionId;
     item.operationId = launched.operationId;
     recordSend(item, text, 'launch', now);
@@ -1517,4 +3274,925 @@ export function sendTodo(home: string, id: number, request: string, options: Run
 /** Expands a brief-file argument; `-` reads stdin. */
 export function readBriefFile(home: string, file: string): string {
   return file === '-' ? fs.readFileSync(0, 'utf-8') : fs.readFileSync(expandHome(file, home), 'utf-8');
+}
+
+// ---------------------------------------------------------------------------
+// two-session review: the worker (main) and a reviewer exchange mail in one worktree
+
+/** One review at a time per todo, without holding the queue lock while Orca works. */
+export function reviewLockPath(home: string, id: number): string {
+  return path.join(home, '.config', 'intec', `review-${id}.lock`);
+}
+
+const REVIEW_MAIL_OPEN = '<intec-mail';
+const REVIEW_MAIL_CLOSE = '</intec-mail>';
+
+/**
+ * The block an agent is asked to copy. The nonce stays a literal placeholder here: the prompt is
+ * echoed by the terminal it was typed into, and an echo must never be readable as an answer.
+ */
+const REVIEW_MAIL_SHAPE = `${REVIEW_MAIL_OPEN} nonce="<nonce>" kind="findings" blocking="2">`;
+
+/** The line intec types before each request; terminal reads start after it. */
+function reviewMarker(round: number, nonce: string): string {
+  return `[intec-review vòng ${round} nonce ${nonce}]`;
+}
+
+/** The one shape intec parses out of an agent reply, so a conversation never has to be guessed. */
+function reviewMailProtocol(nonce: string | undefined): string {
+  return [
+    ...(nonce
+      ? [`Nonce của lượt này là ${nonce}. Mỗi khối mail phải mang nonce="${nonce}" (thay cho <nonce>).`]
+      : []),
+    'Cách trả lời (bắt buộc): mỗi lượt bạn phải kết thúc bằng đúng MỘT khối mail cho intec, không thêm khối thứ hai:',
+    '',
+    REVIEW_MAIL_SHAPE,
+    'Tóm tắt ≤1000 ký tự: điểm chặn, kèm file/dòng.',
+    REVIEW_MAIL_CLOSE,
+    '',
+    '- kind="findings": còn điểm phải sửa; blocking là số điểm chặn (0 nếu không còn điểm chặn).',
+    '- kind="verdict": kết luận cuối; nội dung bắt đầu bằng "pass" hoặc "fail".',
+    'Chỉ một khối mỗi lượt, rồi dừng và chờ tin tiếp theo của intec. Không tự sửa file.',
+  ].join('\n');
+}
+
+/** The instruction line that tells a party which nonce its next block has to carry. */
+function nonceNote(nonce: string): string {
+  return `Nonce của lượt này là ${nonce}: khối trả lời phải mang nonce="${nonce}".`;
+}
+
+const REVIEW_ONLY_NOTE = [
+  'Bạn là reviewer thứ hai trong CÙNG worktree với worker. Chế độ chỉ đọc:',
+  '- KHÔNG sửa, tạo hay xoá file; KHÔNG commit, push, đổi branch, không cài dependency.',
+  '- Được đọc code, đọc git log/diff, chạy build/test chỉ đọc nếu cần.',
+  '- Không hỏi lại người: nếu thiếu thông tin, ghi vào findings.',
+].join('\n');
+
+/** Only the lead lines of the diff are quoted: the reviewer reads the rest itself. */
+export function buildReviewPrompt(
+  item: TodoItem,
+  config: ResolvedReview,
+  nonce?: string,
+  attempt?: number,
+): string {
+  // The marker lets each session state its role from its own prompt text, without guessing.
+  const role = attempt === undefined
+    ? '[intec role=reviewer]'
+    : `[intec role=reviewer todo=${item.id} attempt=${attempt}]`;
+  return [
+    '/ak-cook', '',
+    role, '',
+    ...(nonce ? [reviewMarker(1, nonce), ''] : []),
+    REVIEW_ONLY_NOTE, '',
+    `Review thay đổi của worker cho todo #${item.id} (${item.name}).`,
+    `Worktree: ${item.worktreePath ?? '(không có)'}`,
+    `Branch của worker: ${item.branch ?? '(không rõ)'}`,
+    'Đọc diff bằng: git fetch origin && git diff origin/dev...HEAD (đổi base nếu brief nói khác).',
+    'Đọc thêm handoff/báo cáo trong plans/reports/ và brief gốc dưới đây.',
+    '',
+    `Số vòng tối đa: ${config.rounds}.`,
+    '',
+    'Brief gốc:',
+    item.brief.trim(),
+    '',
+    reviewMailProtocol(nonce),
+  ].join('\n');
+}
+
+/** Asked of the reviewer from round 2 on, and whenever an existing reviewer is reused. */
+export function buildReviewRequest(item: TodoItem, config: ResolvedReview, round: number, nonce?: string): string {
+  return [
+    ...(nonce ? [reviewMarker(round, nonce), nonceNote(nonce)] : []),
+    `[review vòng ${round}/${config.rounds}] Kiểm lại worktree ${item.worktreePath ?? ''} (git diff origin/dev...HEAD).`,
+    'Trả lời bằng đúng một khối mail như hướng dẫn: findings (kèm blocking) hoặc verdict pass/fail.',
+  ].join('\n');
+}
+
+/** Findings forwarded to the worker; the worker answers with one mail block of its own. */
+export function buildWorkerRequest(mail: ParsedMail, round: number, rounds: number, nonce?: string): string {
+  const blocking = mail.blocking === undefined ? '' : ` (${mail.blocking} điểm chặn)`;
+  return [
+    ...(nonce ? [reviewMarker(round, nonce), nonceNote(nonce)] : []),
+    `[review vòng ${round}/${rounds}] Reviewer gửi ${mail.kind}${blocking}:`,
+    mail.text,
+    '',
+    'Sửa ngay trong worktree này nếu cần (không đổi branch, không push), rồi trả lời bằng đúng MỘT khối:',
+    `${REVIEW_MAIL_OPEN} nonce="<nonce>" kind="fix">`,
+    'Đã sửa gì, hoặc vì sao không cần sửa.',
+    REVIEW_MAIL_CLOSE,
+    'Nếu không phải sửa gì, dùng kind="answer" thay cho kind="fix".',
+  ].join('\n');
+}
+
+/** The worker's confirmation after the reviewer passed. */
+export function buildWorkerAck(mail: ParsedMail, nonce?: string, round?: number): string {
+  const head = nonce ? [nonceNote(nonce)] : [];
+  if (nonce && round) head.unshift(reviewMarker(round, nonce));
+  return [
+    ...head,
+    '[review kết luận] Reviewer đã verdict pass:',
+    mail.text,
+    '',
+    'Xác nhận bằng đúng MỘT khối:',
+    `${REVIEW_MAIL_OPEN} nonce="<nonce>" kind="answer">`,
+    'Đồng ý với kết luận, không còn việc phải làm.',
+    REVIEW_MAIL_CLOSE,
+  ].join('\n');
+}
+
+export interface ParsedMail {
+  kind: TodoMailKind;
+  text: string;
+  blocking?: number;
+}
+
+export interface ParseMailOptions {
+  /** Accept only blocks carrying exactly this nonce; the live review passes its round nonce. */
+  nonce?: string;
+}
+
+/**
+ * Every mail block in the text, in order. A terminal repaints, so the same block can appear
+ * more than once; callers take the last one. Without options every well-formed block matches,
+ * which keeps mail already stored in the queue readable.
+ */
+export function parseMailBlocks(text: string, options: ParseMailOptions = {}): ParsedMail[] {
+  const out: ParsedMail[] = [];
+  let from = 0;
+  for (;;) {
+    const open = text.indexOf(REVIEW_MAIL_OPEN, from);
+    if (open < 0) break;
+    const attrsEnd = text.indexOf('>', open);
+    if (attrsEnd < 0) break;
+    const close = text.indexOf(REVIEW_MAIL_CLOSE, attrsEnd);
+    if (close < 0) break;
+    const attrs = text.slice(open + REVIEW_MAIL_OPEN.length, attrsEnd);
+    const body = text.slice(attrsEnd + 1, close).trim().slice(0, REVIEW_TEXT_MAX);
+    from = close + REVIEW_MAIL_CLOSE.length;
+    if (options.nonce !== undefined && /nonce\s*=\s*"([^"]*)"/.exec(attrs)?.[1] !== options.nonce) continue;
+    const kind = /kind\s*=\s*"([a-z]+)"/.exec(attrs)?.[1] as TodoMailKind | undefined;
+    if (!kind || !TODO_MAIL_KINDS.includes(kind) || !body) continue;
+    const blocking = Number(/blocking\s*=\s*"(\d+)"/.exec(attrs)?.[1] ?? Number.NaN);
+    out.push({ kind, text: body, ...(Number.isInteger(blocking) && blocking >= 0 ? { blocking } : {}) });
+  }
+  return out;
+}
+
+function verdictPassed(mail: ParsedMail): boolean {
+  return mail.kind === 'verdict' && /^pass\b/i.test(mail.text.trim());
+}
+
+/** Where one party's reply is read from, and how far that read already got. */
+interface ReviewTarget {
+  sessionId: string | null;
+  terminal: string | null;
+  /** Needed to find pi's own session file for this party's worktree. */
+  home: string;
+  worktreePath: string | null;
+  /** Next terminal line cursor; transcript reads ignore it. */
+  cursor: number | null;
+  /** Mail blocks already seen in the transcript, so an old reply is never a new answer. */
+  seen: number;
+  /** Party's session file chosen for this party; sticky, so a read never hops between sessions. */
+  jsonl?: string | null;
+  /** Text intec typed into this party's terminal, which identifies its session file. */
+  text?: string | null;
+  /** Mail blocks already seen in that session file. */
+  jsonlSeen?: number;
+  /** Channel and source of the last read, recorded so `todo show` can name them. */
+  via?: ReviewVia;
+  source?: string | null;
+}
+
+interface MailRead {
+  text: string;
+  state: string | null;
+  via: ReviewVia;
+  /** Transcript session id, pi session file, or terminal handle the text came from. */
+  source: string | null;
+  cursor: number | null;
+}
+
+/**
+ * One Orca read that may exit non-zero on purpose: Orca answers `agent_no_transcript` with JSON on
+ * stdout and status 1, so a throwing run must still hand back what it printed.
+ */
+function runTolerant(cmd: string, args: string[], run: OrcaRun): { status: number; stdout: string } {
+  try {
+    return { status: 0, stdout: run(cmd, args) };
+  } catch (e) {
+    const captured = (e as { stdout?: unknown }).stdout;
+    const stdout = typeof captured === 'string' && captured.trim() ? captured : errorText(e);
+    const status = Number((e as { status?: unknown }).status);
+    return { status: Number.isInteger(status) ? status : 1, stdout };
+  }
+}
+
+/** Orca's JSON, even when a wrapper prepended its own line to it. */
+function parseOrcaJson(out: string, where: string): Record<string, unknown> {
+  const raw = out.trim();
+  const candidates = [raw, raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      return asRecord(JSON.parse(candidate), where);
+    } catch {
+      // try the slice around the first and last brace
+    }
+  }
+  throw new Error(`${where} is not JSON: ${shorten(raw.replace(/\s+/g, ' '), 200)}`);
+}
+
+/** `orca agent read`; null when Orca has no transcript for this agent (pi today). */
+function readTranscriptMail(sessionId: string, cmd: string, run: OrcaRun): MailRead | null {
+  const out = runTolerant(cmd, ['agent', 'read', sessionId, '--limit', String(REVIEW_TRANSCRIPT_LIMIT), '--json'], run);
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseOrcaJson(out.stdout, 'orca agent read output');
+  } catch (e) {
+    throw new Error(`cannot read agent ${sessionId} with "${cmd} agent read" (exit ${out.status}): ${errorText(e)}`);
+  }
+  if (parsed.ok === false) {
+    const code = obj(parsed.error).code;
+    if (code === 'agent_no_transcript') return null;
+    const label = typeof code === 'string' && code ? ` (${code})` : '';
+    throw new Error(`cannot read agent ${sessionId}: ${errorMessageOf(parsed)}${label}`);
+  }
+  const result = obj(parsed.result);
+  const entries = Array.isArray(result.entries) ? result.entries : [];
+  const text = entries
+    .map((entry) => obj(entry))
+    .filter((entry) => entry.role === 'assistant')
+    .map((entry) => (typeof entry.text === 'string' ? entry.text : ''))
+    .filter(Boolean)
+    .join('\n');
+  return { text, state: typeof result.state === 'string' ? result.state : null, via: 'transcript', source: sessionId, cursor: null };
+}
+
+/** `orca terminal read --cursor`, which is the only readable channel for a pi terminal. */
+function readTerminalMail(terminal: string, cursor: number | null, cmd: string, run: OrcaRun): MailRead {
+  const args = ['terminal', 'read', '--terminal', terminal, '--limit', String(REVIEW_TERMINAL_ROWS)];
+  if (cursor !== null) args.push('--cursor', String(cursor));
+  args.push('--json');
+  let out: string;
+  try {
+    out = run(cmd, args);
+  } catch (e) {
+    throw new Error(`cannot read terminal ${terminal}: ${errorText(e)}`);
+  }
+  const parsed = asRecord(JSON.parse(out), 'orca terminal read output');
+  if (parsed.ok === false) throw new Error(`cannot read terminal ${terminal}: ${errorMessageOf(parsed)}`);
+  const term = obj(obj(parsed.result).terminal);
+  const tail = Array.isArray(term.tail) ? term.tail.filter((line): line is string => typeof line === 'string') : [];
+  const next = typeof term.nextCursor === 'number' ? term.nextCursor : cursor;
+  return { text: tail.join('\n'), state: null, via: 'terminal', source: terminal, cursor: next };
+}
+
+/**
+ * The assistant turns of the worktree's pi session, which is the only readable channel for an agent
+ * Orca has no transcript for. Null when pi never ran there, so the terminal stays the fallback.
+ */
+function readPiJsonlMail(target: ReviewTarget): MailRead | null {
+  const read = readPiSessionMail(target.home, target.worktreePath, {
+    sticky: target.jsonl ?? null,
+    needle: target.text ? promptNeedle(target.text) : null,
+  });
+  if (!read) return null;
+  return { text: read.text, state: null, via: 'jsonl', source: read.file, cursor: null };
+}
+
+/**
+ * A line of the text intec typed into one party, distinct from the text the other party receives:
+ * the marker and nonce lines are shared, everything else is not. It tells the two sessions of one
+ * worktree apart, so a worker's answer is never read as the reviewer's.
+ */
+function promptNeedle(text: string): string | null {
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed === '/ak-cook' || trimmed.startsWith('[intec-review vòng')) continue;
+    if (trimmed.startsWith('Nonce của lượt này')) continue;
+    return trimmed.slice(0, 80);
+  }
+  return null;
+}
+
+/**
+ * One read, cheapest trustworthy channel first: the Orca transcript when it exists, then pi's own
+ * session file, then the terminal screen. A channel that has nothing to show moves on instead of
+ * failing, so a pi review needs neither a transcript nor a readable screen.
+ */
+function readReviewMail(target: ReviewTarget, cmd: string, run: OrcaRun): MailRead {
+  if (target.sessionId) {
+    const transcript = readTranscriptMail(target.sessionId, cmd, run);
+    if (transcript) return transcript;
+  }
+  const jsonl = readPiJsonlMail(target);
+  if (jsonl) return jsonl;
+  if (!target.terminal) throw new Error('no readable session file, no transcript and no terminal handle for this agent');
+  return readTerminalMail(target.terminal, target.cursor, cmd, run);
+}
+
+/** `Atomics.wait` blocks this short-lived CLI pass; no timers are needed and nothing is async. */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+interface ReviewTurn {
+  pollMs: number;
+  timeoutMs: number;
+  sleep: (ms: number) => void;
+  now: () => number;
+  /** Nonce of this review run: only a block carrying it counts as an answer. */
+  nonce: string;
+}
+
+/** Terminal text is the screen, so everything before the request intec typed is echo, not reply. */
+function afterMarker(text: string, marker: string): string {
+  const at = text.lastIndexOf(marker);
+  if (at < 0) return text;
+  const lineEnd = text.indexOf('\n', at);
+  return lineEnd < 0 ? '' : text.slice(lineEnd + 1);
+}
+
+/**
+ * The mail of one round: only a block carrying this run's nonce counts, so a repainted or
+ * partially scrolled prompt can never pass for an answer.
+ */
+function roundMail(text: string, nonce: string): ParsedMail[] {
+  return parseMailBlocks(text, { nonce });
+}
+
+/** Blocks not consumed by an earlier poll; a terminal read is a screen, so it has none. */
+function freshBlocks(target: ReviewTarget, read: MailRead, blocks: ParsedMail[]): ParsedMail[] {
+  if (read.via === 'terminal') return blocks;
+  if (read.via === 'jsonl') {
+    if (target.jsonl !== read.source) {
+      target.jsonl = read.source;
+      target.jsonlSeen = 0;
+    }
+    const fresh = blocks.slice(target.jsonlSeen ?? 0);
+    target.jsonlSeen = blocks.length;
+    return fresh;
+  }
+  const fresh = blocks.slice(target.seen);
+  target.seen = blocks.length;
+  return fresh;
+}
+
+/** Polls one agent until it prints a mail block, ignoring a transcript turn that is still working. */
+function awaitReviewMail(
+  item: TodoItem,
+  target: ReviewTarget,
+  who: string,
+  turn: ReviewTurn,
+  cmd: string,
+  run: OrcaRun,
+  round: number,
+): ParsedMail {
+  const marker = reviewMarker(round, turn.nonce);
+  const deadline = turn.now() + turn.timeoutMs;
+  for (;;) {
+    const read = readReviewMail(target, cmd, run);
+    target.cursor = read.cursor;
+    target.via = read.via;
+    target.source = read.source;
+    const body = read.via === 'terminal' ? afterMarker(read.text, marker) : read.text;
+    const blocks = roundMail(body, turn.nonce);
+    const busy = read.via === 'transcript' && read.state === 'working';
+    if (!busy) {
+      const fresh = freshBlocks(target, read, blocks);
+      if (fresh.length) return fresh[fresh.length - 1];
+    }
+    if (turn.now() >= deadline) {
+      throw new Error(
+        `${who} of todo #${item.id} sent no review mail block with nonce ${turn.nonce} within`
+        + ` ${Math.round(turn.timeoutMs / 1000)}s (terminal ${target.terminal ?? 'none'}, round ${round})`,
+      );
+    }
+    turn.sleep(turn.pollMs);
+  }
+}
+
+function liveHandles(item: TodoItem, cmd: string, run: OrcaRun): string[] {
+  return liveTerminals(item, cmd, run)
+    .map((row) => (typeof row.handle === 'string' ? row.handle : null))
+    .filter((handle): handle is string => Boolean(handle));
+}
+
+/** The single live terminal of a party; a second candidate is reported instead of guessed. */
+function partyTerminal(item: TodoItem, exclude: string | null, cmd: string, run: OrcaRun, role: string): string {
+  const skip = new Set([...reviewerHandles(item), ...(exclude ? [exclude] : [])]);
+  const live = liveTerminals(item, cmd, run).filter((row) => !skip.has(row.handle as string));
+  const own = live.filter((row) => row.agentIdentity === item.agent);
+  if (own.length === 1) return own[0].handle as string;
+  if (own.length === 0 && live.length === 1) return live[0].handle as string;
+  const count = own.length || live.length;
+  throw new Error(live.length === 0
+    ? `todo #${item.id}: no live terminal for the ${role} in ${item.worktreePath}; open the worktree in Orca first`
+    : `todo #${item.id}: ${count} terminals could be the ${role}; close the extra ones, then review again`);
+}
+
+export interface ReviewPatch {
+  state?: ReviewState;
+  round?: number;
+  attempt?: number;
+  /** Empty string clears the last error. */
+  error?: string | null;
+  mainTerminal?: string;
+  reviewerTerminal?: string;
+  reviewerSessionId?: string | null;
+  pid?: number | null;
+  startedAt?: string | null;
+  logPath?: string;
+}
+
+/** An empty review record; `attempt` 0 means no run has claimed it yet. */
+function blankReview(state: ReviewState = 'idle'): TodoReview {
+  return { state, round: 0, attempt: 0, messages: [] };
+}
+
+/** `agreed`/`blocked` are terminal for their attempt; only a new attempt may move them. */
+function isTerminalReview(review: Pick<TodoReview, 'state'>): boolean {
+  return review.state === 'agreed' || review.state === 'blocked';
+}
+
+/** One short lock per queue change, never around an Orca call. */
+function patchReview(home: string, id: number, patch: ReviewPatch): TodoReview {
+  return withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id);
+    const review: TodoReview = item.review ?? blankReview();
+    const sameAttempt = patch.attempt === undefined || patch.attempt === review.attempt;
+    // A terminal attempt must never reopen as `running`; moving between terminal states
+    // (`blocked` → `agreed` after a manual re-run) is a real conclusion, not a downgrade.
+    const downgrade = sameAttempt && isTerminalReview(review) && patch.state === 'running';
+    if (patch.state && !downgrade) review.state = patch.state;
+    if (patch.round !== undefined) review.round = patch.round;
+    if (patch.attempt !== undefined) review.attempt = patch.attempt;
+    if (patch.error !== undefined) {
+      if (patch.error) review.error = patch.error;
+      else delete review.error;
+    }
+    if (patch.mainTerminal) review.mainTerminal = patch.mainTerminal;
+    if (patch.reviewerTerminal) review.reviewerTerminal = patch.reviewerTerminal;
+    if (patch.reviewerSessionId !== undefined) {
+      if (patch.reviewerSessionId) item.reviewOrcaSessionId = patch.reviewerSessionId;
+      else delete item.reviewOrcaSessionId;
+    }
+    if (patch.pid !== undefined) {
+      if (patch.pid === null) delete review.pid;
+      else review.pid = patch.pid;
+    }
+    if (patch.startedAt !== undefined) {
+      if (patch.startedAt === null) delete review.startedAt;
+      else review.startedAt = patch.startedAt;
+    }
+    if (patch.logPath) review.logPath = patch.logPath;
+    item.review = review;
+    saveTodos(home, queue);
+    return review;
+  });
+}
+
+/**
+ * Appends one mail and moves the review state in the same lock, so a tree is never half-written.
+ * Mail from another attempt, or arriving after this attempt reached `agreed`/`blocked`, is dropped:
+ * a late reply must never reopen a review that already concluded.
+ */
+function appendReviewMail(
+  home: string,
+  id: number,
+  mail: TodoMail,
+  round: number,
+  attempt: number,
+  read?: { via: ReviewVia; source: string | null },
+): TodoReview {
+  return withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id);
+    const review: TodoReview = item.review ?? blankReview('running');
+    if (review.attempt !== attempt || isTerminalReview(review)) return review;
+    review.messages = [...review.messages, mail];
+    review.round = round;
+    review.state = 'running';
+    delete review.error;
+    if (read) item.reviewChannel = { via: read.via, source: read.source };
+    item.review = review;
+    saveTodos(home, queue);
+    return review;
+  });
+}
+
+/** Records the stop reason and still throws, so `todo run` can move on to the next item. */
+function failReview(home: string, id: number, raw: unknown, log: (line: string) => void, attempt?: number): never {
+  const message = shorten(errorText(raw), REVIEW_ERROR_MAX);
+  try {
+    patchReview(home, id, { state: 'blocked', error: message, attempt });
+  } catch (e) {
+    log(`todo #${id}: could not record the review failure: ${errorText(e)}`);
+  }
+  log(`todo #${id}: review blocked — ${message}`);
+  throw new Error(`todo #${id}: review blocked — ${message}`);
+}
+
+/**
+ * Verify runs before review (R12): a project that declares `verify:` must have a passed run, so a
+ * reviewer never argues about behaviour nothing has exercised yet.
+ */
+function assertReviewable(item: TodoItem, verify: VerifyConfig | null): void {
+  if (item.state === 'running' || item.state === 'dispatching') {
+    throw new Error(`todo #${item.id} is ${item.state}; review starts after the worker ends (done)`);
+  }
+  if (item.state === 'work-done' || (item.state === 'verify-queued' && item.worktreePath)) {
+    throw new Error(`todo #${item.id} is ${item.state}; chạy verify trước: intec todo verify ${item.id}`);
+  }
+  if (item.state === 'verify-queued') {
+    throw new Error(`todo #${item.id} is verify-queued: chưa được giao việc, chờ slot rồi chạy intec todo run`);
+  }
+  if (item.state !== 'done' && item.state !== 'approved') {
+    throw new Error(`todo #${item.id} is ${item.state}; only a done todo can be reviewed`);
+  }
+  if (verify && item.verify?.state !== 'passed') {
+    throw new Error(`todo #${item.id} chưa qua verify (verify.state=${item.verify?.state ?? 'chưa chạy'}); chạy intec todo verify ${item.id} trước khi review`);
+  }
+}
+
+/** The keys a reviewer model may come from, named when none of them has a value. */
+export const REVIEW_MODEL_KEYS: readonly string[] = [
+  'review.model (projects.yaml)', 'defaults.review.model', 'runner.model (projects.yaml)', 'defaults.model',
+];
+
+/** One launch for the whole conversation: same worktree, terminal surface, read-only brief. */
+function launchReviewer(item: TodoItem, config: ResolvedReview, cmd: string, run: OrcaRun, prompt: string): WorktreeLaunch {
+  // Never launch with an empty `--model`: an unset model is a config error, not a default run.
+  if (!config.model) throw new Error(missingModelError(item.projects[0], REVIEW_MODEL_KEYS));
+  const args = [
+    'agent', 'launch',
+    '--agent', config.agent,
+    '--worktree', `path:${item.worktreePath}`,
+    '--surface', 'terminal',
+    '--model', config.model,
+  ];
+  if (config.effort) args.push('--effort', config.effort);
+  args.push('--prompt', prompt, '--json');
+  const launched = launchWithReplay({ cmd, run }, args, 'agent launch');
+  requireDelivered(launched, 'Orca started the reviewer but the review brief');
+  if (!launched.agentHandle) {
+    throw new Error('the reviewer started without a terminal handle; set review.agent to an agent that opens a terminal');
+  }
+  return launched;
+}
+
+export interface ReviewOptions extends RunOptions {
+  /** Attempt a detached child was spawned for; absent opens the next attempt (manual review). */
+  attempt?: number;
+}
+
+/** One nonce per review run; the marker typed before each request carries it too. */
+function reviewNonce(): string {
+  return randomBytes(8).toString('hex');
+}
+
+/**
+ * Claims (or resumes) one attempt under the queue lock. `null` means another attempt already owns
+ * this todo, so a late child does nothing instead of reopening a concluded review.
+ */
+function claimReviewAttempt(
+  home: string,
+  id: number,
+  requested: number | undefined,
+  now: number,
+): { item: TodoItem; attempt: number; reuse: boolean } | null {
+  return withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id);
+    const previous = item.review;
+    if (requested !== undefined && previous && previous.attempt !== requested) return null;
+    // A child that arrives after its attempt already concluded must not reopen it.
+    if (requested !== undefined && previous && previous.attempt === requested && isTerminalReview(previous)) {
+      return null;
+    }
+    const attempt = requested ?? (previous?.attempt ?? 0) + 1;
+    const review: TodoReview = previous ?? blankReview();
+    // A reviewer stranded by a blocked (or agreed) attempt is never reused: the new attempt gets a
+    // clean session instead of typing into a terminal nobody listens to. Its handle is kept so it
+    // can still be excluded from the worker's terminal candidates. A `running` attempt was
+    // interrupted, not concluded, so its open conversation may be continued.
+    const reuse = previous === undefined || !isTerminalReview(previous);
+    review.attempt = attempt;
+    review.round = 0;
+    review.startedAt = new Date(now).toISOString();
+    // A new attempt is running by definition, even when the previous attempt ended blocked/agreed.
+    review.state = 'running';
+    delete review.error;
+    delete review.pid;
+    item.review = review;
+    // A new attempt gets a fresh notify budget, so a gave-up event can report its new ending.
+    item.notifyGaveUp = undefined;
+    item.notifyGaveUpKey = undefined;
+    item.notifyAttempts = undefined;
+    item.notifyError = undefined;
+    saveTodos(home, queue);
+    return { item, attempt, reuse };
+  });
+}
+
+/** Marks the attempt `idle` when a person already approved or cancelled the todo. */
+function settleSkippedReview(home: string, id: number, log: (line: string) => void): TodoItem {
+  const item = withLock(home, () => {
+    const queue = loadTodos(home);
+    const current = requireTodo(queue, id);
+    if (current.review && !isTerminalReview(current.review)) {
+      current.review.state = 'idle';
+      delete current.review.pid;
+      delete current.review.error;
+      saveTodos(home, queue);
+    }
+    return current;
+  });
+  log(`todo #${id}: review bỏ qua — todo đã ${item.state}`);
+  return item;
+}
+
+/** Sends whatever the review just made reportable, without waiting for the next 90s pass. */
+function flushReviewNotifications(
+  home: string,
+  id: number,
+  options: ReviewOptions,
+  log: (line: string) => void,
+): void {
+  try {
+    const queue = loadTodos(home);
+    const events = pendingNotifications(queue).filter((event) => event.item.id === id);
+    if (events.length === 0) return;
+    const nowIso = new Date((options.now ?? Date.now)()).toISOString();
+    notifyThreads(home, events, options, log, nowIso);
+  } catch (e) {
+    log(`todo #${id}: không gửi được notify review ngay: ${errorText(e)} — lượt sau thử lại`);
+  }
+}
+
+/**
+ * Runs one review conversation for a done todo: the reviewer is launched once, then the two
+ * sessions exchange mail until the reviewer passes and the worker confirms, or the round limit
+ * is reached. Every failure ends at `review.state = blocked` with one short line, and never
+ * touches the todo's own state. Returns quietly when a person already settled the todo or when
+ * another attempt (or another process) owns the review.
+ */
+export function reviewTodo(home: string, id: number, options: ReviewOptions = {}): TodoItem {
+  const log = options.log ?? (() => {});
+  const cmd = options.cmd ?? orcaCommand();
+  const run = options.run ?? execOrca;
+  const now = options.now ?? Date.now;
+  const turn: ReviewTurn = {
+    pollMs: Math.max(1, options.reviewPollMs ?? REVIEW_POLL_MS),
+    timeoutMs: Math.max(1, options.reviewTimeoutMs ?? REVIEW_TURN_TIMEOUT_MS),
+    sleep: options.reviewSleep ?? sleepSync,
+    now,
+    nonce: reviewNonce(),
+  };
+  let release: () => void;
+  try {
+    release = acquireFileLock(reviewLockPath(home, id), {
+      label: `intec todo review #${id}`,
+      hint: 'delete the file only if that review crashed',
+      stealIfDead: true,
+    });
+  } catch (e) {
+    // A second review of the same todo is expected (manual re-run beside a child): report it and
+    // leave the queue untouched instead of throwing out of a detached child.
+    const current = loadTodos(home).items.find((i) => i.id === id) ?? null;
+    if (current && e instanceof Error && e.message.startsWith('another ')) {
+      log(`todo #${id}: review đang chạy ở tiến trình khác — bỏ qua lần này`);
+      return current;
+    }
+    throw e;
+  }
+  try {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id);
+    if (item.state === 'approved' || item.state === 'cancelled') return settleSkippedReview(home, id, log);
+    assertReviewable(item, verifyConfigOf(registryFor(home, log).registry, item));
+    const config = resolveReview(item, queue, registryFor(home, log).registry);
+    warnLegacyModelFields(home, item, log);
+    // The queue is read on every start, so an edited ceiling applies to the next review run.
+    turn.timeoutMs = resolveReviewTimeoutMs(item, queue, options.reviewTimeoutMs);
+    const claimed = claimReviewAttempt(home, id, options.attempt, now());
+    if (!claimed) {
+      log(`todo #${id}: attempt ${options.attempt} đã bị thay bằng attempt khác — bỏ qua`);
+      return item;
+    }
+    try {
+      if (!claimed.item.worktreePath) throw new Error('no worktree to review; the worker never created one');
+      if (!config.model) throw new Error(missingModelError(claimed.item.projects[0], REVIEW_MODEL_KEYS));
+      return runReview(home, claimed.item, config, turn, cmd, run, now, claimed.attempt, claimed.reuse);
+    } catch (e) {
+      failReview(home, id, e, log, claimed.attempt);
+    }
+  } finally {
+    release();
+    // `agreed` and `blocked` both report immediately; a failed send stays queued for the next pass.
+    flushReviewNotifications(home, id, options, log);
+  }
+}
+
+/**
+ * The reviewer's own run record, written before the launch so the reviewer session can find its
+ * role, configured model and workspace without parsing the project registry.
+ */
+function writeReviewerClaim(home: string, item: TodoItem, config: ResolvedReview, attempt: number, nonce: string): void {
+  try {
+    writeReviewerRun(home, {
+      todoId: item.id,
+      attempt,
+      configuredModel: config.model,
+      configuredEffort: config.effort,
+      worktreePath: item.worktreePath,
+      worktrees: item.worktrees ?? [],
+      nonce,
+    });
+  } catch {
+    // The queue still owns the review; a missing claim only costs the reviewer its own badge.
+  }
+}
+
+function runReview(
+  home: string,
+  item: TodoItem,
+  config: ResolvedReview,
+  turn: ReviewTurn,
+  cmd: string,
+  run: OrcaRun,
+  now: () => number,
+  attempt: number,
+  reuseAllowed: boolean,
+): TodoItem {
+  const at = (): string => new Date(now()).toISOString();
+  const previous = item.review;
+  const handles = liveHandles(item, cmd, run);
+  const storedReviewer = previous?.reviewerTerminal ?? null;
+  const storedSession = item.reviewOrcaSessionId ?? null;
+  // A reviewer still open in the worktree keeps its conversation; pi launches return no session id,
+  // so the terminal handle alone decides whether the old reviewer is still there.
+  const reuse = reuseAllowed && Boolean(storedReviewer && handles.includes(storedReviewer));
+  // The reviewer's terminal never counts as a candidate for the worker, reused or not.
+  const mainTerminal = partyTerminal(item, storedReviewer, cmd, run, 'worker (main)');
+  patchReview(home, item.id, { state: 'running', round: 1, error: null, mainTerminal, attempt });
+
+  const target = (sessionId: string | null, terminal: string | null): ReviewTarget => ({
+    sessionId, terminal, home, worktreePath: item.worktreePath, cursor: null, seen: 0,
+  });
+  let reviewer: ReviewTarget;
+  if (reuse) {
+    reviewer = target(storedSession, storedReviewer);
+  } else {
+    const prompt = buildReviewPrompt(item, config, turn.nonce, attempt);
+    writeReviewerClaim(home, item, config, attempt, turn.nonce);
+    const launched = launchReviewer(item, config, cmd, run, prompt);
+    reviewer = target(launched.orcaSessionId, launched.agentHandle);
+    // The launch prompt is the text only this session carries, so it identifies its file later.
+    reviewer.text = prompt;
+    patchReview(home, item.id, {
+      reviewerTerminal: launched.agentHandle ?? undefined,
+      reviewerSessionId: launched.orcaSessionId,
+      attempt,
+    });
+    patchReviewerRun(home, item.id, attempt, {
+      terminalHandle: launched.agentHandle ?? null,
+      oracleSessionId: launched.orcaSessionId ?? null,
+    });
+  }
+  const main: ReviewTarget = target(item.orcaSessionId, mainTerminal);
+  if (!reviewer.terminal || !main.terminal) {
+    throw new Error('both review sessions need a terminal handle before mail can be sent');
+  }
+  const reviewerTerminal = reviewer.terminal;
+  const mainTerminal_ = main.terminal;
+  const readInfo = (party: ReviewTarget): { via: ReviewVia; source: string | null } => ({
+    via: party.via ?? 'terminal', source: party.source ?? null,
+  });
+
+  let answered = false;
+  // A reused reviewer must be told this run's nonce before its first answer counts.
+  let needRequest = reuse;
+  for (let round = 1; round <= config.rounds; round++) {
+    patchReview(home, item.id, { state: 'running', round, attempt });
+    if (needRequest) {
+      const request = buildReviewRequest(item, config, round, turn.nonce);
+      reviewer.text = request;
+      typeInto(item, reviewerTerminal, request, cmd, run, 'the review request');
+    }
+    needRequest = true;
+    const reply = awaitReviewMail(item, reviewer, 'reviewer', turn, cmd, run, round);
+    appendReviewMail(home, item.id, { at: at(), from: 'reviewer', ...reply }, round, attempt, readInfo(reviewer));
+
+    if (verdictPassed(reply)) {
+      if (!answered) {
+        const ackRequest = buildWorkerAck(reply, turn.nonce, round);
+        main.text = ackRequest;
+        typeInto(item, mainTerminal_, ackRequest, cmd, run, 'the review verdict');
+        const ack = awaitReviewMail(item, main, 'worker (main)', turn, cmd, run, round);
+        appendReviewMail(home, item.id, { at: at(), from: 'main', ...ack }, round, attempt, readInfo(main));
+        answered = ack.kind === 'answer';
+      }
+      if (answered) {
+        patchReview(home, item.id, { state: 'agreed', round, error: null, attempt });
+        return requireTodo(loadTodos(home), item.id);
+      }
+      continue;
+    }
+
+    const findingsRequest = buildWorkerRequest(reply, round, config.rounds, turn.nonce);
+    main.text = findingsRequest;
+    typeInto(item, mainTerminal_, findingsRequest, cmd, run, 'the review findings');
+    const fix = awaitReviewMail(item, main, 'worker (main)', turn, cmd, run, round);
+    appendReviewMail(home, item.id, { at: at(), from: 'main', ...fix }, round, attempt, readInfo(main));
+    if (fix.kind === 'answer') answered = true;
+  }
+  throw new Error(`review did not agree within ${config.rounds} round(s)`);
+}
+
+/** The channel the last review reply was read on, or null when the queue never recorded one. */
+export function reviewReadChannel(item: TodoItem): ReviewChannel | null {
+  const channel = item.reviewChannel;
+  if (!channel || !REVIEW_VIAS.includes(channel.via)) return null;
+  return { via: channel.via, source: channel.source ?? null };
+}
+
+/** The tree `intec todo show` prints: the todo line, its worktree, notify, then the mail. */
+/** Human label for a review state; `queued` reads as waiting, the rest keep their name. */
+export function reviewStateLabel(state: ReviewState): string {
+  return state === 'queued' ? 'Chờ review' : state;
+}
+
+/** The tree `intec todo show` prints: the todo line, its worktree, models, notify, then the mail. */
+export function todoShowLines(
+  item: TodoItem,
+  queue?: Pick<TodoQueue, 'defaults'>,
+  registry?: ProjectRegistry | null,
+): string[] {
+  const branch = item.branch ? `  branch ${item.branch}` : '';
+  const lines = [
+    `#${item.id}  ${item.name}  ${item.state}${branch}`,
+    `     worktree ${item.worktreePath ?? '-'}`,
+  ];
+  // The models this todo would run with right now, not a snapshot taken when it was queued.
+  const defaults = queue ?? {};
+  const worker = resolveRunner(registry, item, defaults);
+  const reviewer = resolveReviewer(registry, item, defaults);
+  const effortOf = (value: string | null): string => (value ? ` effort ${value}` : '');
+  lines.push(`     model   runner ${worker.model ?? '(chưa cấu hình)'}${effortOf(worker.effort)}`
+    + `  ·  reviewer ${reviewer.model ?? '(chưa cấu hình)'}${effortOf(reviewer.effort)}`);
+  if (item.verify) {
+    const slot = item.verifySlot === undefined ? '' : `  slot ${item.verifySlot}`;
+    const why = item.verify.reason ? `  — ${shorten(item.verify.reason, 120)}` : '';
+    lines.push(`     verify  ${item.verify.state}${slot}${why}`);
+    if (item.verify.log) lines.push(`        log ${item.verify.log}`);
+    if (item.verifyOut) {
+      const verdict = path.join(item.verifyOut, 'verdict.md');
+      if (fs.existsSync(verdict)) lines.push(`        verdict ${verdict}`);
+    }
+  }
+  if (item.notifyThread) lines.push(notifyShowLine(item, queue));
+  const review = item.review;
+  if (!review) {
+    lines.push('     review: -');
+    return lines;
+  }
+  const resolved = resolveReview(item, defaults, registry);
+  const who = ` · reviewer ${resolved.agent}${resolved.model ? `/${resolved.model}` : ''}`;
+  const attempt = `attempt ${review.attempt}`;
+  lines.push(`     └─ review  ${reviewStateLabel(review.state)}  (${attempt}, ${review.round} lượt${who})`);
+  if (review.logPath) lines.push(`        log ${review.logPath}${review.pid === undefined ? '' : `  ·  pid ${review.pid}`}`);
+  const timeout = resolveTurnTimeoutSeconds(item, queue);
+  const channel = reviewReadChannel(item);
+  if (channel) {
+    const source = channel.source ? `:${channel.source}` : ':';
+    lines.push(`        ↳ đọc ${channel.via}${source}  ·  trần ${timeout}s/lượt`);
+  } else {
+    // A record written before the channel was kept has no honest answer, so none is invented.
+    lines.push(`        ↳ đọc chưa ghi (thử transcript → jsonl → terminal)  ·  trần ${timeout}s/lượt`);
+  }
+  for (const mail of review.messages) {
+    const time = new Date(mail.at).toTimeString().slice(0, 5);
+    const blocking = mail.blocking === undefined ? '' : `${mail.blocking} blocking: `;
+    lines.push(`        ${time} ${mail.from.padEnd(9)}${mail.kind.padEnd(9)}${blocking}${shorten(mail.text, 120)}`);
+  }
+  if (review.error) lines.push(`        ✗ ${review.error}`);
+  if (review.state === 'queued') lines.push('        ⇒ chờ tiến trình review nền chạy');
+  if (review.state === 'running') lines.push('        ⇒ reviewer đang chạy trong worktree của worker');
+  if (review.state === 'agreed') lines.push('        ⇒ reviewer pass + worker xác nhận');
+  if (review.state === 'blocked') lines.push('        ⇒ dừng: chạm trần vòng hoặc lỗi, cần người xem');
+  return lines;
+}
+
+/** One line: where the reports go, how many tries failed, and whether the queue gave up. */
+function notifyShowLine(item: TodoItem, queue?: Pick<TodoQueue, 'defaults'>): string {
+  const attempts = item.notifyAttempts ?? 0;
+  const max = queue ? resolveNotifyMaxAttempts(queue) : NOTIFY_DEFAULT_MAX_ATTEMPTS;
+  const parts = [`thread ${item.notifyThread}`, `${attempts}/${max} lần thử`];
+  if (item.notifyError) parts.push(`lỗi cuối: ${shorten(item.notifyError, 120)}`);
+  if (item.notifyGaveUp) parts.push(`đã bỏ báo chat ${item.notifyGaveUp}`);
+  return `     notify  ${parts.join(' · ')}`;
 }

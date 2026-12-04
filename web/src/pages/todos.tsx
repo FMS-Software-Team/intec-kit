@@ -1,28 +1,25 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Search, X } from 'lucide-react';
-import { statusOf, isRunning } from '../lib/status';
+import { emptyAlias, selectTodos, type DashboardCounts, type TodoBucket } from '../lib/dashboard';
 import type { Snapshot, TodoView } from '../lib/types';
-import type { TodoFilter } from '../lib/url-state';
+import type { SortDir, TodoFilter, TodoSort } from '../lib/url-state';
 import { cn } from '../lib/cn';
 import { Button } from '../components/ui/button';
+import { BulkActions } from '../components/bulk-actions';
 import { TodoTable } from '../components/todo-table';
 import { SectionHead } from './overview';
 
-const FILTERS: { value: TodoFilter; label: string }[] = [
-  { value: 'all', label: 'Tất cả' },
-  { value: 'running', label: 'Đang chạy' },
-  { value: 'approve', label: 'Chờ duyệt' },
-  { value: 'problem', label: 'Lỗi / bị chặn' },
-  { value: 'closed', label: 'Đã đóng' },
+const FILTERS: { value: TodoFilter; label: string; hint: string }[] = [
+  { value: 'all', label: 'Tất cả', hint: 'Mọi todo trong queue' },
+  { value: 'running', label: 'Đang chạy', hint: 'ready, đang giao hoặc đang chạy' },
+  { value: 'approve', label: 'Chờ duyệt', hint: 'todo done, chưa approve' },
+  { value: 'problem', label: 'Lỗi / bị chặn', hint: 'failed, blocked hoặc thiếu báo cáo' },
+  { value: 'closed', label: 'Đã đóng', hint: 'approved hoặc cancelled' },
 ];
 
-function matchesFilter(todo: TodoView, filter: TodoFilter): boolean {
-  const attention = statusOf(todo).attention;
-  if (filter === 'all') return true;
-  if (filter === 'running') return isRunning(todo) || todo.state === 'ready';
-  if (filter === 'approve') return attention === 'approve' || todo.state === 'approved';
-  if (filter === 'problem') return attention === 'failed' || attention === 'blocked' || attention === 'report-missing';
-  return todo.state === 'approved' || todo.state === 'cancelled' || (todo.state === 'done' && attention === null);
+function chipCount(counts: DashboardCounts, filter: TodoFilter): number {
+  if (filter === 'all') return counts.total;
+  return counts[filter as TodoBucket];
 }
 
 interface TodosPageProps {
@@ -30,9 +27,14 @@ interface TodosPageProps {
   filter: TodoFilter;
   project: string;
   query: string;
+  sort: TodoSort;
+  dir: SortDir;
+  /** Computed once in App from `countTodos`, so the chips and the rows cannot disagree. */
+  counts: DashboardCounts;
   onFilterChange: (next: TodoFilter) => void;
   onProjectChange: (next: string) => void;
   onQueryChange: (next: string) => void;
+  onSortChange: (sort: TodoSort, dir: SortDir) => void;
   onOpen: (todo: TodoView) => void;
 }
 
@@ -41,12 +43,17 @@ export function TodosPage({
   filter,
   project,
   query,
+  sort,
+  dir,
+  counts,
   onFilterChange,
   onProjectChange,
   onQueryChange,
+  onSortChange,
   onOpen,
 }: TodosPageProps) {
   const [draftQuery, setDraftQuery] = useState(query);
+  const [selected, setSelected] = useState<ReadonlySet<number>>(new Set());
 
   useEffect(() => {
     setDraftQuery(query);
@@ -59,29 +66,22 @@ export function TodosPage({
     return () => clearTimeout(t);
   }, [draftQuery, query, onQueryChange]);
 
-  const filterCounts = useMemo(() => {
-    const out: Record<TodoFilter, number> = { all: 0, running: 0, approve: 0, problem: 0, closed: 0 };
-    for (const todo of snapshot.todos) {
-      for (const item of FILTERS) {
-        if (matchesFilter(todo, item.value)) out[item.value]++;
-      }
-    }
-    return out;
-  }, [snapshot.todos]);
+  const rows = useMemo(
+    () => selectTodos(snapshot.todos, { filter, project, q: draftQuery, sort, dir }),
+    [snapshot.todos, filter, project, draftQuery, sort, dir],
+  );
 
-  const rows = useMemo(() => {
-    const needle = draftQuery.trim().toLowerCase();
-    return snapshot.todos
-      .filter((todo) => matchesFilter(todo, filter))
-      .filter((todo) => !project || todo.projects.includes(project))
-      .filter((todo) => {
-        if (!needle) return true;
-        const hay = `#${todo.id} ${todo.name} ${todo.projects.join(' ')} ${todo.branch ?? ''} ${todo.model ?? ''} ${todo.run?.model ?? ''}`.toLowerCase();
-        return hay.includes(needle);
-      })
-      .sort((a, b) => b.id - a.id);
-  }, [snapshot.todos, filter, project, draftQuery]);
+  // Selection only covers rows that are currently visible; a filter change drops the rest.
+  useEffect(() => {
+    setSelected((prev) => {
+      if (prev.size === 0) return prev;
+      const visible = new Set(rows.map((todo) => todo.id));
+      const next = new Set([...prev].filter((id) => visible.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [rows]);
 
+  const selectedTodos = useMemo(() => rows.filter((todo) => selected.has(todo.id)), [rows, selected]);
   const hasActiveFilter = filter !== 'all' || project !== '' || draftQuery.trim() !== '';
 
   function clearAll(): void {
@@ -89,6 +89,19 @@ export function TodosPage({
     onFilterChange('all');
     onProjectChange('');
     onQueryChange('');
+  }
+
+  function toggleSelect(id: number): void {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleAll(): void {
+    setSelected((prev) => (rows.every((todo) => prev.has(todo.id)) ? new Set() : new Set(rows.map((todo) => todo.id))));
   }
 
   return (
@@ -137,6 +150,7 @@ export function TodosPage({
                   key={option.value}
                   type="button"
                   aria-pressed={active}
+                  title={option.hint}
                   onClick={() => onFilterChange(option.value)}
                   className={cn(
                     'cursor-pointer rounded-[5px] px-2.5 py-1 text-xs font-medium transition-colors',
@@ -144,7 +158,7 @@ export function TodosPage({
                   )}
                 >
                   {option.label}{' '}
-                  <span className="ml-0.5 text-[11px] text-ink-faint num">{filterCounts[option.value]}</span>
+                  <span className="ml-0.5 text-[11px] text-ink-faint num">{chipCount(counts, option.value)}</span>
                 </button>
               );
             })}
@@ -182,6 +196,8 @@ export function TodosPage({
         </div>
       </div>
 
+      <BulkActions selected={selectedTodos} onClear={() => setSelected(new Set())} onDone={() => undefined} />
+
       {rows.length === 0 && snapshot.todos.length > 0 && hasActiveFilter ? (
         <div className="rounded-lg border border-dashed border-line bg-panel/60 px-4 py-8 text-center">
           <p className="text-[13px] font-medium text-ink">
@@ -193,7 +209,17 @@ export function TodosPage({
           </Button>
         </div>
       ) : (
-        <TodoTable rows={rows} onOpen={onOpen} emptyAlias={snapshot.projects[0]?.name} />
+        <TodoTable
+          rows={rows}
+          onOpen={onOpen}
+          emptyAlias={emptyAlias(project, snapshot.projects)}
+          sort={sort}
+          dir={dir}
+          onSortChange={onSortChange}
+          selected={selected}
+          onToggleSelect={toggleSelect}
+          onToggleAll={toggleAll}
+        />
       )}
 
       <p className="text-[11px] text-ink-faint">

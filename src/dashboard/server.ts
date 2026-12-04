@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   ALLOWED_RUNNERS, approveTodo, cancelTodo, findAgent, listAgents, loadTodos, normalizeOptional,
-  retryTodo, updateQueueSettings, type AgentRow, type TodoItem, type TodoQueue,
+  resolveReviewer, resolveRunner, resolveTimer, retryTodo, updateQueueSettings,
+  TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
+  type AgentRow, type ReviewConfig, type TimerPatch, type TodoDefaults, type TodoItem, type TodoQueue,
 } from '../todos.js';
 import {
   listOrcaRepos, loadRegistry, orcaCommand, type OrcaRepo, type OrcaRun,
@@ -26,6 +28,10 @@ import {
 } from './daemon.js';
 import { startTodoRunner, runTodoSend, type TodoRunnerSettings, type TodoSendSettings } from './runner.js';
 import { describePortInUse as describePortInUseImpl, portOwner as portOwnerImpl } from './ports.js';
+import {
+  mdCell, parseFields, pickStateFields, readTodoQuery, renderTodoMarkdown, selectTodos, slimTodo,
+  STATE_FIELDS, type TodoQuery,
+} from './ax.js';
 
 /**
  * `intec web`: a dashboard over the per-machine project registry and todo queue.
@@ -168,13 +174,21 @@ export function authorize(input: AuthorizeInput): AuthorizeResult {
 }
 
 /** Only the fields the browser actually sent are patched, so a partial save keeps the rest. */
-export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?: Partial<{ agent: string; model: string | null; effort: string | null }> } {
-  const patch: { maxParallel?: number; defaults?: Partial<{ agent: string; model: string | null; effort: string | null }> } = {};
+export type DefaultsPatch = Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread'>> & {
+  /** `null` removes the review block from the queue defaults. */
+  review?: ReviewConfig | null;
+};
+
+export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?: DefaultsPatch; timer?: TimerPatch | null } {
+  const patch: { maxParallel?: number; defaults?: DefaultsPatch; timer?: TimerPatch | null } = {};
   if (typeof body.maxParallel === 'number') patch.maxParallel = body.maxParallel;
+  // Absent stays absent: an unrelated save must not clear a schedule the caller never named.
+  const timer = timerPatch(body.timer);
+  if (timer !== undefined) patch.timer = timer;
   const raw = body.defaults;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return patch;
   const defaults = raw as Record<string, unknown>;
-  const next: Partial<{ agent: string; model: string | null; effort: string | null }> = {};
+  const next: DefaultsPatch = {};
   if (typeof defaults.agent === 'string') next.agent = defaults.agent;
   if (defaults.model === null || typeof defaults.model === 'string') {
     next.model = normalizeOptional(defaults.model);
@@ -182,31 +196,104 @@ export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?
   if (defaults.effort === null || typeof defaults.effort === 'string') {
     next.effort = normalizeOptional(defaults.effort);
   }
+  if (defaults.notifyThread === null || typeof defaults.notifyThread === 'string') {
+    next.notifyThread = normalizeOptional(defaults.notifyThread);
+  }
+  if (defaults.review === null) {
+    next.review = null;
+  } else if (defaults.review && typeof defaults.review === 'object' && !Array.isArray(defaults.review)) {
+    const review = defaults.review as Record<string, unknown>;
+    const reviewPatch: ReviewConfig = {};
+    if (typeof review.enabled === 'boolean') reviewPatch.enabled = review.enabled;
+    if (typeof review.rounds === 'number') reviewPatch.rounds = review.rounds;
+    if (typeof review.agent === 'string') reviewPatch.agent = review.agent;
+    if (review.model === null || typeof review.model === 'string') reviewPatch.model = normalizeOptional(review.model);
+    if (review.effort === null || typeof review.effort === 'string') reviewPatch.effort = normalizeOptional(review.effort);
+    next.review = reviewPatch;
+  }
   patch.defaults = next;
   return patch;
 }
 
-export function renderStateMarkdown(snap: Snapshot): string {
+/**
+ * The browser sends only the fields it edits; `timer: null` removes the block and
+ * `timer.intervalSeconds: null` clears that one field. Range and shape are validated by
+ * `updateQueueSettings`, which owns the messages the CLI prints too.
+ */
+function timerPatch(raw: unknown): TimerPatch | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('timer must be an object or null');
+  const timer = raw as Record<string, unknown>;
+  const patch: TimerPatch = {};
+  if ('intervalSeconds' in timer) {
+    const value = timer.intervalSeconds;
+    if (value !== null && typeof value !== 'number') {
+      throw new Error(`timer.intervalSeconds must be an integer between ${TIMER_INTERVAL_MIN} and ${TIMER_INTERVAL_MAX} seconds`);
+    }
+    patch.intervalSeconds = value;
+  }
+  if ('window' in timer) {
+    const value = timer.window;
+    if (value !== null && typeof value !== 'string') {
+      throw new Error('timer.window must be "HH:MM-HH:MM" (for example "08:00-18:00")');
+    }
+    patch.window = value;
+  }
+  return patch;
+}
+
+export interface MarkdownOptions extends TodoQuery {
+  /** Page the Markdown answers, so a shared link reads as the page it came from. */
+  title?: string;
+  /** Render the rows as a table (page Markdown) instead of the one-line list (`/api/state.md`). */
+  table?: boolean;
+}
+
+/** `/api/state.md` (no options) keeps its exact old shape; the page variants pass options. */
+export function renderStateMarkdown(snap: Snapshot, options: MarkdownOptions = {}): string {
   const defaultModel = snap.settings.defaults.model ?? 'CHƯA CẤU HÌNH (chặn chạy agent)';
   const defaultEffort = snap.settings.defaults.effort ?? 'mặc định';
+  const review = snap.settings.defaults.review;
+  const reviewLine = review?.enabled
+    ? `on (${review.rounds ?? 4} rounds, agent ${review.agent ?? snap.settings.defaults.agent})`
+    : 'off';
+  const rows = options.filter || options.project || options.q || options.sort || options.dir
+    ? selectTodos(snap.todos, options)
+    : snap.todos;
   const lines = [
-    '# intec web snapshot',
+    options.title ? `# ${options.title}` : '# intec web snapshot',
     '',
     `- Generated: ${snap.generatedAt}`,
     `- Runner: ${snap.settings.runner}`,
     `- Default model: ${defaultModel}`,
     `- Default effort: ${defaultEffort}`,
+    `- Review: ${reviewLine}`,
     `- Max parallel: ${snap.settings.maxParallel}`,
     `- Projects: ${snap.projects.length}`,
     `- Todos: ${snap.todos.length}`,
-    '',
-    '## Todos',
-    '',
   ];
-  if (snap.todos.length === 0) {
-    lines.push('No todos in queue.');
+  if (rows.length !== snap.todos.length || options.project || options.q || options.table) {
+    const filter = options.filter ?? 'all';
+    lines.push(`- Hiển thị: ${rows.length} todo (filter=${filter}${options.project ? `, project=${options.project}` : ''}${options.q ? `, q=${options.q}` : ''}, sort=${options.sort ?? 'id'} ${options.dir ?? 'desc'})`);
+  }
+  lines.push('', '## Todos', '');
+  if (rows.length === 0) {
+    lines.push(rows.length === snap.todos.length ? 'No todos in queue.' : 'Không có todo nào khớp bộ lọc này.');
+  } else if (options.table) {
+    lines.push('| # | Dự án | Tiêu đề | Trạng thái | Review | Cập nhật |');
+    lines.push('| --- | --- | --- | --- | --- | --- |');
+    for (const todo of rows) {
+      const review = todo.review?.state ?? '-';
+      lines.push(`| ${todo.id} | ${mdCell(todo.projects.join(', '))} | ${mdCell(todo.name)} | ${todo.state}${todo.run?.phase ? ` (${todo.run.phase})` : ''} | ${review} | ${todo.run?.lastActivity?.at ?? todo.createdAt} |`);
+    }
+    const withError = rows.filter((todo) => todo.error);
+    if (withError.length > 0) {
+      lines.push('', 'Lỗi:');
+      for (const todo of withError) lines.push(`- #${todo.id}: ${todo.error}`);
+    }
   } else {
-    for (const todo of snap.todos) {
+    for (const todo of rows) {
       const model = todo.run?.model ?? todo.model ?? 'unconfigured';
       const phase = todo.run?.phase ? ` (${todo.run.phase})` : '';
       lines.push(`- #${todo.id} [${todo.state}${phase}] ${todo.name} | projects: ${todo.projects.join(', ')} | model: ${model}`);
@@ -240,18 +327,58 @@ export function renderLlmsTxt(snap: Snapshot): string {
     '- [Dashboard Index Markdown](/index.md): Markdown summary of the dashboard.',
     '- [Model Catalogue](/api/models): Cached list of available pi models from `pi --list-models`.',
     '',
+    '## Actions',
+    '',
+    'Mọi action nhận `POST` và nằm sau phiên đăng nhập như mọi endpoint khác.',
+    '`approve`/`cancel`/`retry` không cần body và trả `{ ok: true, item }`; `send` bắt buộc body `{ "text": "..." }` và trả `{ ok: true }` (không có `item`). Lỗi trả `400 { ok: false, error }`.',
+    '',
+    '- `POST /api/todos/<id>/approve` — duyệt một todo `done`, trả thêm `unlocked` (các todo vừa đủ điều kiện chạy).',
+    '- `POST /api/todos/<id>/cancel` — huỷ một todo chưa đóng.',
+    '- `POST /api/todos/<id>/retry` — đưa todo `failed` về `ready` và xoá run cũ cùng các con trỏ worktree. Todo `blocked` không retry được qua HTTP (chỉ nhận `failed`); dùng `intec todo unblock <id>` rồi để worker nhận lại.',
+    '- `POST /api/todos/<id>/send` — giao thêm việc cho todo đã chạy, body JSON `{ "text": "..." }` (bắt buộc); server chạy `intec todo send` trong tiến trình con và trả output lỗi nguyên văn khi thất bại.',
+    '',
+    '## Events',
+    '',
+    '- `GET /api/events` — Server-Sent Events. Event mặc định `message` (không có `event:` riêng), mỗi khung là `data: <snapshot JSON đầy đủ>`; `retry: 2000` được gửi trước khung đầu.',
+    '- Khung đầu tiên là snapshot ngay khi kết nối; sau đó server chỉ đẩy khi snapshot đổi (poll `orca agent list` mỗi ~5 giây khi còn client).',
+    '- Cần cookie phiên như mọi endpoint; đóng kết nối khi client rời đi.',
+    '',
+    '## Formats',
+    '',
+    '- `GET /api/state` — snapshot đầy đủ (shape giữ nguyên cho web).',
+    '- `GET /api/state?fields=generatedAt,todos` — chỉ các trường được chọn; nhận `generatedAt, settings, projects, suggestions, todos, brokenRuns, errors, runner`.',
+    '- `GET /api/state?view=todos` — `{ generatedAt, todos }` rút gọn: `id, name, projects, state, attention, review.state, notify.error, updatedAt`.',
+    '- Nếu gửi cả `view=todos` và `fields`, `view=todos` thắng; muốn giảm payload cho một lượt duyệt nhiều todo thì gọi `?view=todos` trước rồi mới lấy `/api/todos/<id>.md` cho vài id cần đọc kỹ (mỗi lần gọi đều chạy `orca repo list` + `orca agent list`).',
+    '- `GET /api/state.md` và `GET /index.md` — Markdown của toàn bộ snapshot.',
+    '- `GET /api/todos/<id>.md` — Markdown một todo: trạng thái, nhánh/worktree, model/effort/agent, mốc thời gian, notify, review (mail), handoff, lỗi; 404 khi không có todo.',
+    '- `GET /?format=md` (và `/?view=todos&format=md`) — Markdown theo đúng `filter`, `project`, `q`, `sort`, `dir` của trang; `GET /?format=json` trả `{ generatedAt, todos }` rút gọn cùng bộ lọc.',
+    '',
   ].join('\n');
 }
 
 export interface SettingsSnapshot {
   maxParallel: number;
-  defaults: { agent: string; model: string | null; effort: string | null };
+  defaults: {
+    agent: string;
+    model: string | null;
+    effort: string | null;
+    notifyThread?: string | null;
+    review?: ReviewConfig;
+  };
+  /** Effective dispatch schedule: seconds between passes, and the window (`null` = 24/7). */
+  timer: { intervalSeconds: number; window: string | null };
   runner: string;
   allowedRunners: readonly string[];
 }
 
 export interface TodoView extends TodoItem {
+  /** The worker's run record; a reviewer writes its own file and never this one. */
   run: RunState | null;
+  /** The reviewer record of the latest attempt, labelled by role and attempt. */
+  reviewRun: RunState | null;
+  /** Models the next dispatch and the next review would use right now. */
+  runner: { agent: string; model: string | null; effort: string | null };
+  reviewer: { agent: string; model: string | null; effort: string | null };
   /** True when a working run went quiet for longer than the stale window. */
   stale: boolean;
   staleMinutes: number | null;
@@ -292,8 +419,8 @@ export interface ServerOptions {
   hostname?: string;
   loginLimiter?: LoginLimiter;
   /**
-   * The queue dispatcher that runs beside the server (`intec todo run` every 90s).
-   * Absent keeps the server HTTP-only; `intec web` always passes settings.
+   * The queue dispatcher that runs beside the server (`intec todo run` every 90s, or the
+   * queue's own `timer`). Absent keeps the server HTTP-only; `intec web` always passes settings.
    */
   todoRunner?: TodoRunnerSettings | false;
   /** Test seam for the `intec todo send` child; absent spawns the real CLI. */
@@ -400,14 +527,22 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     } catch (e) {
       errors.queue = e instanceof Error ? e.message : String(e);
     }
-    const { runs, broken } = listRuns(options.home);
+    const { runs, reviewRuns, broken } = listRuns(options.home);
     const runById = new Map(runs.map((r) => [r.todoId, r]));
+    // Only the newest attempt is shown; an older reviewer record is history, not current state.
+    const reviewRunById = new Map<number, RunState>();
+    for (const run of reviewRuns) {
+      const current = reviewRunById.get(run.todoId);
+      if (!current || (run.attempt ?? 0) > (current.attempt ?? 0)) reviewRunById.set(run.todoId, run);
+    }
     const settings: SettingsSnapshot = {
       maxParallel: queue?.maxParallel ?? 2,
       defaults: queue?.defaults ?? { agent: 'pi', model: null, effort: null },
+      timer: resolveTimer(queue?.timer),
       runner: 'pi',
       allowedRunners: ALLOWED_RUNNERS,
     };
+    const reg = loadRegistry(options.home);
     const todos: TodoView[] = (queue?.items ?? []).map((item) => {
       const run = runById.get(item.id) ?? null;
       const agent = item.worktreePath ? findAgent(agents, item.worktreePath) : undefined;
@@ -415,12 +550,14 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
       return {
         ...item,
         run,
+        reviewRun: reviewRunById.get(item.id) ?? null,
+        runner: resolveRunner(reg, item, queue ?? { defaults: undefined }),
+        reviewer: resolveReviewer(reg, item, queue ?? { defaults: undefined }),
         stale: run ? isStale(run, now()) : false,
         staleMinutes: last ? Math.round(minutesSince(last, now())) : null,
         agentState: agent?.state ?? null,
       };
     });
-    const reg = loadRegistry(options.home);
     return {
       generatedAt: new Date(now()).toISOString(),
       settings,
@@ -780,7 +917,40 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
 
     if ((req.method ?? 'GET') === 'GET' && url.pathname === '/api/state') {
       try {
-        sendJson(res, 200, snapshot());
+        const snap = snapshot();
+        const view = url.searchParams.get('view');
+        if (view === 'todos') {
+          sendJson(res, 200, { generatedAt: snap.generatedAt, todos: snap.todos.map(slimTodo) });
+        } else if (url.searchParams.has('fields')) {
+          const fields = parseFields(url.searchParams.get('fields'));
+          if (fields.length === 0) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'fields chọn không có trường nào đúng; xem allowed',
+              allowed: STATE_FIELDS,
+            });
+          } else {
+            sendJson(res, 200, pickStateFields(snap, fields));
+          }
+        } else {
+          sendJson(res, 200, snap);
+        }
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    const todoMarkdown = /^\/api\/todos\/(\d+)\.md$/.exec(url.pathname);
+    if ((req.method ?? 'GET') === 'GET' && todoMarkdown) {
+      try {
+        const id = Number(todoMarkdown[1]);
+        const todo = snapshot().todos.find((item) => item.id === id);
+        if (!todo) {
+          sendJson(res, 404, { ok: false, error: `todo #${id} not found` });
+          return;
+        }
+        sendText(res, 200, renderTodoMarkdown(todo), 'text/markdown; charset=utf-8');
       } catch (e) {
         sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
       }
@@ -831,6 +1001,30 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
       void readBody(req)
         .then((body) => route({ url, req, res, body }))
         .catch((e) => sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) }));
+      return;
+    }
+
+    // Page Markdown is a read of the same rows the page shows, filtered by the same URL params.
+    const pagePath = url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/todos';
+    const format = url.searchParams.get('format');
+    if ((req.method ?? 'GET') === 'GET' && pagePath && (format === 'md' || format === 'json')) {
+      try {
+        const snap = snapshot();
+        const query = readTodoQuery(url.searchParams);
+        if (format === 'json') {
+          sendJson(res, 200, {
+            generatedAt: snap.generatedAt,
+            todos: selectTodos(snap.todos, query).map(slimTodo),
+          });
+        } else {
+          const title = query.filter === 'all' && !query.project && !query.q
+            ? 'intec web — todos'
+            : `intec web — todos (${query.filter}${query.project ? ` · ${query.project}` : ''}${query.q ? ` · “${query.q}”` : ''})`;
+          sendText(res, 200, renderStateMarkdown(snap, { ...query, table: true, title }), 'text/markdown; charset=utf-8');
+        }
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
       return;
     }
 

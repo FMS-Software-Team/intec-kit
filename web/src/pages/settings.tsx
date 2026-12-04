@@ -10,6 +10,7 @@ import { Button } from '../components/ui/button';
 import { Combobox } from '../components/ui/combobox';
 import { Input } from '../components/ui/input';
 import { Segmented } from '../components/ui/segmented';
+import { Switch } from '../components/ui/switch';
 import { useToast } from '../components/ui/toast';
 import { SectionHead } from './overview';
 
@@ -22,22 +23,112 @@ const EFFORTS = [
 
 type Effort = (typeof EFFORTS)[number]['value'];
 
+/** Every value the form can put back, captured before a save so "Hoàn tác" is possible. */
+interface Draft {
+  maxParallel: string;
+  model: string | null;
+  effort: Effort;
+  notifyThread: string;
+  reviewEnabled: boolean;
+  reviewRounds: string;
+  reviewAgent: string;
+  reviewModel: string | null;
+  reviewEffort: Effort;
+  intervalSeconds: string;
+  runWindow: string;
+}
+
+function statusLine(dirty: boolean, saved: boolean): React.ReactNode {
+  if (dirty) return <span className="font-medium text-attention">Có thay đổi chưa lưu</span>;
+  if (saved) {
+    return (
+      <span className="flex items-center gap-1.5 font-medium text-accent">
+        <CheckCircle2 size={14} /> Đã lưu cài đặt
+      </span>
+    );
+  }
+  return <span className="text-ink-faint">Mọi thay đổi đã đồng bộ</span>;
+}
+
+const REVIEW_ROUNDS_MIN = 1;
+const REVIEW_ROUNDS_MAX = 10;
+const REVIEW_ROUNDS_DEFAULT = 4;
+
+/** Mirrors the bounds `src/todos.ts` enforces, so a typo is caught before the POST. */
+const TIMER_INTERVAL_MIN = 30;
+const TIMER_INTERVAL_MAX = 900;
+const TIMER_WINDOW_RE = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/;
+
 export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSaved: () => Promise<void> | void }) {
   const toast = useToast();
   const savedModel = snapshot.settings.defaults.model ?? null;
   const savedEffort = ((snapshot.settings.defaults.effort as Effort) ?? '');
+  const savedNotifyThread = snapshot.settings.defaults.notifyThread ?? '';
   const savedParallel = String(snapshot.settings.maxParallel);
+  const savedReview = snapshot.settings.defaults.review ?? {};
+  const savedReviewEnabled = savedReview.enabled === true;
+  const savedReviewRounds = String(savedReview.rounds ?? REVIEW_ROUNDS_DEFAULT);
+  const savedReviewAgent = savedReview.agent ?? '';
+  const savedReviewModel = savedReview.model ?? null;
+  const savedReviewEffort = ((savedReview.effort as Effort) ?? '');
+  const savedIntervalSeconds = String(snapshot.settings.timer?.intervalSeconds ?? 90);
+  const savedRunWindow = snapshot.settings.timer?.window ?? '';
 
   const [maxParallel, setMaxParallel] = useState(savedParallel);
   const [model, setModel] = useState<string | null>(savedModel);
   const [effort, setEffort] = useState<Effort>(savedEffort);
+  const [notifyThread, setNotifyThread] = useState(savedNotifyThread);
+  const [reviewEnabled, setReviewEnabled] = useState(savedReviewEnabled);
+  const [reviewRounds, setReviewRounds] = useState(savedReviewRounds);
+  const [reviewAgent, setReviewAgent] = useState(savedReviewAgent);
+  const [reviewModel, setReviewModel] = useState<string | null>(savedReviewModel);
+  const [reviewEffort, setReviewEffort] = useState<Effort>(savedReviewEffort);
+  const [intervalSeconds, setIntervalSeconds] = useState(savedIntervalSeconds);
+  const [runWindow, setRunWindow] = useState(savedRunWindow);
   const [catalogue, setCatalogue] = useState<ModelCache | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
+  // Values from just before the last save, so "Hoàn tác" can put them back.
+  const [undo, setUndo] = useState<Draft | null>(null);
 
-  const isDirty = model !== savedModel || effort !== savedEffort || maxParallel !== savedParallel;
+  const isDirty = model !== savedModel || effort !== savedEffort || maxParallel !== savedParallel
+    || notifyThread !== savedNotifyThread
+    || reviewEnabled !== savedReviewEnabled || reviewRounds !== savedReviewRounds
+    || reviewAgent !== savedReviewAgent || reviewModel !== savedReviewModel || reviewEffort !== savedReviewEffort
+    || intervalSeconds !== savedIntervalSeconds || runWindow !== savedRunWindow;
+
+  /** What the queue holds right now, so "Hoàn tác" restores the last saved values. */
+  function savedDraft(): Draft {
+    return {
+      maxParallel: savedParallel,
+      model: savedModel,
+      effort: savedEffort,
+      notifyThread: savedNotifyThread,
+      reviewEnabled: savedReviewEnabled,
+      reviewRounds: savedReviewRounds,
+      reviewAgent: savedReviewAgent,
+      reviewModel: savedReviewModel,
+      reviewEffort: savedReviewEffort,
+      intervalSeconds: savedIntervalSeconds,
+      runWindow: savedRunWindow,
+    };
+  }
+
+  function applyDraft(next: Draft): void {
+    setMaxParallel(next.maxParallel);
+    setModel(next.model);
+    setEffort(next.effort);
+    setNotifyThread(next.notifyThread);
+    setReviewEnabled(next.reviewEnabled);
+    setReviewRounds(next.reviewRounds);
+    setReviewAgent(next.reviewAgent);
+    setReviewModel(next.reviewModel);
+    setReviewEffort(next.reviewEffort);
+    setIntervalSeconds(next.intervalSeconds);
+    setRunWindow(next.runWindow);
+  }
 
   // Sync incoming SSE updates only when there are no unsaved edits in the form.
   useEffect(() => {
@@ -45,7 +136,18 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     setMaxParallel(savedParallel);
     setModel(savedModel);
     setEffort(savedEffort);
-  }, [isDirty, savedParallel, savedModel, savedEffort]);
+    setNotifyThread(savedNotifyThread);
+    setReviewEnabled(savedReviewEnabled);
+    setReviewRounds(savedReviewRounds);
+    setReviewAgent(savedReviewAgent);
+    setReviewModel(savedReviewModel);
+    setReviewEffort(savedReviewEffort);
+    setIntervalSeconds(savedIntervalSeconds);
+    setRunWindow(savedRunWindow);
+  }, [
+    isDirty, savedParallel, savedModel, savedEffort, savedNotifyThread, savedReviewEnabled, savedReviewRounds,
+    savedReviewAgent, savedReviewModel, savedReviewEffort, savedIntervalSeconds, savedRunWindow,
+  ]);
 
   useEffect(() => {
     let alive = true;
@@ -85,16 +187,44 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     setBusy(true);
     setError(null);
     setSavedNotice(false);
+    const previous = savedDraft();
     try {
       const parallel = Number(maxParallel);
       if (!Number.isInteger(parallel) || parallel < 1) {
         throw new Error('Số agent chạy song song phải là số nguyên dương');
       }
+      const rounds = Number(reviewRounds);
+      if (!Number.isInteger(rounds) || rounds < REVIEW_ROUNDS_MIN || rounds > REVIEW_ROUNDS_MAX) {
+        throw new Error(`Số vòng review phải là số nguyên ${REVIEW_ROUNDS_MIN}..${REVIEW_ROUNDS_MAX}`);
+      }
+      const interval = Number(intervalSeconds);
+      if (!Number.isInteger(interval) || interval < TIMER_INTERVAL_MIN || interval > TIMER_INTERVAL_MAX) {
+        throw new Error(`Nhịp dispatch phải là số nguyên ${TIMER_INTERVAL_MIN}..${TIMER_INTERVAL_MAX} giây`);
+      }
+      const window = runWindow.trim();
+      if (window && !TIMER_WINDOW_RE.test(window)) {
+        throw new Error('Khung giờ phải có dạng HH:MM-HH:MM (vd 08:00-18:00) hoặc để trống cho 24/7');
+      }
+      // Only a changed schedule is written: an untouched form must not create a `timer` block.
+      const timerChanged = intervalSeconds !== savedIntervalSeconds || runWindow !== savedRunWindow;
       await api.saveSettings({
         maxParallel: parallel,
-        defaults: { model: model ?? null, effort: effort === '' ? null : effort },
+        ...(timerChanged ? { timer: { intervalSeconds: interval, window: window || null } } : {}),
+        defaults: {
+          model: model ?? null,
+          effort: effort === '' ? null : effort,
+          notifyThread: notifyThread.trim() || null,
+          review: {
+            enabled: reviewEnabled,
+            rounds,
+            agent: reviewAgent.trim() || undefined,
+            model: reviewModel ?? null,
+            effort: reviewEffort === '' ? null : reviewEffort,
+          },
+        },
       });
       await onSaved();
+      setUndo(previous);
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2500);
       toast.push(
@@ -108,8 +238,8 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     } finally {
       setBusy(false);
     }
-  }, [effort, maxParallel, model, onSaved, toast]);
-
+  }, [effort, intervalSeconds, maxParallel, model, notifyThread, onSaved, reviewAgent, reviewEffort,
+    reviewEnabled, reviewModel, reviewRounds, runWindow, savedIntervalSeconds, savedRunWindow, toast]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's' && isDirty && !busy) {
@@ -125,6 +255,14 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     setMaxParallel(savedParallel);
     setModel(savedModel);
     setEffort(savedEffort);
+    setNotifyThread(savedNotifyThread);
+    setReviewEnabled(savedReviewEnabled);
+    setReviewRounds(savedReviewRounds);
+    setReviewAgent(savedReviewAgent);
+    setReviewModel(savedReviewModel);
+    setReviewEffort(savedReviewEffort);
+    setIntervalSeconds(savedIntervalSeconds);
+    setRunWindow(savedRunWindow);
     setError(null);
   }
 
@@ -233,6 +371,83 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
             </p>
           </div>
 
+          <div className="space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-ink">Review sau khi worker xong</span>
+              <Switch
+                id="review-enabled"
+                label="Review sau khi worker xong"
+                checked={reviewEnabled}
+                onChange={setReviewEnabled}
+              />
+            </div>
+            <p className="text-[11px] text-ink-faint">
+              {reviewEnabled
+                ? 'Đang bật: mỗi todo xong được reviewer thứ hai trong cùng worktree đọc lại diff và trao đổi mail với worker tới khi cả hai chốt.'
+                : 'Đang tắt: todo xong sẽ vào thẳng danh sách chờ duyệt, không có vòng review thứ hai.'}{' '}
+              Xem kết quả ở drawer của todo hoặc <code className="font-mono">intec todo show &lt;id&gt;</code>.
+            </p>
+
+            <div>
+              <label htmlFor="review-rounds" className="mb-1.5 block text-xs font-medium text-ink">
+                Số vòng tối đa
+              </label>
+              <Input
+                id="review-rounds"
+                type="number"
+                min={REVIEW_ROUNDS_MIN}
+                max={REVIEW_ROUNDS_MAX}
+                value={reviewRounds}
+                onChange={(event) => setReviewRounds(event.target.value)}
+                className="w-20 text-center font-mono num"
+              />
+              <p className="mt-1.5 text-[11px] text-ink-faint">
+                {REVIEW_ROUNDS_MIN}–{REVIEW_ROUNDS_MAX}; chạm trần thì review dừng ở <code className="font-mono">blocked</code> để người xem.
+              </p>
+            </div>
+
+            <div>
+              <label htmlFor="review-agent" className="mb-1.5 block text-xs font-medium text-ink">
+                Agent review
+              </label>
+              <Input
+                id="review-agent"
+                value={reviewAgent}
+                onChange={(event) => setReviewAgent(event.target.value)}
+                placeholder="pi (mặc định theo agent của todo)"
+                className="font-mono"
+              />
+            </div>
+
+            <div>
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="review-model-combobox" className="text-xs font-medium text-ink">
+                  Model review
+                </label>
+                <span className="text-[11px] text-ink-faint">Trống: dùng model của todo</span>
+              </div>
+              <Combobox
+                id="review-model-combobox"
+                value={reviewModel}
+                options={options}
+                onChange={setReviewModel}
+                loading={loadingModels}
+                placeholder="Chọn model cho reviewer"
+                clearLabel="Dùng model của todo"
+              />
+            </div>
+
+            <div>
+              <span className="mb-1.5 block text-xs font-medium text-ink">Effort review</span>
+              <Segmented
+                ariaLabel="Mức suy luận của reviewer"
+                value={reviewEffort}
+                options={EFFORTS.map((option) => ({ value: option.value, label: option.label }))}
+                onChange={setReviewEffort}
+              />
+            </div>
+          </div>
+
           <div>
             <label htmlFor="max-parallel" className="mb-1.5 block text-xs font-medium text-ink">
               Số agent chạy song song
@@ -269,6 +484,50 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
             </p>
           </div>
 
+          <div className="space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
+            <div>
+              <span className="block text-xs font-medium text-ink">Lịch chạy</span>
+              <p className="mt-1 text-[11px] text-ink-faint">
+                Nhịp và khung giờ <code className="font-mono">intec web</code> giao việc cho agent. Giá trị đọc lại mỗi lượt, nên đổi xong không cần restart service.
+              </p>
+            </div>
+
+            <div>
+              <label htmlFor="timer-interval" className="mb-1.5 block text-xs font-medium text-ink">
+                Nhịp dispatch (giây)
+              </label>
+              <Input
+                id="timer-interval"
+                type="number"
+                min={TIMER_INTERVAL_MIN}
+                max={TIMER_INTERVAL_MAX}
+                value={intervalSeconds}
+                onChange={(event) => setIntervalSeconds(event.target.value)}
+                className="w-24 text-center font-mono num"
+              />
+              <p className="mt-1.5 text-[11px] text-ink-faint">
+                {TIMER_INTERVAL_MIN}–{TIMER_INTERVAL_MAX} giây; mặc định 90.
+              </p>
+            </div>
+
+            <div>
+              <label htmlFor="timer-window" className="mb-1.5 block text-xs font-medium text-ink">
+                Khung giờ
+              </label>
+              <Input
+                id="timer-window"
+                value={runWindow}
+                onChange={(event) => setRunWindow(event.target.value)}
+                placeholder="08:00-18:00"
+                className="w-40 font-mono"
+              />
+              <p className="mt-1.5 text-[11px] text-ink-faint">
+                Giờ máy, dạng <code className="font-mono">HH:MM-HH:MM</code>; qua đêm được (<code className="font-mono">22:00-06:00</code>).
+                Để trống = chạy 24/7. Ngoài khung, todo chỉ chờ lâu hơn chứ không mất việc.
+              </p>
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-sunken px-3 py-2.5">
             <div>
               <span className="block text-[11px] uppercase tracking-wider text-ink-faint">Runner được phép</span>
@@ -279,17 +538,27 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
             <Badge tone="accent">{snapshot.settings.runner}</Badge>
           </div>
 
+          <div>
+            <label htmlFor="notify-thread" className="mb-1.5 block text-xs font-medium text-ink">
+              Thread openmausbot mặc định
+            </label>
+            <Input
+              id="notify-thread"
+              value={notifyThread}
+              onChange={(event) => setNotifyThread(event.target.value)}
+              placeholder="Để trống nếu không báo về chat"
+              className="font-mono"
+            />
+            <p className="mt-1.5 text-[11px] text-ink-faint">
+              Todo tạo bằng <code className="font-mono">intec todo add</code> mà không truyền{' '}
+              <code className="font-mono">--notify-thread</code> sẽ báo về thread này khi xong, lỗi hoặc cần bạn trả lời.
+              Để trống thì không báo.
+            </p>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
             <div className="flex items-center gap-2 text-xs">
-              {isDirty ? (
-                <span className="font-medium text-attention">Có thay đổi chưa lưu</span>
-              ) : savedNotice ? (
-                <span className="flex items-center gap-1.5 font-medium text-accent">
-                  <CheckCircle2 size={14} /> Đã lưu cài đặt
-                </span>
-              ) : (
-                <span className="text-ink-faint">Mọi thay đổi đã đồng bộ</span>
-              )}
+              {statusLine(isDirty, savedNotice)}
               {error ? <span className="text-danger">{error}</span> : null}
             </div>
 
@@ -297,6 +566,20 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
               {isDirty ? (
                 <Button variant="ghost" size="sm" disabled={busy} onClick={resetDraft}>
                   <RotateCcw size={13} /> Khôi phục
+                </Button>
+              ) : null}
+              {!isDirty && undo ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  title="Đặt lại các giá trị trước lần lưu vừa rồi"
+                  onClick={() => {
+                    applyDraft(undo);
+                    setUndo(null);
+                  }}
+                >
+                  <RotateCcw size={13} /> Hoàn tác
                 </Button>
               ) : null}
               <Button variant="primary" size="md" disabled={busy} onClick={() => void save()}>

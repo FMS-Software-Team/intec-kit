@@ -51,6 +51,7 @@ export function Dialog({ open, onClose, title, description, children, side = 'ce
   return (
     <dialog
       ref={ref}
+      aria-modal="true"
       aria-labelledby={titleId}
       aria-describedby={description ? descId : undefined}
       tabIndex={-1}
