@@ -11,7 +11,7 @@ const VALUE_FLAGS: Record<string, true> = {
   'brief-file': true, project: true, model: true, effort: true, name: true, after: true, port: true,
   host: true, lines: true, timeout: true, interval: true, 'text-file': true, 'notify-thread': true,
   'review-rounds': true, 'review-agent': true, 'review-model': true, 'review-effort': true, 'review-timeout': true, thread: true,
-  window: true,
+  window: true, attempt: true,
 };
 
 function pushRepeated(into: Record<string, string[]>, key: string, value: string): void {

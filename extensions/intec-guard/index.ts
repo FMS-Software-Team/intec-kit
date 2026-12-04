@@ -26,11 +26,17 @@ export interface WorkspaceRoots {
 export interface GuardRun {
   version?: number;
   todoId: number;
+  /** `reviewer` records live in their own file and never merge with the worker's. */
+  role?: 'worker' | 'reviewer';
+  attempt?: number | null;
   phase?: string;
   model?: string | null;
   effort?: string | null;
   configuredModel?: string | null;
   configuredEffort?: string | null;
+  sessionId?: string | null;
+  nonce?: string | null;
+  terminalHandle?: string | null;
   workspace?: WorkspaceRoots;
   report?: { status?: string } | null;
   reportMissing?: boolean;
@@ -41,6 +47,8 @@ export interface GuardRun {
 
 export const MAX_REMINDERS = 2;
 export const NEGATIVE_CACHE_MS = 5000;
+/** How long a "no reviewer marker yet" answer is trusted before the branch is read again. */
+export const MARKER_REREAD_MS = 2000;
 /** Tools whose `path`-like argument must stay inside the worktree. */
 export const PATH_TOOLS: Record<string, string> = {
   write: 'path',
@@ -161,28 +169,115 @@ export function checkBash(workspace: WorkspaceRoots | undefined, command: string
   return { allowed: violations.length === 0, violations };
 }
 
-/** The runs file whose workspace contains `cwd`, so the guard only acts inside its todo. */
-export function loadRunForCwd(home: string, cwd: string): { file: string; run: GuardRun } | null {
+/** One parsed record from `runs/`, with the file it came from. */
+export interface RunCandidate {
+  file: string;
+  run: GuardRun;
+}
+
+/** How the caller says which session it is; without it, only one unambiguous record is used. */
+export interface RunHint {
+  sessionId?: string | null;
+  role?: 'worker' | 'reviewer' | null;
+  todoId?: number | null;
+  attempt?: number | null;
+}
+
+/** Every readable record under `runs/`, sorted by file name so two runs never depend on order. */
+export function readRuns(home: string): RunCandidate[] {
   const dir = runsDir(home);
-  if (!fs.existsSync(dir)) return null;
-  const here = realPath(cwd);
-  let best: { file: string; run: GuardRun; depth: number } | null = null;
-  for (const name of fs.readdirSync(dir)) {
+  if (!fs.existsSync(dir)) return [];
+  const out: RunCandidate[] = [];
+  for (const name of fs.readdirSync(dir).sort()) {
     if (!name.endsWith('.json')) continue;
     const file = path.join(dir, name);
-    let run: GuardRun;
     try {
-      run = JSON.parse(fs.readFileSync(file, 'utf-8')) as GuardRun;
+      const run = JSON.parse(fs.readFileSync(file, 'utf-8')) as GuardRun;
+      if (!run || typeof run.todoId !== 'number' || !run.workspace) continue;
+      out.push({ file, run });
     } catch {
-      continue;
-    }
-    if (!run || typeof run.todoId !== 'number' || !run.workspace) continue;
-    for (const root of allowedRoots(run.workspace)) {
-      if (!isInside(root, here)) continue;
-      if (!best || root.length > best.depth) best = { file, run, depth: root.length };
+      // A half-written record is skipped; the status extension rewrites it on the next tick.
     }
   }
-  return best ? { file: best.file, run: best.run } : null;
+  return out;
+}
+
+/**
+ * The record that owns this session, never guessed from `readdir` order:
+ * an exact session id wins, then the role the prompt marker named, then the single unbound
+ * reviewer claim, then the single worker. Two candidates of the same kind are ambiguous and the
+ * guard stays inert instead of picking one. `null` also covers "no record at all".
+ */
+export function loadRunForCwd(home: string, cwd: string, hint: RunHint = {}): RunCandidate | null {
+  const here = realPath(cwd);
+  const candidates = readRuns(home).filter(({ run }) =>
+    allowedRoots(run.workspace).some((root) => isInside(root, here)));
+  if (candidates.length === 0) return null;
+
+  const matchedSession = hint.sessionId
+    ? candidates.filter(({ run }) => run.sessionId === hint.sessionId)
+    : [];
+  if (matchedSession.length === 1) return matchedSession[0];
+  if (matchedSession.length > 1) return null;
+
+  const byTodo = hint.todoId === undefined || hint.todoId === null
+    ? candidates
+    : candidates.filter(({ run }) => run.todoId === hint.todoId);
+
+  if (hint.role === 'reviewer') {
+    const reviewers = byTodo.filter(({ run }) => run.role === 'reviewer');
+    const exactAttempt = hint.attempt === undefined || hint.attempt === null
+      ? reviewers
+      : reviewers.filter(({ run }) => run.attempt === hint.attempt);
+    const pool = exactAttempt.length ? exactAttempt : reviewers;
+    return pool.length === 1 ? pool[0] : null;
+  }
+
+  if (hint.role === 'worker') {
+    const workers = byTodo.filter(({ run }) => run.role !== 'reviewer');
+    return workers.length === 1 ? workers[0] : null;
+  }
+
+  // An unknown session beside a reviewer record cannot be trusted as the worker: the reviewer's
+  // marker may not have reached the branch yet, so falling back would enforce the worker model.
+  if (hint.sessionId && byTodo.some(({ run }) => run.role === 'reviewer')) return null;
+  // No reviewer in this workspace: a single worker record is unambiguous (legacy behaviour).
+  const workers = byTodo.filter(({ run }) => run.role !== 'reviewer');
+  return workers.length === 1 ? workers[0] : null;
+}
+
+/** True when some runs record claims this cwd, so a miss means "unknown role", not "outside a todo". */
+export function cwdBelongsToARun(home: string, cwd: string): boolean {
+  const here = realPath(cwd);
+  return readRuns(home).some(({ run }) =>
+    allowedRoots(run.workspace).some((root) => isInside(root, here)));
+}
+
+/** `[intec role=reviewer todo=<id> attempt=<n>]` in the prompt is the reviewer's own declaration. */
+export function reviewerMarker(text: string): { todoId: number; attempt: number | null } | null {
+  const match = /\[intec role=reviewer todo=(\d+)(?: attempt=(\d+))?\]/.exec(text);
+  if (!match) return null;
+  const attempt = match[2] === undefined ? null : Number(match[2]);
+  return { todoId: Number(match[1]), attempt: Number.isInteger(attempt) ? attempt : null };
+}
+
+/** Commands a read-only reviewer may not run, whatever their arguments look like. */
+const READONLY_BASH_DENY: readonly RegExp[] = [
+  /(^|[\s;&|(])(?:git\s+(?:commit|push|checkout|switch|reset|merge|rebase|stash|clean|apply|am|cherry-pick|tag|remote))\b/,
+  /(^|[\s;&|(])(?:rm|rmdir|unlink|mv|cp|tee|touch|mkdir|ln|chmod|chown|truncate|dd|install)\b/,
+  /(^|[\s;&|(])(?:sed\s+-i|perl\s+-i)/,
+  /(^|[\s;&|(])(?:npm|pnpm|yarn|bun)\s+(?:i|install|add|remove|ci|exec)\b/,
+  /(^|[\s;&|(])(?:pip|pip3|uv|poetry)\s+(?:install|add|sync)\b/,
+  /(^|[\s;&|(])(?:>|>>)\s*[^&\s]/, // any shell redirection, including `2>file`
+];
+
+/** The reason a reviewer may not run this command, or null when it only reads. */
+export function readonlyBashViolation(command: string): string | null {
+  for (const pattern of READONLY_BASH_DENY) {
+    const match = pattern.exec(command);
+    if (match) return `reviewer is read-only: "${match[0].trim()}" writes or mutates state`;
+  }
+  return null;
 }
 
 /** Applies a patch to the runs file atomically, preserving every other field. */
@@ -243,6 +338,28 @@ export function activeModelLabel(model: unknown): string | null {
   return typeof provider === 'string' && typeof id === 'string' && provider && id ? `${provider}/${id}` : null;
 }
 
+/** A blank string is "unset", not an expected value; the record may carry either shape. */
+function nonEmpty(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+/** The model this record is meant to run: the configured one, else the last actual one. */
+export function expectedModelOf(run: GuardRun): string | null {
+  // An explicit `configuredModel: null` means "nothing configured" and must block; only a record
+  // that predates the field falls back to the model it actually ran with.
+  if (run.configuredModel !== undefined) return nonEmpty(run.configuredModel);
+  return nonEmpty(run.model);
+}
+
+/** The effort this record is meant to run; empty means "whatever pi has". */
+export function expectedEffortOf(run: GuardRun): string | null {
+  if (run.configuredEffort !== undefined) return nonEmpty(run.configuredEffort);
+  return nonEmpty(run.effort);
+}
+
+/** A model refresh can hang on a slow provider; the guard must never wait on it forever. */
+export const MODEL_REFRESH_TIMEOUT_MS = 5000;
+
 export interface ModelEnforceResult {
   ok: boolean;
   actual: string | null;
@@ -278,7 +395,10 @@ export async function enforceModel(
     };
     let candidate = findModel();
     if (!candidate && typeof ctx.modelRegistry.awaitBackgroundRefresh === 'function') {
-      await ctx.modelRegistry.awaitBackgroundRefresh();
+      await Promise.race([
+        Promise.resolve(ctx.modelRegistry.awaitBackgroundRefresh()).catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, MODEL_REFRESH_TIMEOUT_MS)),
+      ]);
       candidate = findModel();
     }
     if (!candidate) {
@@ -320,22 +440,115 @@ export async function enforceModel(
 
 export default function intecGuard(pi: PiLike): void {
   let home = stateHome();
-  let cached: { file: string; run: GuardRun } | null = null;
+  let cached: RunCandidate | null = null;
   let negativeUntil = 0;
+  let negativeMtime = -1;
   let reminders = 0;
   let modelBlockReason: string | null = null;
+  // The reviewer's own prompt names its todo and attempt; reading it beats guessing from records.
+  let marker: { todoId: number; attempt: number | null } | null = null;
+  let markerSession: string | null | undefined;
+  let markerReadAt = 0;
+  let unknownRoleLogged: string | null = null;
 
-  function current(cwd: string, fresh = false): { file: string; run: GuardRun } | null {
-    const now = Date.now();
-    if (cached && fs.existsSync(cached.file)) {
-      cached = { file: cached.file, run: JSON.parse(fs.readFileSync(cached.file, 'utf-8')) as GuardRun };
-      return cached;
+  function sessionIdOf(ctx: any): string | null {
+    const id = typeof ctx?.sessionManager?.getSessionId === 'function' ? ctx.sessionManager.getSessionId() : null;
+    return typeof id === 'string' && id ? id : null;
+  }
+
+  function roleMarker(ctx: any, fresh = false): { todoId: number; attempt: number | null } | null {
+    const sessionId = sessionIdOf(ctx);
+    if (markerSession !== sessionId) {
+      markerSession = sessionId;
+      marker = null;
+      markerReadAt = 0;
     }
-    if (!fresh && now < negativeUntil) return null;
-    if (fresh) negativeUntil = 0;
-    home = stateHome();
-    cached = loadRunForCwd(home, cwd);
-    if (!cached) negativeUntil = now + NEGATIVE_CACHE_MS;
+    // A found marker never disappears; a miss is not final, because the prompt that carries it
+    // may arrive after `session_start`. Re-read at most once per turn or every couple of seconds.
+    if (marker) return marker;
+    const nowMs = Date.now();
+    if (!fresh && nowMs - markerReadAt < MARKER_REREAD_MS) return marker;
+    markerReadAt = nowMs;
+    marker = null;
+    try {
+      const entries = typeof ctx?.sessionManager?.getBranch === 'function' ? ctx.sessionManager.getBranch() : null;
+      if (Array.isArray(entries)) {
+        for (const entry of entries) {
+          const found = reviewerMarker(JSON.stringify(entry));
+          if (found) {
+            marker = found;
+            break;
+          }
+        }
+      }
+    } catch {
+      marker = null;
+    }
+    return marker;
+  }
+
+  function runsMtime(dir: string): number {
+    try {
+      return fs.statSync(dir).mtimeMs;
+    } catch {
+      return -1;
+    }
+  }
+
+  /**
+   * The record this session works for, or null. A null answer is cached for a few seconds, but a
+   * change to `runs/` (a record that appeared after `session_start`) forces a fresh scan.
+   */
+  function current(cwd: string, fresh = false, ctx?: any): RunCandidate | null {
+    const activeHome = stateHome();
+    if (activeHome !== home) {
+      // Another INTEC_HOME must never inherit this home's cache or negative window.
+      home = activeHome;
+      cached = null;
+      negativeUntil = 0;
+      negativeMtime = -1;
+      markerSession = undefined;
+      marker = null;
+      markerReadAt = 0;
+      unknownRoleLogged = null;
+    }
+    const sessionId = ctx ? sessionIdOf(ctx) : null;
+    if (cached && fs.existsSync(cached.file)) {
+      const reread = JSON.parse(fs.readFileSync(cached.file, 'utf-8')) as GuardRun;
+      // A cached record bound to another session was a guess made before the role was known.
+      if (!sessionId || !reread.sessionId || reread.sessionId === sessionId) {
+        cached = { file: cached.file, run: reread };
+        return cached;
+      }
+      cached = null;
+    }
+    const now = Date.now();
+    const dir = runsDir(home);
+    const mtime = runsMtime(dir);
+    if (!fresh && now < negativeUntil && mtime === negativeMtime) return null;
+    const markerFor = ctx ? roleMarker(ctx, fresh) : null;
+    cached = loadRunForCwd(home, cwd, {
+      sessionId,
+      role: markerFor ? 'reviewer' : null,
+      todoId: markerFor?.todoId ?? null,
+      attempt: markerFor?.attempt ?? null,
+    });
+    if (!cached) {
+      negativeUntil = now + NEGATIVE_CACHE_MS;
+      negativeMtime = mtime;
+      // Say it once per session: a record exists here, but this session cannot be matched to it.
+      if (ctx && unknownRoleLogged !== sessionId && cwdBelongsToARun(home, cwd)) {
+        unknownRoleLogged = sessionId;
+        process.stderr.write(`intec-guard: session ${sessionId ?? '(no id)'} không khớp record nào trong ${dir} — no-op\n`);
+      }
+      return null;
+    }
+    negativeUntil = 0;
+    // Bind the session id once, so a later tick identifies this role even without the marker.
+    if (sessionId && !cached.run.sessionId) {
+      const patched = patchRun(cached.file, { sessionId });
+      if (patched) cached = { file: cached.file, run: patched };
+    }
     return cached;
   }
 
@@ -346,22 +559,21 @@ export default function intecGuard(pi: PiLike): void {
 
   async function verifyModel(ctx: any): Promise<void> {
     const cwd = String(ctx?.cwd ?? process.cwd());
-    const found = current(cwd, true);
+    const found = current(cwd, true, ctx);
     if (!found) {
       modelBlockReason = null;
       return;
     }
-    const expectedModel = found.run.configuredModel !== undefined ? found.run.configuredModel : (found.run.model ?? null);
-    const expectedEffort = found.run.configuredEffort !== undefined ? found.run.configuredEffort : (found.run.effort ?? null);
-    const verdict = await enforceModel(pi, ctx, expectedModel, expectedEffort);
-    if (!verdict.ok) {
+    const verdict = await enforceModel(pi, ctx, expectedModelOf(found.run), expectedEffortOf(found.run));
+    if (verdict.ok === false) {
       const reason = verdict.reason ?? 'model enforcement failed';
       modelBlockReason = reason;
       addViolation(found.file, { tool: 'model-guard', path: cwd, reason });
-      patchRun(found.file, { phase: 'failed' });
-    } else {
-      modelBlockReason = null;
+      // A reviewer never owns the worker's phase; it only records the violation in its own file.
+      if (found.run.role !== 'reviewer') patchRun(found.file, { phase: 'failed' });
+      return;
     }
+    modelBlockReason = null;
   }
 
   pi.on('session_start', async (_event: any, ctx: any) => {
@@ -374,10 +586,11 @@ export default function intecGuard(pi: PiLike): void {
 
   pi.on('tool_call', (event: any, ctx: any) => {
     const cwd = String(ctx?.cwd ?? process.cwd());
-    const found = current(cwd);
+    const found = current(cwd, false, ctx);
     if (!found) return;
     const name = String(event?.toolName ?? '');
-    const expectedModel = found.run.configuredModel !== undefined ? found.run.configuredModel : (found.run.model ?? null);
+    const reviewer = found.run.role === 'reviewer';
+    const expectedModel = expectedModelOf(found.run);
     const actualModel = activeModelLabel(ctx?.model);
     if (name !== 'intec_report') {
       if (!expectedModel) {
@@ -396,6 +609,20 @@ export default function intecGuard(pi: PiLike): void {
       }
     }
     const key = PATH_TOOLS[name];
+    if (reviewer) {
+      // The reviewer shares the worktree but may only read: every write tool is refused.
+      if (key) {
+        const raw = event?.input?.[key] ?? event?.input?.file_path ?? event?.input?.filePath;
+        return block(name, found.file, 'reviewer is read-only and may not modify files', String(raw ?? cwd));
+      }
+      if (name === 'bash') {
+        const command = event?.input?.command;
+        if (typeof command !== 'string') return;
+        const why = readonlyBashViolation(command);
+        if (why) return block('bash', found.file, why, cwd);
+      }
+      return;
+    }
     if (key) {
       const input = event?.input ?? {};
       const raw = input[key] ?? input.file_path ?? input.filePath;
@@ -419,8 +646,10 @@ export default function intecGuard(pi: PiLike): void {
   });
 
   pi.on('agent_before_settle', (event: any, ctx: any) => {
-    const found = current(String(ctx?.cwd ?? process.cwd()));
+    const found = current(String(ctx?.cwd ?? process.cwd()), false, ctx);
     if (!found) return;
+    // A reviewer answers with mail, not with intec_report, and never touches the worker's phase.
+    if (found.run.role === 'reviewer') return;
     if (found.run.report || found.run.reportMissing) return;
     if (reminders >= MAX_REMINDERS) {
       patchRun(found.file, { reportMissing: true, phase: 'unreported' });
@@ -447,7 +676,7 @@ export default function intecGuard(pi: PiLike): void {
     description: 'Report the end-of-run result of this intec todo: done|failed, a summary, and doneMeans [{ item, ok }].',
     parameters: reportSchema(),
     async execute(_id: string, params: any, _signal: unknown, _onUpdate: unknown, ctx: any) {
-      const found = current(String(ctx?.cwd ?? process.cwd()));
+      const found = current(String(ctx?.cwd ?? process.cwd()), false, ctx);
       if (!found) {
         return {
           content: [{ type: 'text', text: 'no running intec todo matches this workspace; the report was not published' }],

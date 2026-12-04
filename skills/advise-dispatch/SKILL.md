@@ -2,9 +2,9 @@
 name: advise-dispatch
 description: "Biến một ý tưởng/yêu cầu thô thành ticket đã chốt rồi xếp brief vào hàng đợi todo per-máy để agent worker nhận qua Orca khi còn slot: chạy quy trình ak-advise (scout, phỏng vấn từng câu, chốt reframing + preview), sinh handoff brief, khai báo phụ thuộc giữa các todo; cờ --now giao ngay, không chờ kết quả. Dùng khi người dùng gõ /advise-dispatch, hoặc nói 'chốt yêu cầu rồi giao cho worker', 'advise dispatch'. Không tự implement code."
 user-invocable: true
-argument-hint: "<yêu cầu | URL> [--project <name[,name]>] [--agent <id>] [--model <provider/id>] [--effort <level>] [--name <tên-worktree>] [--now]"
+argument-hint: "<yêu cầu | URL> [--project <name[,name]>] [--agent <id>] [--name <tên-worktree>] [--now]"
 metadata:
-  version: "1.2.0"
+  version: "1.3.0"
 ---
 
 # Advise Dispatch
@@ -18,14 +18,24 @@ Chốt yêu cầu với người dùng tới khi rõ ràng, rồi bàn giao tr�
 | `<yêu cầu \| URL>` | bắt buộc | Ý tưởng, mô tả lỗi, ticket Jira/GitLab hoặc URL |
 | `--project` | suy từ yêu cầu | Alias dự án trong registry, nhiều alias cách bằng dấu phẩy; alias đầu là repo chính |
 | `--agent` | `defaults.agent` trong `~/.config/intec/todos.yaml` (chỉ `pi`) | Runner; không truyền thì lấy mặc định đã đặt ở `intec web` → Cài đặt |
-| `--model` | `defaults.model` trong `todos.yaml` | Model của agent (Pi dùng dạng `provider/id`); **bắt buộc** phải có ở `--model` hoặc `defaults.model`, chưa cấu hình thì queue không cho chạy |
-| `--effort` | `defaults.effort` trong `todos.yaml` | Mức suy luận; Pi map sang `--thinking` |
+| `--model` / `--effort` | — | **Không còn dùng được ở `intec todo add`** (lệnh từ chối và exit ≠ 0). Model/effort của worker khai trong `runner:` của dự án ở `~/.config/intec/projects.yaml`, hoặc `defaults` cấp máy; reviewer khai trong `review:` |
 | `--name` | slug kebab-case suy từ yêu cầu | Tên worktree và nhánh |
 | `--now` | tắt | Giao ngay mục vừa thêm, bỏ qua giới hạn slot (`intec todo add --now`) |
 
-Người dùng không truyền gì thì dùng mặc định, không hỏi lại. Mặc định model/effort/agent nằm trong
-khối `defaults` của `~/.config/intec/todos.yaml` và được sửa ở `intec web` → Cài đặt; `intec todo add`
-tự áp dụng chúng khi brief không truyền cờ, nên **không** truyền cờ chỉ để lặp lại mặc định.
+Người dùng không truyền gì thì dùng mặc định, không hỏi lại. Model/effort **không** còn là cờ của
+`intec todo add`: mỗi lần giao việc, queue đọc lại `~/.config/intec/projects.yaml` (khối `runner:` cho
+worker, `review:` cho reviewer) rồi mới tới khối `defaults` của `~/.config/intec/todos.yaml` (sửa ở
+`intec web` → Cài đặt). Vì vậy đổi model của một dự án chỉ cần sửa registry, không phải tạo lại todo.
+
+```yaml
+# ~/.config/intec/projects.yaml
+sessions:
+  - name: fms-be
+    cwd: ~/tuan-vu/FMS.Application
+    role: dev
+    runner: { agent: pi, model: litellm/opencode_go/deepseek-v4.1-flash, effort: high }
+    review: { agent: pi, model: devin/swe-2.1, effort: medium }   # tuỳ chọn
+```
 
 ## Quy trình
 
@@ -78,7 +88,8 @@ Stop and ask only if: ...
 1. Xác định executable Orca: dùng `$ORCA_CLI_COMMAND` nếu có; không thì `orca-ide` trên Linux ngoài terminal Orca. Không bao giờ chạy `orca` trần ngoài terminal Orca (đó là trình đọc màn hình GNOME). Kiểm tra agent có trong `ORCA agent installed --json`; model không chắc đúng id thì tra `pi --list-models` và chọn id khớp nhất, mơ hồ thì hỏi một câu. Đây chỉ là kiểm tra sớm: bước giao thật do queue làm sau.
 2. **Phụ thuộc**: chạy `intec todo list --json` (không có file thì queue rỗng). Nếu có todo cùng dự án ở state `ready`, `running` hoặc `done`, hỏi đúng một câu: "Có cần chờ todo nào không?" kèm danh sách `#id — name (state)`. Người dùng chọn thì điền `--after <id[,id]>`; không chọn thì bỏ trống.
 3. Ghi brief đã chốt (file trong `plans/reports/`, thường chưa commit nên dùng **đường dẫn tuyệt đối**) vào queue:
-   `intec todo add --brief-file <đường dẫn brief> --project <a[,b]> [--agent <id>] [--model <provider/id>] [--effort <level>] [--name <tên>] [--after 1,2] [--notify-thread "$OMB_THREAD_ID"]`
+   `intec todo add --brief-file <đường dẫn brief> --project <a[,b]> [--agent <id>] [--name <tên>] [--after 1,2] [--notify-thread "$OMB_THREAD_ID"] [--review]`
+   Không truyền `--model`, `--effort`, `--review-model`, `--review-effort`: `intec todo add` từ chối bốn cờ này. Muốn đổi model thì sửa `runner:`/`review:` trong `projects.yaml` rồi báo người dùng. Dự án chưa khai `runner.model` và `defaults.model` cũng trống thì todo sẽ `failed` với lỗi nêu tên dự án và khoá thiếu — báo người dùng cấu hình trước khi xếp việc.
    Không có `intec` trên PATH thì `node <intec-kit>/dist/cli.js todo add ...`. Alias đầu trong `--project` là repo chính (có agent); các alias sau là repo phụ, queue tạo worktree riêng cho chúng và nối đường dẫn vào prompt của agent.
    - Chạy trong bot openmausbot (biến `OMB_THREAD_ID` không rỗng) thì **luôn** thêm `--notify-thread "$OMB_THREAD_ID"`: queue tự gửi một tin gộp về thread đó khi todo xong, hỏng hoặc cần người trả lời. Vì vậy bot **không** tự gọi `intec todo wait` hay `intec todo list` để theo dõi — chỉ chờ tin báo.
 4. **Giao ngay** khi người dùng yêu cầu: thêm `--now` vào đúng lệnh trên. Nó thêm todo rồi giao ngay mục đó, bỏ qua giới hạn slot, dùng chung một đường giao với queue — skill không tự gọi `worktree create` nữa.
@@ -87,7 +98,7 @@ Stop and ask only if: ...
 
 ## Báo cáo cuối
 
-Bảng ngắn gồm: alias dự án (nếu có), id todo + state, tên worktree, agent + model + effort, `--after` nếu có, đường dẫn file brief. Kèm một dòng slot: lấy từ `intec todo list` (dòng `slots x/y`) hoặc `intec todo list --json`.
+Bảng ngắn gồm: alias dự án (nếu có), id todo + state, tên worktree, **model/effort hiệu lực** (đọc từ `intec todo show <id>` hoặc `intec todo list --json` với khối `runner`/`reviewer`), `--after` nếu có, đường dẫn file brief. Kèm câu nhắc: model/effort giờ khai trong `projects.yaml`, không truyền cờ khi thêm todo. Kèm một dòng slot: lấy từ `intec todo list` (dòng `slots x/y`) hoặc `intec todo list --json`.
 
 Nhắc người dùng: `intec todo run` giao ngay khi muốn không chờ lượt 90 giây; `intec todo approve <id>` sau khi review và merge để mở khoá các todo phụ thuộc; `intec setup` nếu máy chưa có web service (service chạy chu kỳ 90 giây, không còn timer systemd riêng); xem tiến độ bằng `intec todo list` hoặc `ORCA agent list --json`; agent hỏi lại thì xem bằng `intec todo ask` và trả lời bằng `intec todo reply <id> "<câu trả lời>"` (skill `todo-inbox` hướng dẫn trọn quy trình); xoá worktree khi xong.
 

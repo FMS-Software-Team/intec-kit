@@ -78,7 +78,7 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 
 ## Flags
 
-`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove) · `--cwd <path>` / `--role <role>` (project add) · `--json` (project list/resolve, todo list) · `--brief-file <f>|-` / `--project a,b` / `--model <id>` / `--effort <level>` / `--name <name>` / `--after 1,2` / `--now` (todo add) · `--all` (todo list kèm `approved`/`cancelled`) · `--thread <id>` (todo notify-test) · `--timeout <s>` / `--interval <s>` / `--ignore-input` / `--json` (todo wait) · `--interval <30-900>` / `--window <HH:MM-HH:MM>\|off` (todo timer set) · `--json` (todo ask) · `--text-file <f>|-` (todo reply, todo send) · `--verify` (todo add) · `--dry-run` (todo verify) · `--apply` (todo stack reap) · `--review` / `--review-rounds <1-10>` / `--review-agent <id>` / `--review-model <id>` / `--review-effort <level>` / `--review-timeout <s>` (todo add, todo review) · `--yes` / `--reconfigure` / `--project <name>=<path>` / `--password-stdin` / `--model` / `--effort` (setup) · `--port <n>` (web, mặc định 4317 và **không** tự đổi port) · `--host <addr>` (web, mặc định 127.0.0.1; `0.0.0.0` mở LAN) · `--password-stdin` (web passwd) · `--lines <n>` / `--follow` (web logs)
+`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove) · `--cwd <path>` / `--role <role>` (project add) · `--json` (project list/resolve, todo list) · `--brief-file <f>|-` / `--project a,b` / `--agent pi` / `--name <name>` / `--after 1,2` / `--now` (todo add; `--model`/`--effort` bị từ chối) · `--all` (todo list kèm `approved`/`cancelled`) · `--thread <id>` (todo notify-test) · `--timeout <s>` / `--interval <s>` / `--ignore-input` / `--json` (todo wait) · `--interval <30-900>` / `--window <HH:MM-HH:MM>\|off` (todo timer set) · `--json` (todo ask) · `--text-file <f>|-` (todo reply, todo send) · `--verify` (todo add) · `--dry-run` (todo verify) · `--apply` (todo stack reap) · `--review` / `--review-rounds <1-10>` / `--review-agent <id>` (todo add) · `--review-timeout <giây>` / `--attempt <n>` (todo review) · `--yes` / `--reconfigure` / `--project <name>=<path>` / `--password-stdin` / `--model` / `--effort` (setup) · `--port <n>` (web, mặc định 4317 và **không** tự đổi port) · `--host <addr>` (web, mặc định 127.0.0.1; `0.0.0.0` mở LAN) · `--password-stdin` (web passwd) · `--lines <n>` / `--follow` (web logs)
 
 ## Hàng đợi todo per-máy
 
@@ -108,10 +108,32 @@ items:
     error: null
 ```
 
-### Mặc định model/effort (`defaults`)
+### Model/effort: `runner:`/`review:` theo dự án, rồi `defaults`
 
-`todos.yaml` có khối `defaults` cạnh `maxParallel`; `intec todo add` dùng đúng các giá trị này khi
-brief không truyền `--agent` / `--model` / `--effort`:
+Model/effort được resolve **lúc chạy**, không chụp vào todo khi `todo add`. Thứ tự:
+
+- **Worker:** `runner.<field>` của dự án trong `projects.yaml` → `defaults.<field>` trong `todos.yaml` → `pi`.
+- **Reviewer:** `review.<field>` của dự án → `defaults.review.<field>` → giá trị đã resolve của worker.
+- Todo nhiều dự án dùng dự án đầu (`projects[0]`).
+- Thiếu cả model dự án lẫn `defaults` thì lần giao việc `failed` với lỗi nêu tên dự án và khoá thiếu
+  (`runner.model` / `defaults.model`), và `intec-guard` chặn tool call vì không có model để enforce.
+
+```yaml
+# ~/.config/intec/projects.yaml
+version: 1
+sessions:
+  - name: intec-kit
+    cwd: ~/tuan-vu/intec-kit
+    role: dev
+    runner: { agent: pi, model: litellm/opencode_go/deepseek-v4.1-flash, effort: high }
+    review: { agent: pi, model: devin/swe-2.1, effort: medium }   # tuỳ chọn
+```
+
+`intec project add/remove` viết lại registry mà vẫn giữ nguyên `runner:`, `review:`, `verify:` và
+`capacity:`. Todo cũ còn `model`/`effort`/`reviewConfig.model` vẫn đọc được nhưng các giá trị đó bị
+**bỏ qua** (một dòng cảnh báo), để đổi model chỉ cần sửa registry.
+
+`todos.yaml` có khối `defaults` cạnh `maxParallel`, dùng khi dự án không khai `runner:`/`review:`:
 
 ```yaml
 version: 1
@@ -124,7 +146,9 @@ items: []
 ```
 
 Sửa bằng `intec web` → Cài đặt (có combobox model đọc từ `pi --list-models`), hoặc sửa tay file.
-**Bắt buộc có model:** mỗi todo phải có `--model` hoặc `defaults.model` đã cấu hình; nếu cả hai đều trống thì `intec todo run` và `--now` từ chối spawn agent, đồng thời `intec-guard` chặn mọi tool call nếu model thực tế của phiên pi lệch khỏi model cấu hình.
+**Bắt buộc có model:** mỗi lần giao việc phải resolve được model từ `projects.yaml` hoặc `defaults`;
+nếu không, `intec todo run` và `--now` từ chối spawn agent và todo `failed`, đồng thời `intec-guard`
+chặn mọi tool call nếu model thực tế của phiên pi lệch khỏi model đã cấu hình.
 intec **không bao giờ** ghi `~/.pi/agent/settings.json` và không đọc/hiển thị `models.json` hay
 `auth.json`; danh sách model chỉ lấy từ `pi --list-models` và cache ở
 `~/.local/state/intec/models.json`.
@@ -166,10 +190,16 @@ Khung có giờ đầu bằng giờ cuối (`00:00-00:00`) được hiểu là c
 ngoài khung — chấp nhận được vì log của service bị xoay vòng, nhưng đừng đặt nhịp quá nhỏ nếu hiếm khi
 chạy trong khung.
 
-### Trạng thái chạy của agent: `runs/<id>.json`
+### Trạng thái chạy của agent: `runs/<id>.json` và `runs/<id>.review-<n>.json`
 
-Extension `intec-status` ghi trạng thái phiên pi vào `~/.local/state/intec/runs/<todoId>.json`
-(atomic, throttle 2 giây) khi `cwd` trùng worktree của một todo đang `running`. File có
+Extension `intec-status` ghi trạng thái phiên worker vào `~/.local/state/intec/runs/<todoId>.json`;
+phiên reviewer ghi file riêng `runs/<todoId>.review-<attempt>.json` (intec tạo claim trước khi launch,
+có `role: reviewer`, `attempt`, `configuredModel`, `nonce`, `workspace`). Hai file không bao giờ ghi
+đè nhau, nên `report`/`phase`/`violations` của worker nguyên vẹn. `intec-guard` và `intec-status`
+nhận vai trò theo `sessionId`, rồi tới marker `[intec role=reviewer todo=<id> attempt=<n>]` trong
+prompt; không xác định được thì no-op. Reviewer bị khoá chỉ đọc: mọi `write`/`edit`/`patch`/`multi_edit`
+và lệnh bash ghi file bị chặn, không bị đòi `intec_report`. File vẫn atomic, throttle 2 giây, ghi khi
+`cwd` trùng worktree của todo (worker) hoặc của claim reviewer. File có
 `runner`, `phase`, `model`, `effort`, `tokens`, `checklist` (đọc từ pi-todo), `lastActivity`,
 `workspace` (worktree chính + worktree phụ), `report`, `reportMissing`, `violations`. Schema trung
 lập runner: `runner: "pi"` là một field, không phải hình dạng riêng của pi.
@@ -178,14 +208,14 @@ lập runner: `runner: "pi"` là một field, không phải hình dạng riêng 
 
 | lệnh | tác dụng |
 |---|---|
-| `intec todo add --brief-file <f>\|- --project a[,b]` | xếp một brief đã chốt; alias đầu là repo chính, các alias sau là repo phụ. Thêm `--agent`, `--model`, `--effort`, `--name`, `--after 1,2`, `--notify-thread <id>`, `--now` |
+| `intec todo add --brief-file <f>\|- --project a[,b]` | xếp một brief đã chốt; alias đầu là repo chính, các alias sau là repo phụ. Thêm `--agent`, `--name`, `--after 1,2`, `--notify-thread <id>`, `--review`, `--now`. **Từ chối** `--model`, `--effort`, `--review-model`, `--review-effort` (exit ≠ 0): model/effort đọc lúc chạy từ `projects.yaml` + `defaults` |
 | `intec todo list [--json] [--all]` | xem queue; mặc định ẩn `approved`/`cancelled`. Todo có agent đang chờ người hiện `running (chờ bạn)` theo lượt đồng bộ gần nhất |
 | `intec todo ask [--json]` | đồng bộ với Orca rồi liệt kê các agent đang chờ bạn (`blocked`/`waiting` trong `orca agent list`), kèm tin nhắn cuối của agent (thường là câu hỏi) và lệnh trả lời |
 | `intec todo reply <id> <câu trả lời>` / `--text-file <f>\|-` | gõ câu trả lời vào terminal của agent trong worktree todo (`orca terminal send --enter`) như người ngồi trước bàn phím; báo lỗi nếu không có hoặc có nhiều hơn một terminal agent đang mở |
 | `intec todo send <id> <yêu cầu>` / `--text-file <f>\|-` | giao thêm việc hoặc yêu cầu chỉnh sửa cho worker của một todo `done`/`failed` đã có worktree, rồi đưa todo về `running`. Còn đúng một terminal của chính agent đó trong worktree thì gõ yêu cầu vào đó và giữ phiên cũ; không còn terminal agent thì `orca agent launch --worktree path:<worktree>` mở agent mới trong worktree đã có (cần model cấu hình). Terminal shell thường không bao giờ bị gõ vào; có từ hai terminal agent trở lên thì từ chối và báo gửi trong Orca. Không chờ slot vì worktree đã thuộc todo; `runs/<id>.json` được giữ nguyên |
 | `intec todo show <id>` | in một todo dạng cây: `#id state branch`, worktree, rồi nhánh `review` với từng tin (`giờ from kind blocking text`) và dòng kết luận. Todo chưa review in `review: -` |
-| `intec todo review <id>` | chạy ngay cuộc review hai phiên cho một todo `done` (bỏ qua điều kiện `--review`); cần worktree và model, in lại cây sau khi xong |
-| `intec todo run` | một lượt rồi thoát: đồng bộ trạng thái từ `orca-ide agent list --json`, trả slot cho agent đã done hoặc biến mất, giao theo thứ tự id tới khi đủ N, rồi chạy `verify` của các todo đã xong việc |
+| `intec todo review <id> [--attempt <n>]` | chạy ngay cuộc review hai phiên cho một todo `done` (bỏ qua điều kiện `--review`); mở `attempt` mới, hoặc nhận đúng `--attempt` mà tiến trình nền đã claim. Cần worktree và model review, in lại cây sau khi xong |
+| `intec todo run` | một lượt rồi thoát: đồng bộ trạng thái từ `orca-ide agent list --json`, trả slot cho agent đã done hoặc biến mất, giao theo thứ tự id tới khi đủ N, chạy `verify` của các todo đã xong việc, rồi **claim + spawn tiến trình review nền** (`<2s`, không chờ review) cho todo `done` có `--review`; lượt sau thu hồi claim có pid đã chết |
 | `intec todo verify <id> [--dry-run] [--json]` | chạy `up/health/seed/test/down` của dự án ngay trong worktree của worker (không mở phiên agent thứ hai), bơm 6 biến `QA_*`, kết luận lấy từ exit code; `--dry-run` in kế hoạch mà không chạy lệnh nào |
 | `intec todo stack list` / `stack reap [--apply]` | xem container QA có nhãn `intec.qa=1` và các container "nghi stack bỏ quên" (không nhãn, chỉ để đọc); `reap` mặc định dry-run, chỉ xoá thật khi `--apply`, và **không bao giờ** chạm container thiếu nhãn |
 | `intec todo notify-test --thread <id>` | kiểm tra đường báo chat mà **không gửi tin nào**: tìm CLI như lúc gửi thật, sinh một `--send-id` hợp lệ, chạy `openmausbot send --dry-run`, in đường dẫn CLI, send-id và kết quả. Exit `0` khi dry-run ok, khác `0` khi không tìm thấy CLI hoặc dry-run lỗi |
@@ -307,21 +337,20 @@ Một todo có thể tự review kết quả trước khi bạn duyệt: **đún
 `verdict pass` và worker xác nhận. Không tạo worktree mới, không sinh phiên thứ ba.
 
 ```bash
-# bật khi xếp việc; agent/model/effort lấy theo todo
+# bật khi xếp việc; agent/model/effort lấy từ projects.yaml (review: → runner: → defaults)
 intec todo add --brief-file brief.md --project fms-be --review
 
-# chỉnh riêng cho todo này
-intec todo add --brief-file brief.md --project fms-be \
-  --review --review-rounds 3 --review-agent pi \
-  --review-model litellm/opencode_go/deepseek-v4.1-flash --review-effort high
+# chỉnh vòng và agent reviewer cho riêng todo này
+intec todo add --brief-file brief.md --project fms-be --review --review-rounds 3 --review-agent pi
 
-# chạy tay (bỏ qua điều kiện enabled) rồi xem lại cuộc trao đổi
+# chạy tay (bỏ qua điều kiện enabled, mở attempt mới) rồi xem lại cuộc trao đổi
 intec todo review 25
 intec todo show 25
 ```
 
 Cấu hình chung nằm ở `queue.defaults.review` (`intec web` → Cài đặt → nhóm Review, hoặc sửa
-`todos.yaml`; thiếu khối này thì mọi thứ như cũ):
+`todos.yaml`; thiếu khối này thì mọi thứ như cũ). Model/agent/effort của reviewer ưu tiên
+`review:` của dự án trong `projects.yaml`, rồi tới khối dưới đây:
 
 ```yaml
 defaults:
@@ -331,10 +360,11 @@ defaults:
   review:
     enabled: true     # mặc định tắt; chỉ --review (hoặc khối này) mới bật
     rounds: 4         # 1..10
-    agent: pi         # mặc định: agent của todo
-    model: ...        # mặc định: model của todo
-    effort: high      # mặc định: effort của todo
+    agent: pi         # mặc định: agent đã resolve của worker
+    model: ...        # mặc định: model đã resolve của worker
+    effort: high      # mặc định: effort đã resolve của worker
     turnTimeoutSeconds: 1800   # trần mỗi lượt chờ một bên trả lời, 60..7200 (mặc định 1800)
+    maxParallel: 2    # số review chạy song song, 1..10 (mặc định 2)
 ```
 
 Một lượt chờ tối đa `defaults.review.turnTimeoutSeconds` giây (per-todo ghi đè được bằng
@@ -342,9 +372,11 @@ Một lượt chờ tối đa `defaults.review.turnTimeoutSeconds` giây (per-to
 Giá trị ngoài 60..7200 hoặc không phải số nguyên làm `todos.yaml` báo lỗi ngay khi đọc queue, không
 âm thầm quay về mặc định.
 
-Thứ tự ưu tiên: cờ per-todo (`reviewConfig`) > `defaults.review` > mặc định cứng (tắt, 4 vòng,
-agent/model/effort của todo). `--review-rounds` chỉ nhận 1..10; `--review=off` tắt khi defaults đang
-bật; các cờ `--review-*` khác **không** tự bật review.
+Thứ tự ưu tiên: `review:` của dự án (`projects.yaml`) > `defaults.review` > giá trị đã resolve của
+worker cho agent/model/effort; riêng `enabled`/`rounds` lấy từ `reviewConfig` per-todo > `defaults.review`
+> mặc định cứng (tắt, 4 vòng). `--review-rounds` chỉ nhận 1..10; `--review=off` tắt khi defaults đang
+bật; các cờ `--review-*` khác **không** tự bật review. `reviewConfig.model/effort/agent` còn trong
+queue cũ bị bỏ qua (legacy).
 
 Một vòng: reviewer đọc `git diff origin/dev...HEAD`, handoff trong `plans/reports/`, được chạy
 build/test nhưng **chỉ đọc** (không sửa file, không commit/push, không đổi branch) → gửi `findings`
@@ -372,9 +404,23 @@ thẻ mail ra màn hình — vẫn trả lời được bình thường. `intec 
 ghi queue đều sau khi gửi xong và dưới `withLock`; lỗi launch/gửi/đọc ⇒ `review.state = blocked`
 cộng một dòng log, lượt `todo run` không hỏng.
 
+Vòng đời: `todo run` claim `review = { state: 'queued', attempt: n }` **trong** `todos.lock`, rồi spawn
+`intec todo review <id> --attempt n` detached (stdout/stderr vào
+`~/.local/state/intec/logs/review-<id>-<n>.log`) và trả về ngay, nên chu kỳ 90 giây của các dự án khác
+không bị nghẽn. Lượt sau thu hồi claim nếu pid đã chết (hoặc `queued` quá 2 phút không có pid) → ghi
+`blocked` kèm vài dòng cuối log. `agreed`/`blocked` là trạng thái cuối của `attempt`; mail/nonce cũ
+khác attempt bị bỏ qua. `intec todo review <id>` (không `--attempt`) luôn mở `attempt + 1`.
+
+Thông báo chat: khi `review.enabled`, todo `done` **không** bắn tin `done` sớm; tin đi khi review kết
+thúc — `review agreed` hoặc `review blocked: <lý do>` — với `send-id` theo `attempt`
+(`intec-todo-<id>-review-agreed-a<n>` / `-review-blocked-a<n>`). Không khởi động được review (thiếu
+worktree/model, spawn lỗi) cũng được ghi `blocked` để có đúng một tin. Thread đích resolve lúc gửi
+(`item.notifyThread` → `defaults.notifyThread`); sang attempt mới hoặc đổi thread thì tự re-arm
+`notifyGaveUp`/`notifyAttempts`.
+
 Giới hạn: không review todo đang `running`; mỗi todo một cuộc review tại một thời điểm (lock riêng);
 không có `worktreePath` thì không review; reviewer chạy `--surface terminal` trong worktree của todo
-nên cần model cấu hình (cờ hoặc Settings).
+nên cần model review cấu hình (`review.model` hoặc `defaults.review.model`/`runner.model`).
 
 Cách giao dùng đúng lệnh Orca của skill: `worktree create --repo id:<id> --name <name> --no-parent` cho từng repo phụ (`--setup skip`, không agent), rồi repo chính kèm `--agent/--model/--effort/--prompt "/ak-cook\n\n<ghi chú chạy không người trông>\n\n<brief + worktree repo phụ>"`. Ghi chú đó dặn agent tự quyết, ghi giả định vào báo cáo, và chỉ dừng hỏi khi thật sự bị chặn; câu hỏi khi đó hiện ở `intec todo ask`. Giao xong khi `result.launch.prompt.outcome` là `handed-to-terminal` hoặc `journaled`; mất phản hồi thì replay đúng lệnh cũ với `--retry-launch <operationId>`; lỗi khác thì đánh `failed` kèm nguyên văn lỗi và không tự retry.
 

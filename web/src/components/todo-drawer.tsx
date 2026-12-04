@@ -416,7 +416,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
           {todo.review ? (
             <section>
               <SectionTitle>Trao đổi review ({todo.review.messages.length})</SectionTitle>
-              <ReviewBlock review={todo.review} />
+              <ReviewBlock review={todo.review} reviewRun={todo.reviewRun} />
             </section>
           ) : null}
 
@@ -559,10 +559,11 @@ function reviewLabel(state: TodoReview['state']): string {
   if (state === 'agreed') return 'Đã thống nhất';
   if (state === 'blocked') return 'Dừng, cần người xem';
   if (state === 'running') return 'Đang trao đổi';
+  if (state === 'queued') return 'Chờ review';
   return 'Chưa chạy';
 }
 
-function ReviewBlock({ review }: { review: TodoReview }) {
+function ReviewBlock({ review, reviewRun }: { review: TodoReview; reviewRun?: RunState | null }) {
   const tone = reviewTone(review.state);
   const label = reviewLabel(review.state);
   return (
@@ -570,7 +571,16 @@ function ReviewBlock({ review }: { review: TodoReview }) {
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <Badge tone={tone}>{label}</Badge>
         <span className="text-ink-faint num">{review.round} lượt</span>
+        <span className="text-ink-faint num">attempt {review.attempt}</span>
+        {reviewRun?.configuredModel ? (
+          <span className="font-mono text-[11px] text-ink-faint">reviewer {reviewRun.configuredModel}</span>
+        ) : null}
       </div>
+      {review.logPath ? (
+        <p className="truncate font-mono text-[11px] text-ink-faint" title={review.logPath}>
+          log {review.logPath}{review.pid === undefined ? '' : ` · pid ${review.pid}`}
+        </p>
+      ) : null}
       {review.state === 'blocked' && review.error ? (
         <p className="rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">{review.error}</p>
       ) : null}

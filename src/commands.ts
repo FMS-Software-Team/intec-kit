@@ -18,11 +18,12 @@ import {
 import { expandHome, globalPrefix } from './paths.js';
 import {
   addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile, requireTodo,
-  replyTodo, resolveTimer, retryTodo, reviewTodo, runQueue, sendTodo, todosNeedingInput, todosPath, todoShowLines,
-  unblockTodo, updateQueueSettings, verifyConfigOf, verifyTodo, waitForTodos, REVIEW_DEFAULT_ROUNDS,
-  REVIEW_MAX_ROUNDS, REVIEW_MAX_TURN_TIMEOUT_S, REVIEW_MIN_ROUNDS, REVIEW_MIN_TURN_TIMEOUT_S,
-  TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
-  WAIT_SUCCESS_STATES, type ReviewConfig, type TimerPatch, type TodoDefaults, type TodoItem, type WaitOutcome,
+  replyTodo, resolveReviewer, resolveRunner, resolveTimer, retryTodo, reviewTodo, runQueue, sendTodo,
+  todosNeedingInput, todosPath, todoShowLines, unblockTodo, updateQueueSettings, verifyConfigOf, verifyTodo,
+  waitForTodos, REVIEW_DEFAULT_ROUNDS, REVIEW_MAX_ROUNDS, REVIEW_MAX_TURN_TIMEOUT_S, REVIEW_MIN_ROUNDS,
+  REVIEW_MIN_TURN_TIMEOUT_S, TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
+  WAIT_SUCCESS_STATES, type ReviewConfig, type TimerPatch, type TodoDefaults, type TodoItem, type TodoQueue,
+  type WaitOutcome,
 } from './todos.js';
 import {
   QA_LABEL, applyReap, capacityOf, diskGate, execDocker, listStackContainers, pickVerifySlot, planReap,
@@ -386,10 +387,11 @@ const TODO_USAGE = `usage: intec todo <command>
 
 commands:
   add                   queue a settled brief: --brief-file <f>|- --project a[,b]
-                        [--agent pi] [--model <id>] [--effort <level>] [--name <name>]
+                        [--agent pi] [--name <name>]
                         [--after 1,2] [--notify-thread <id>] [--now] [--verify]
                         [--review] [--review-rounds <1-${REVIEW_DEFAULT_ROUNDS}>] [--review-agent <id>]
-                        [--review-model <id>] [--review-effort <level>]
+                        model/effort không truyền ở đây: khai runner:/review: trong
+                        ~/.config/intec/projects.yaml hoặc đặt defaults ở intec web (Cài đặt)
   verify <id>           run the project's own verify: up/health/seed/test/down in the worker's
                         worktree, QA_* env, exit code decides (--json, --dry-run prints the plan)
   stack list            QA stacks (intec.qa=1) plus containers that look like forgotten stacks;
@@ -400,7 +402,8 @@ commands:
   ask                   running agents waiting for you, with their question (--json)
   show <id>             one todo as a tree: state, branch, worktree and the review mail
   review <id>           run the two-session review now: one reviewer beside the worker
-                        in the same worktree, exchanging mail until both agree
+                        in the same worktree, exchanging mail until both agree;
+                        opens a new attempt (--attempt <n> is the settled child's claim)
                         [--review-timeout <giây>]
   reply <id> <answer>   type the answer into that agent's terminal and submit it
                         (or --text-file <f>|-)
@@ -464,6 +467,27 @@ function parseReviewTimeoutFlag(value: string | null): number | undefined {
   return seconds;
 }
 
+/** `--attempt` names the claim a detached child was spawned for; a person never needs it. */
+function parseAttemptFlag(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const attempt = Number(value);
+  if (!Number.isInteger(attempt) || attempt < 1) {
+    throw new Error(`--attempt must be a positive integer, got "${value}"`);
+  }
+  return attempt;
+}
+
+/** Model and effort are resolved at run time, so `todo add` refuses to pin them per todo. */
+const RUN_MODEL_FLAGS: readonly string[] = ['model', 'effort', 'review-model', 'review-effort'];
+
+function rejectRunModelFlags(flags: Record<string, string | boolean>): void {
+  const named = RUN_MODEL_FLAGS.filter((key) => flags[key] !== undefined);
+  if (named.length === 0) return;
+  throw new Error(`intec todo add không nhận ${named.map((key) => `--${key}`).join(', ')}: `
+    + 'model/effort được resolve lúc chạy từ ~/.config/intec/projects.yaml (runner:/review:) '
+    + 'và defaults — khai ở đó hoặc ở intec web → Cài đặt');
+}
+
 /** Only flags the caller passed are stored; `--review` turns it on, `--review=off` turns it off. */
 function reviewConfigFromFlags(flags: Record<string, string | boolean>): ReviewConfig | undefined {
   const rounds = parseReviewRoundsFlag(optionalFlag(flags, 'review-rounds'));
@@ -487,28 +511,30 @@ function reviewConfigFromFlags(flags: Record<string, string | boolean>): ReviewC
 function todoAdd(home: string, flags: Record<string, string | boolean>): void {
   const file = optionalFlag(flags, 'brief-file');
   if (!file) throw new Error(`intec todo add requires --brief-file <f>|-\n\n${TODO_USAGE}`);
+  rejectRunModelFlags(flags);
   const review = reviewConfigFromFlags(flags);
   const item = addTodo(home, {
     projects: csvFlag(flags.project) ?? [],
     brief: readBriefFile(home, file),
     // Absent flags stay undefined so the queue defaults from `intec web` Settings apply.
     agent: optionalFlag(flags, 'agent') ?? undefined,
-    model: optionalFlag(flags, 'model') ?? undefined,
-    effort: optionalFlag(flags, 'effort') ?? undefined,
     name: optionalFlag(flags, 'name'),
     after: parseAfter(flags.after),
     // Kept raw so a blank value is rejected instead of silently dropping the thread.
     notifyThread: typeof flags['notify-thread'] === 'string' ? flags['notify-thread'] : undefined,
     review,
   });
-  const modelNote = item.model
-    ? ` (${item.model}${item.effort ? `, effort ${item.effort}` : ''})`
+  const { registry } = readRegistry(home);
+  const queue = loadTodos(home);
+  const effective = resolveRunner(registry, item, queue);
+  const modelNote = effective.model
+    ? ` (runner ${effective.model}${effective.effort ? `, effort ${effective.effort}` : ''})`
     : '';
   console.log(`todo #${item.id} added: ${item.name} [${item.projects.join(',')}]${modelNote} — ${item.state}`);
   if (flags.verify === true) console.log(`  verify: ${verifyNote(home, item)}`);
   if (item.notifyThread) console.log(`  reports to chat thread ${item.notifyThread} when it ends or asks`);
-  if (!item.model) {
-    console.log('warning: chưa cấu hình model mặc định; todo sẽ không chạy cho tới khi đặt model ở intec web (Cài đặt) hoặc truyền --model <provider/id>');
+  if (!effective.model) {
+    console.log('warning: chưa cấu hình model; todo sẽ không chạy cho tới khi khai runner.model trong ~/.config/intec/projects.yaml hoặc đặt defaults.model ở intec web (Cài đặt)');
   }
   if (flags.now !== true) {
     console.log('queued; intec web dispatches it at the next 90s pass (or run: intec todo run)');
@@ -519,7 +545,7 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
 }
 
 /** Every notify field is explicit, so a script sees them even before the first report. */
-function withNotifyState(item: TodoItem): Record<string, unknown> {
+function withNotifyState(item: TodoItem, queue: TodoQueue, registry: ProjectRegistry | null): Record<string, unknown> {
   return {
     ...item,
     verify: item.verify ?? null,
@@ -531,6 +557,10 @@ function withNotifyState(item: TodoItem): Record<string, unknown> {
     notifyAttempts: item.notifyAttempts ?? 0,
     lastNotifyAt: item.lastNotifyAt ?? null,
     notifyGaveUp: item.notifyGaveUp ?? null,
+    notifyGaveUpKey: item.notifyGaveUpKey ?? null,
+    // The effective models of the next run, so a script never re-implements the precedence.
+    runner: resolveRunner(registry, item, queue),
+    reviewer: resolveReviewer(registry, item, queue),
   };
 }
 
@@ -571,7 +601,7 @@ function todoVerify(home: string, arg: string | undefined, flags: Record<string,
     }, null, 2));
     return;
   }
-  for (const line of todoShowLines(item, loadTodos(home))) console.log(line);
+  for (const line of todoShowLines(item, loadTodos(home), readRegistry(home).registry)) console.log(line);
   if (item.verify?.state !== 'passed') process.exitCode = 1;
 }
 
@@ -668,6 +698,7 @@ function stackRow(container: StackContainer): string[] {
 
 function todoList(home: string, flags: Record<string, string | boolean>): void {
   const queue = loadTodos(home);
+  const { registry } = readRegistry(home);
   const items = flags.all === true
     ? queue.items
     : queue.items.filter((i) => i.state !== 'approved' && i.state !== 'cancelled');
@@ -675,7 +706,7 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
     console.log(JSON.stringify({
       version: queue.version,
       maxParallel: queue.maxParallel,
-      items: items.map(withNotifyState),
+      items: items.map((item) => withNotifyState(item, queue, registry)),
     }, null, 2));
     return;
   }
@@ -686,21 +717,29 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
     return;
   }
   console.log(renderTable(
-    ['id', 'state', 'projects', 'name', 'after', 'worktree', 'verify', 'review', 'notify', 'note'],
+    ['id', 'state', 'projects', 'name', 'model', 'after', 'worktree', 'verify', 'review', 'notify', 'note'],
     items.map((i) => [
       `#${i.id}`,
       i.state === 'running' && i.needsInput ? 'running (chờ bạn)' : i.state,
       i.projects.join(','),
       i.name,
+      // Runner model of the next run; a reviewer that uses the same one adds nothing.
+      resolveRunner(registry, i, queue).model ?? '-',
       i.after.map((n) => `#${n}`).join(' ') || '-',
       i.worktreePath ?? '-',
       i.verify ? `${i.verify.state}${i.verifySlot === undefined ? '' : `@${i.verifySlot}`}` : '-',
-      i.review?.state ?? '-',
+      reviewStateLabel(i.review?.state ?? null),
       // A short marker only; the full error stays in the note column and in list --json.
       notifyMarker(i),
       i.state === 'running' && i.needsInput ? `intec todo ask / reply ${i.id}` : i.error ?? '',
     ]),
   ));
+}
+
+/** Table cell for the review column: absent means no review, `queued` reads as waiting. */
+function reviewStateLabel(state: string | null): string {
+  if (!state) return '-';
+  return state === 'queued' ? 'cho-review' : state;
 }
 
 /** One table cell: `bỏ` once the queue gave up, `!<attempts>` while it still retries, `-` otherwise. */
@@ -713,20 +752,23 @@ function notifyMarker(item: TodoItem): string {
 function todoShow(home: string, arg: string | undefined): void {
   const id = parseTodoId(arg, 'usage: intec todo show <id>');
   const queue = loadTodos(home);
-  for (const line of todoShowLines(requireTodo(queue, id), queue)) console.log(line);
+  const { registry } = readRegistry(home);
+  for (const line of todoShowLines(requireTodo(queue, id), queue, registry)) console.log(line);
 }
 
 /** The manual entry point: ignores `review.enabled` but still refuses a todo that is running. */
 function todoReview(home: string, arg: string | undefined, flags: Record<string, string | boolean>): void {
-  const id = parseTodoId(arg, 'usage: intec todo review <id> [--review-timeout <giây>]');
+  const id = parseTodoId(arg, 'usage: intec todo review <id> [--review-timeout <giây>] [--attempt <n>]');
   const seconds = parseReviewTimeoutFlag(optionalFlag(flags, 'review-timeout'));
+  const attempt = parseAttemptFlag(optionalFlag(flags, 'attempt'));
   const item = reviewTodo(home, id, {
     log: (line) => console.log(line),
     ...(seconds === undefined ? {} : { reviewTimeoutMs: seconds * 1000 }),
+    ...(attempt === undefined ? {} : { attempt }),
   });
   const review = item.review;
-  console.log(`review #${item.id}: ${review?.state ?? 'idle'} — ${review?.messages.length ?? 0} mail, ${review?.round ?? 0} round(s)`);
-  for (const line of todoShowLines(item, loadTodos(home))) console.log(line);
+  console.log(`review #${item.id}: ${review?.state ?? 'idle'} attempt ${review?.attempt ?? 0} — ${review?.messages.length ?? 0} mail, ${review?.round ?? 0} round(s)`);
+  for (const line of todoShowLines(item, loadTodos(home), readRegistry(home).registry)) console.log(line);
 }
 
 function todoAsk(home: string, flags: Record<string, string | boolean>): void {
