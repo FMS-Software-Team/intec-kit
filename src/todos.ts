@@ -1275,6 +1275,8 @@ export function approveTodo(home: string, id: number): { item: TodoItem; unlocke
     }
     item.state = 'approved';
     item.error = null;
+    // A review still marked open is history now, not a conversation anybody is waiting for.
+    settleOpenReview(item);
     const unlocked = queue.items.filter((i) => i.state === 'ready' && i.after.includes(id) && isEligible(i, queue.items));
     saveTodos(home, queue);
     return { item, unlocked };
@@ -1289,6 +1291,7 @@ export function cancelTodo(home: string, id: number): TodoItem {
       throw new Error(`todo #${id} is ${item.state}; stop the agent in Orca before cancelling a running todo`);
     }
     item.state = 'cancelled';
+    settleOpenReview(item);
     saveTodos(home, queue);
     return item;
   });
@@ -2254,8 +2257,14 @@ export function reconcileReviewChildren(
   for (const item of queue.items) {
     const review = item.review;
     if (!review || (review.state !== 'queued' && review.state !== 'running')) continue;
-    // A person already settled the todo; the next `reviewTodo` exits quietly instead.
-    if (item.state === 'approved' || item.state === 'cancelled') continue;
+    // A person already settled the todo; the next `reviewTodo` exits quietly instead. A review
+    // still marked open there is closed quietly: it is history, not a child that went missing, so
+    // it must neither take a review slot, nor block a todo, nor send a message.
+    if (item.state === 'approved' || item.state === 'cancelled') {
+      const previous = settleOpenReview(item);
+      if (previous) log(`todo #${item.id}: review ${previous} → idle (todo đã ${item.state})`);
+      continue;
+    }
     const reason = reviewLossReason(home, item, review, now, alive);
     if (!reason) continue;
     const tail = reviewLogTail(review.logPath);
@@ -4014,6 +4023,21 @@ export interface ReviewPatch {
   logPath?: string;
 }
 
+/**
+ * Closes a review that never concluded: `queued` and `running` become `idle`, the process pointers
+ * go, and the mail/round/attempt history stays. Returns the state it replaced, or null when the
+ * review was already settled (`agreed`, `blocked`, `idle`) or never existed.
+ */
+function settleOpenReview(item: TodoItem): ReviewState | null {
+  const review = item.review;
+  if (!review || (review.state !== 'queued' && review.state !== 'running')) return null;
+  const previous = review.state;
+  review.state = 'idle';
+  delete review.pid;
+  delete review.error;
+  return previous;
+}
+
 /** An empty review record; `attempt` 0 means no run has claimed it yet. */
 function blankReview(state: ReviewState = 'idle'): TodoReview {
   return { state, round: 0, attempt: 0, messages: [] };
@@ -4210,12 +4234,7 @@ function settleSkippedReview(home: string, id: number, log: (line: string) => vo
   const item = withLock(home, () => {
     const queue = loadTodos(home);
     const current = requireTodo(queue, id);
-    if (current.review && !isTerminalReview(current.review)) {
-      current.review.state = 'idle';
-      delete current.review.pid;
-      delete current.review.error;
-      saveTodos(home, queue);
-    }
+    if (settleOpenReview(current)) saveTodos(home, queue);
     return current;
   });
   log(`todo #${id}: review bỏ qua — todo đã ${item.state}`);

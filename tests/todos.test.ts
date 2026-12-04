@@ -4110,3 +4110,68 @@ describe('review slots and stale claims', () => {
     expect(queue.items[0].review?.state).toBe('blocked');
   });
 });
+
+describe('review cleanup on a settled todo', () => {
+  const mail = (): TodoMail => ({ at: '2026-12-04T00:00:00.000Z', from: 'reviewer', kind: 'findings', text: 'thiếu test' });
+  const openReview = (state: 'queued' | 'running'): TodoItem['review'] => ({
+    state,
+    round: 3,
+    attempt: 2,
+    messages: [mail()],
+    pid: 4242,
+    error: 'boom',
+    logPath: '/tmp/review.log',
+    startedAt: '2026-12-04T00:00:00.000Z',
+  });
+  const reviewOn = (): TodoDefaults => ({
+    agent: 'pi', model: 'litellm/m', effort: null, review: { agent: 'pi', enabled: true },
+  });
+
+  it('closes a queued or running review when the todo is approved or cancelled', () => {
+    seed([
+      baseItem(1, { state: 'done', review: openReview('queued') }),
+      baseItem(2, { state: 'done', review: openReview('running') }),
+      baseItem(3, { state: 'done', review: { ...openReview('queued'), state: 'agreed', error: undefined } }),
+      baseItem(4, { state: 'done', review: { ...openReview('running'), state: 'blocked' } }),
+    ]);
+    const approved = approveTodo(home, 1).item;
+    // The record keeps its history but stops looking like a review in flight.
+    expect(approved.review).toMatchObject({ state: 'idle', round: 3, attempt: 2, logPath: '/tmp/review.log' });
+    expect(approved.review?.messages).toHaveLength(1);
+    expect(approved.review?.pid).toBeUndefined();
+    expect(approved.review?.error).toBeUndefined();
+
+    const cancelled = cancelTodo(home, 2);
+    expect(cancelled.review).toMatchObject({ state: 'idle', round: 3, attempt: 2 });
+    expect(cancelled.review?.messages).toHaveLength(1);
+    expect(cancelled.review?.pid).toBeUndefined();
+    expect(cancelled.review?.error).toBeUndefined();
+
+    // A concluded review is a verdict, not an open conversation: it is left exactly as it was.
+    expect(approveTodo(home, 3).item.review?.state).toBe('agreed');
+    expect(cancelTodo(home, 4).review).toMatchObject({ state: 'blocked', pid: 4242, error: 'boom' });
+  });
+
+  it('closes a review left open on an approved or cancelled todo quietly', () => {
+    seed([
+      baseItem(1, { state: 'approved', worktreePath: worktreeFor('job-1'), notifyThread: 'thread-1', review: openReview('running') }),
+      baseItem(2, { state: 'cancelled', worktreePath: worktreeFor('job-2'), review: openReview('queued') }),
+    ], 2, reviewOn());
+    const queue = loadTodos(home);
+    // A dead pid would block an unfinished todo; a settled one is history instead.
+    const blocked = reconcileReviewChildren(
+      queue,
+      Date.parse('2026-12-04T00:00:00.000Z'),
+      (line) => logs.push(line),
+      () => false,
+      home,
+    );
+    expect(blocked).toEqual([]);
+    expect(queue.items.map((item) => item.review?.state)).toEqual(['idle', 'idle']);
+    expect(queue.items[0].review?.pid).toBeUndefined();
+    // Nothing is reported: a settled todo has no news, and a closed review is not a lost child.
+    expect(pendingNotifications(queue)).toEqual([]);
+    expect(logs.join('\n')).toContain('review running → idle');
+    expect(logs.join('\n')).toContain('review queued → idle');
+  });
+});
