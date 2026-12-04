@@ -818,6 +818,47 @@ describe('http surface', () => {
     expect(await llms.text()).toContain('# intec web');
   });
 
+  it('renders the resolved runner model and effort on a todo without a snapshot', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start();
+    const body = await (await get(handle, '/api/todos/1.md')).text();
+    // Since v0.10.0 the item keeps model/effort null and the queue resolves them at run time.
+    expect(body).toContain('- Model: litellm/m');
+    expect(body).toContain('- Effort: high');
+    expect(body).not.toContain('chưa cấu hình');
+  });
+
+  it('prints and searches by the resolved runner model in the Markdown snapshot', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start();
+    const snapshotMd = await (await get(handle, '/api/state.md')).text();
+    expect(snapshotMd).toContain('model: litellm/m');
+    expect(snapshotMd).not.toContain('model: unconfigured');
+    // The search runs through the same resolved value, so a query by it finds the todo.
+    const found = await (await get(handle, '/?format=md&q=litellm')).text();
+    expect(found).toContain('job-one');
+    const miss = await (await get(handle, '/?format=md&q=litellm/missing')).text();
+    expect(miss).not.toContain('job-one');
+  });
+
+  it('still flags a todo whose queue and project name no model', async () => {
+    seedProjects();
+    seedQueue();
+    const queue = loadTodos(home);
+    queue.defaults = { agent: 'pi', model: null, effort: null };
+    queue.items[0].state = 'ready';
+    queue.items[0].worktreePath = null;
+    saveTodos(home, queue);
+    const handle = await start();
+    const todoMd = await (await get(handle, '/api/todos/1.md')).text();
+    expect(todoMd).toContain('- Model: chưa cấu hình');
+    expect(todoMd).toContain('- Effort: mặc định');
+    const snapshotMd = await (await get(handle, '/api/state.md')).text();
+    expect(snapshotMd).toContain('model: unconfigured');
+  });
+
   it('serves one todo as Markdown with review mail, notify state and no secrets', async () => {
     seedProjects();
     saveTodos(home, {

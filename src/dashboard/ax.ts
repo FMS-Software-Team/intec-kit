@@ -119,7 +119,7 @@ export function selectTodos(todos: TodoView[], query: TodoQuery = {}): TodoView[
     .filter((todo) => !project || todo.projects.includes(project))
     .filter((todo) => {
       if (!needle) return true;
-      const hay = `#${todo.id} ${todo.name} ${todo.projects.join(' ')} ${todo.branch ?? ''} ${todo.model ?? ''} ${todo.run?.model ?? ''}`;
+      const hay = `#${todo.id} ${todo.name} ${todo.projects.join(' ')} ${todo.branch ?? ''} ${todo.model ?? ''} ${todo.runner?.model ?? ''} ${todo.run?.model ?? ''}`;
       return hay.toLowerCase().includes(needle);
     });
   return sortTodos(rows, query.sort, query.dir);
@@ -221,8 +221,8 @@ export function renderTodoMarkdown(todo: TodoView): string {
   lines.push(`- Worktree: ${todo.worktreePath ?? '-'}`);
   const run = todo.run;
   lines.push(`- Agent: ${todo.agent}`);
-  lines.push(`- Model: ${run?.model ?? todo.model ?? 'chưa cấu hình'}`);
-  lines.push(`- Effort: ${run?.effort ?? todo.effort ?? 'mặc định'}`);
+  lines.push(`- Model: ${run?.model ?? todo.runner?.model ?? todo.model ?? 'chưa cấu hình'}`);
+  lines.push(`- Effort: ${run?.effort ?? todo.runner?.effort ?? todo.effort ?? 'mặc định'}`);
   lines.push(`- Tạo: ${todo.createdAt}`);
   if (run) {
     lines.push(`- Bắt đầu: ${run.startedAt}`);

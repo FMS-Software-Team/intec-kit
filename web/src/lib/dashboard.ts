@@ -106,7 +106,7 @@ export function selectTodos(
     .filter((todo) => !project || todo.projects.includes(project))
     .filter((todo) => {
       if (!needle) return true;
-      const hay = `#${todo.id} ${todo.name} ${todo.projects.join(' ')} ${todo.branch ?? ''} ${todo.model ?? ''} ${todo.run?.model ?? ''}`;
+      const hay = `#${todo.id} ${todo.name} ${todo.projects.join(' ')} ${todo.branch ?? ''} ${todo.model ?? ''} ${todo.runner?.model ?? ''} ${todo.run?.model ?? ''}`;
       return hay.toLowerCase().includes(needle);
     });
   return sortTodos(rows, query.sort ?? 'id', query.dir ?? 'desc');

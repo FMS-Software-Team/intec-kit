@@ -294,7 +294,7 @@ export function renderStateMarkdown(snap: Snapshot, options: MarkdownOptions = {
     }
   } else {
     for (const todo of rows) {
-      const model = todo.run?.model ?? todo.model ?? 'unconfigured';
+      const model = todo.run?.model ?? todo.runner?.model ?? todo.model ?? 'unconfigured';
       const phase = todo.run?.phase ? ` (${todo.run.phase})` : '';
       lines.push(`- #${todo.id} [${todo.state}${phase}] ${todo.name} | projects: ${todo.projects.join(', ')} | model: ${model}`);
       if (todo.error) lines.push(`  - error: ${todo.error}`);
