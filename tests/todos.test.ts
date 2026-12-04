@@ -4175,3 +4175,74 @@ describe('review cleanup on a settled todo', () => {
     expect(logs.join('\n')).toContain('review queued → idle');
   });
 });
+
+describe('legacy model field warnings', () => {
+  const legacyItem = (): TodoItem => baseItem(1, {
+    model: 'litellm/legacy',
+    effort: 'low',
+    reviewConfig: { model: 'litellm/legacy-review', agent: 'pi' },
+  });
+  const reviewOn = (): TodoDefaults => ({
+    agent: 'pi', model: 'litellm/m', effort: null, review: { agent: 'pi', enabled: true, rounds: 1 },
+  });
+  /** Every Orca call a review makes before it gives up, so the log is the only thing under test. */
+  const noTerminals: OrcaRun = (_cmd, args) => {
+    if (args[0] === 'terminal' && args[1] === 'list') return JSON.stringify({ ok: true, result: { terminals: [] } });
+    throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+  };
+  const legacyLines = (): string[] => logs.filter((line) => line.includes('(legacy)'));
+
+  it('keeps the three-argument call and scopes the line to the runner or the review', () => {
+    const item = legacyItem();
+    const all: string[] = [];
+    warnLegacyModelFields(home, item, (line) => all.push(line));
+    expect(all).toHaveLength(1);
+    expect(all[0]).toContain('bỏ qua model, effort, reviewConfig.model, reviewConfig.agent (legacy)');
+
+    const runner: string[] = [];
+    warnLegacyModelFields(home, item, (line) => runner.push(line), 'runner');
+    warnLegacyModelFields(home, item, (line) => runner.push(line), 'runner');
+    expect(runner).toHaveLength(1);
+    expect(runner[0]).toContain('bỏ qua model, effort (legacy)');
+    expect(runner[0]).not.toContain('reviewConfig');
+
+    const review: string[] = [];
+    warnLegacyModelFields(home, item, (line) => review.push(line), 'review');
+    warnLegacyModelFields(home, item, (line) => review.push(line), 'review');
+    expect(review).toHaveLength(1);
+    expect(review[0]).toContain('bỏ qua reviewConfig.model, reviewConfig.agent (legacy)');
+  });
+
+  it('names only the review fields in a review log, never the worker side', () => {
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: worktreeFor('job-1'),
+      model: 'litellm/legacy',
+      effort: 'low',
+      reviewConfig: { model: 'litellm/legacy-review' },
+    })], 2, reviewOn());
+    // The review cannot start without a terminal, which is exactly the log this test reads.
+    expect(() => reviewTodo(home, 1, {
+      run: noTerminals, cmd: 'orca-ide', attempt: 1, log: (line) => logs.push(line),
+    })).toThrow(/review blocked/);
+    const warnings = legacyLines();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('reviewConfig.model');
+    expect(warnings[0]).not.toContain('bỏ qua model');
+  });
+
+  it('does not repeat the warning on a resumed review attempt', () => {
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: worktreeFor('job-1'),
+      model: 'litellm/legacy',
+      reviewConfig: { model: 'litellm/legacy-review' },
+      review: { state: 'running', round: 1, attempt: 2, messages: [] },
+    })], 2, reviewOn());
+    expect(() => reviewTodo(home, 1, {
+      run: noTerminals, cmd: 'orca-ide', attempt: 2, log: (line) => logs.push(line),
+    })).toThrow(/review blocked/);
+    expect(logs.join('\n')).toContain('no live terminal');
+    expect(legacyLines()).toEqual([]);
+  });
+});

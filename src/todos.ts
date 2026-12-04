@@ -375,23 +375,32 @@ export function missingModelError(projectName: string | undefined, keys: readonl
 
 const LEGACY_MODEL_WARNED = new Set<string>();
 
+/** Which legacy fields one warning line may name: the worker side, the review side, or both. */
+export type LegacyWarnScope = 'all' | 'runner' | 'review';
+
 /**
  * `model`/`effort` used to be copied onto the todo and onto `reviewConfig`; both are ignored now.
- * One line per todo and role, because a queue full of old items must not flood every pass.
+ * One line per todo, role and scope, because a queue full of old items must not flood every pass.
+ * A scope keeps a worker's legacy fields out of the review log, and vice versa.
  */
 export function warnLegacyModelFields(
   home: string,
   item: TodoItem,
   log: (line: string) => void,
+  scope: LegacyWarnScope = 'all',
 ): void {
   const fields: string[] = [];
-  if (normalizeOptional(item.model)) fields.push('model');
-  if (normalizeOptional(item.effort)) fields.push('effort');
-  if (normalizeOptional(item.reviewConfig?.model)) fields.push('reviewConfig.model');
-  if (normalizeOptional(item.reviewConfig?.effort)) fields.push('reviewConfig.effort');
-  if (normalizeOptional(item.reviewConfig?.agent)) fields.push('reviewConfig.agent');
+  if (scope !== 'review') {
+    if (normalizeOptional(item.model)) fields.push('model');
+    if (normalizeOptional(item.effort)) fields.push('effort');
+  }
+  if (scope !== 'runner') {
+    if (normalizeOptional(item.reviewConfig?.model)) fields.push('reviewConfig.model');
+    if (normalizeOptional(item.reviewConfig?.effort)) fields.push('reviewConfig.effort');
+    if (normalizeOptional(item.reviewConfig?.agent)) fields.push('reviewConfig.agent');
+  }
   if (fields.length === 0) return;
-  const key = `${home}\u0000${item.id}`;
+  const key = `${home}\u0000${item.id}\u0000${scope}`;
   if (LEGACY_MODEL_WARNED.has(key)) return;
   LEGACY_MODEL_WARNED.add(key);
   log(`todo #${item.id}: bỏ qua ${fields.join(', ')} (legacy) — model/effort đọc từ projects.yaml (runner:/review:) và defaults lúc chạy`);
@@ -1995,7 +2004,7 @@ function fillSlots(
   const capacity = capacityContext(home, options, log);
   for (const item of eligible) {
     if (free <= 0) break;
-    warnLegacyModelFields(home, item, log);
+    warnLegacyModelFields(home, item, log, 'runner');
     const admission = admissionFor(capacity, queue, item);
     if (!admission.ok) {
       // A full slot list just stops this pass; a cpu or disk shortfall is a wait state that the
@@ -2556,7 +2565,7 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
       queueAsWaiting(home, queue, item, admission, log);
       return item;
     }
-    warnLegacyModelFields(home, item, log);
+    warnLegacyModelFields(home, item, log, 'runner');
     if (!resolveRunner(capacity.registry, item, queue).model) {
       const error = missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model']);
       item.state = 'failed';
@@ -3319,7 +3328,7 @@ export function sendTodo(home: string, id: number, request: string, options: Run
       return { item, via: 'terminal', terminal: own[0], agentHandle: own[0] };
     }
 
-    warnLegacyModelFields(home, item, log);
+    warnLegacyModelFields(home, item, log, 'runner');
     const effective = resolveRunner(capacity.registry, item, queue);
     const model = effective.model;
     if (!model) throw new Error(`todo #${id}: ${missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model'])}`);
@@ -4302,7 +4311,6 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
     if (item.state === 'approved' || item.state === 'cancelled') return settleSkippedReview(home, id, log);
     assertReviewable(item, verifyConfigOf(registryFor(home, log).registry, item));
     const config = resolveReview(item, queue, registryFor(home, log).registry);
-    warnLegacyModelFields(home, item, log);
     // The queue is read on every start, so an edited ceiling applies to the next review run.
     turn.timeoutMs = resolveReviewTimeoutMs(item, queue, options.reviewTimeoutMs);
     turn.hardCapMs = reviewHardCapMs(turn.timeoutMs);
@@ -4311,6 +4319,9 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
       log(`todo #${id}: attempt ${options.attempt} đã bị thay bằng attempt khác — bỏ qua`);
       return item;
     }
+    // Only the review side belongs in a review log, and only once per attempt: a resume must not
+    // repeat a warning about fields this run never reads.
+    if (claimed.attempt === 1) warnLegacyModelFields(home, claimed.item, log, 'review');
     try {
       if (!claimed.item.worktreePath) throw new Error('no worktree to review; the worker never created one');
       if (!config.model) throw new Error(missingModelError(claimed.item.projects[0], REVIEW_MODEL_KEYS));
