@@ -120,6 +120,8 @@ export interface TodoView {
   notifyAttempts?: number;
   /** When the last send was attempted. */
   lastNotifyAt?: string | null;
+  /** Set once the retry cap was reached; the event stays unsent until a person looks. */
+  notifyGaveUp?: string | null;
   reviewOrcaSessionId?: string | null;
   reviewConfig?: ReviewConfig;
   review?: TodoReview;

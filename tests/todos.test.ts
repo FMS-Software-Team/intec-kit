@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import YAML from 'yaml';
 import { registryPath, type OrcaRun } from '../src/projects.js';
 import { parseArgs } from '../src/args.js';
@@ -9,7 +10,7 @@ import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
   findAgent, isEligible, listAgents, loadTodos, MISSING_MODEL_ERROR, notificationSendId,
   parseWorktreeCreate, pendingNotifications, SEND_ID_PATTERN, todosPath,
-  reconcileQueue, retryLaunchId, retryTodo, runQueue, saveTodos, unblockTodo,
+  reconcileQueue, retryLaunchId, retryTodo, runQueue, saveTodos, unblockTodo, resolveNotifyMaxAttempts,
   findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE,
   updateQueueSettings, waitForTodos, SEND_GRACE_MS, parseMailBlocks, buildReviewPrompt, resolveReview, reviewTodo, todoShowLines,
   type AgentRow, type TodoDefaults, type TodoItem, type TodoQueue,
@@ -339,6 +340,25 @@ describe('state changes', () => {
     expect(retried.operationId).toBeNull();
     expect(() => retryTodo(home, 2)).toThrow(/only a failed todo/);
     expect(unblockTodo(home, 2).state).toBe('ready');
+  });
+
+  it('retry gives a gave-up report a fresh notify budget', () => {
+    seed([baseItem(1, {
+      state: 'failed', error: 'boom', notifyThread: 'thread-1',
+      notifyError: 'send_id must be 16-80 letters, digits, - or _',
+      notifyAttempts: 3,
+      notifyGaveUp: '2026-12-04T00:59:00.000Z',
+    })]);
+    expect(pendingNotifications(loadTodos(home))).toEqual([]);
+    const retried = retryTodo(home, 1);
+    expect(retried.notifyGaveUp).toBeUndefined();
+    expect(retried.notifyAttempts).toBeUndefined();
+    expect(retried.notifyError).toBeUndefined();
+    // The next ending is reportable again.
+    const queue = loadTodos(home);
+    queue.items[0].state = 'done';
+    saveTodos(home, queue);
+    expect(pendingNotifications(loadTodos(home)).map((e) => e.key)).toEqual(['done#0']);
   });
 });
 
@@ -858,6 +878,41 @@ describe('lock', () => {
     };
     expect(() => runQueue(home, { run: broken, cmd: 'orca-ide' })).toThrow(/orca is down/);
     expect(fs.existsSync(path.join(home, '.config', 'intec', 'todos.lock'))).toBe(false);
+  });
+
+  /** Above `/proc/sys/kernel/pid_max`, so `kill(pid, 0)` always answers ESRCH. */
+  const DEAD_PID = 2_147_483_647;
+  const queueLock = (): string => path.join(home, '.config', 'intec', 'todos.lock');
+  const writeLock = (content: string): void => {
+    fs.mkdirSync(path.dirname(queueLock()), { recursive: true });
+    fs.writeFileSync(queueLock(), content);
+  };
+
+  it('breaks a lock left by a dead pid and says so exactly once', () => {
+    writeLock(`${DEAD_PID}\n`);
+    const said: string[] = [];
+    const release = acquireLock(home, (line) => said.push(line));
+    try {
+      expect(said).toEqual([`broke lock held by dead pid ${DEAD_PID}`]);
+      // Then it is an ordinary lock: a second holder is still refused.
+      expect(() => acquireLock(home)).toThrow(/another intec todo/);
+    } finally {
+      release();
+    }
+    expect(fs.existsSync(queueLock())).toBe(false);
+  });
+
+  it('keeps refusing a lock whose holder pid is alive', () => {
+    writeLock(`${process.pid}\n`);
+    expect(() => acquireLock(home)).toThrow(/another intec todo command holds/);
+    expect(() => acquireLock(home)).toThrow(`pid ${process.pid}`);
+    expect(fs.readFileSync(queueLock(), 'utf-8')).toBe(`${process.pid}\n`);
+  });
+
+  it('never breaks a lock file that names no pid', () => {
+    writeLock('not-a-pid\n');
+    expect(() => acquireLock(home)).toThrow(/another intec todo command holds .*names no pid/);
+    expect(fs.readFileSync(queueLock(), 'utf-8')).toBe('not-a-pid\n');
   });
 });
 
@@ -1496,6 +1551,202 @@ describe('report to the chat thread', () => {
       notifyThread: 'thread-1', notified: ['done#0'], notifyError: 'boom', notifyAttempts: 2,
       lastNotifyAt: '2026-12-01T00:00:00.000Z',
     });
+  });
+
+  /** Above `/proc/sys/kernel/pid_max`, so `kill(pid, 0)` always answers ESRCH. */
+  const DEAD_PID = 2_147_483_647;
+  const queueLock = (): string => path.join(home, '.config', 'intec', 'todos.lock');
+  const writeLock = (content: string): void => {
+    fs.mkdirSync(path.dirname(queueLock()), { recursive: true });
+    fs.writeFileSync(queueLock(), content);
+  };
+
+  it('records a failed send even when a dead pid left the queue lock behind', () => {
+    const t0 = Date.parse('2026-12-04T00:50:00.000Z');
+    seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+    runQueue(home, {
+      run: noAgents(), cmd: 'orca-ide', now: () => t0, log: (line) => logs.push(line),
+      notify: () => {
+        // The pass was killed right here in the field, so the lock kept a pid that is gone.
+        writeLock(`${DEAD_PID}\n`);
+        return { ok: false, error: 'send_id must be 16-80 letters, digits, - or _' };
+      },
+    });
+    const item = loadTodos(home).items[0];
+    expect(item.notifyAttempts).toBe(1);
+    expect(item.notifyError).toBe('send_id must be 16-80 letters, digits, - or _');
+    expect(item.notified).toBeUndefined();
+    expect(logs).toContain(`broke lock held by dead pid ${DEAD_PID}`);
+  });
+
+  it('waits briefly for a busy queue lock instead of dropping the failed send', () => {
+    const t0 = Date.parse('2026-12-04T00:51:00.000Z');
+    seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+    let child: { unref: () => void } | null = null;
+    try {
+      runQueue(home, {
+        run: noAgents(), cmd: 'orca-ide', now: () => t0, log: (line) => logs.push(line),
+        notify: () => {
+          // Another command holds the queue for a few hundred ms; only a short retry sees it go.
+          writeLock(`${process.pid}\n`);
+          child = spawn(process.execPath, ['-e',
+            `setTimeout(() => require('node:fs').rmSync(${JSON.stringify(queueLock())}, { force: true }), 300)`,
+          ], { stdio: 'ignore' });
+          return { ok: false, error: 'boom' };
+        },
+      });
+    } finally {
+      child?.unref();
+    }
+    const item = loadTodos(home).items[0];
+    expect(item.notifyAttempts).toBe(1);
+    expect(logs.some((line) => line.includes('could not record the notify failure'))).toBe(false);
+    expect(logs).toContain('could not notify thread-1: boom — the next pass sends it again');
+  });
+
+  it('waits briefly for a busy lock before recording a send that already went out', () => {
+    const t0 = Date.parse('2026-12-04T00:51:30.000Z');
+    seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+    const sent: Sent[] = [];
+    let child: { unref: () => void } | null = null;
+    try {
+      runQueue(home, {
+        run: noAgents(), cmd: 'orca-ide', now: () => t0, log: (line) => logs.push(line),
+        notify: (thread, text, sendId) => {
+          sent.push({ thread, text, sendId });
+          writeLock(`${process.pid}\n`);
+          child = spawn(process.execPath, ['-e',
+            `setTimeout(() => require('node:fs').rmSync(${JSON.stringify(queueLock())}, { force: true }), 300)`,
+          ], { stdio: 'ignore' });
+          return { ok: true };
+        },
+      });
+    } finally {
+      child?.unref();
+    }
+    expect(sent).toHaveLength(1);
+    expect(loadTodos(home).items[0].notified).toEqual(['done#0']);
+    expect(loadTodos(home).items[0].lastNotifyAt).toBe('2026-12-04T00:51:30.000Z');
+    expect(logs.some((line) => line.includes('could not record it'))).toBe(false);
+  });
+
+  it('says the send will be retried when the record never gets the lock', () => {
+    const t0 = Date.parse('2026-12-04T00:52:00.000Z');
+    seed([baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })]);
+    runQueue(home, {
+      run: noAgents(), cmd: 'orca-ide', now: () => t0, log: (line) => logs.push(line),
+      notify: () => {
+        writeLock(`${process.pid}\n`);
+        return { ok: false, error: 'boom' };
+      },
+    });
+    // Nothing was recorded, and the log never pretends otherwise.
+    expect(loadTodos(home).items[0].notifyAttempts).toBeUndefined();
+    const unrecorded = logs.find((line) => line.includes('could not record the notify failure'));
+    expect(unrecorded).toBeDefined();
+    expect(unrecorded).toContain('the next pass tries again');
+  });
+
+  it('stops retrying a permanent failure at defaults.notify.maxAttempts', () => {
+    const t0 = Date.parse('2026-12-04T00:53:00.000Z');
+    seed(
+      [baseItem(1, { state: 'running', worktreePath: wt('job-1'), notifyThread: 'thread-1' })],
+      2,
+      { agent: 'pi', model: 'litellm/default', effort: null, notify: { maxAttempts: 2 } },
+    );
+    let calls = 0;
+    const notify = (): { ok: false; error: string } => {
+      calls++;
+      return { ok: false, error: 'send_id must be 16-80 letters, digits, - or _' };
+    };
+    const pass = (): void => {
+      runQueue(home, { run: noAgents(), cmd: 'orca-ide', now: () => t0, notify, log: (line) => logs.push(line) });
+    };
+    pass();
+    expect(loadTodos(home).items[0].notifyAttempts).toBe(1);
+    expect(loadTodos(home).items[0].notifyGaveUp).toBeUndefined();
+    pass();
+    const item = loadTodos(home).items[0];
+    expect(item.notifyAttempts).toBe(2);
+    expect(item.notifyGaveUp).toBe('2026-12-04T00:53:00.000Z');
+    expect(item.notified).toBeUndefined();
+    expect(logs.some((line) => line.includes('gave up after 2 attempt(s)'))).toBe(true);
+    // A gave-up event is not pending, so the chat CLI is not called a third time.
+    expect(pendingNotifications(loadTodos(home))).toEqual([]);
+    pass();
+    expect(calls).toBe(2);
+    expect(loadTodos(home).items[0].notifyAttempts).toBe(2);
+  });
+
+  it('keeps each item id in the one message that covers a shared thread', () => {
+    seed([
+      baseItem(1, { state: 'done', notifyThread: 'thread-1', branch: 'b/1', worktreePath: wt('job-1') }),
+      baseItem(2, { state: 'failed', error: 'boom', notifyThread: 'thread-1' }),
+    ]);
+    const { sent, notify } = recorder();
+    runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify, log: (line) => logs.push(line) });
+    expect(sent).toHaveLength(1);
+    const lines = sent[0].text.split('\n');
+    expect(lines[0]).toContain('[intec todo] #1 done');
+    expect(lines[1]).toBe('#2 failed: boom');
+    expect(lines.join('\n')).not.toContain('[intec todo] #2');
+    expect(loadTodos(home).items.map((i) => i.notified)).toEqual([['done#0'], ['failed#0']]);
+  });
+
+  it('round-trips notifyGaveUp and reads the retry cap with a safe default', () => {
+    seed([baseItem(1, {
+      state: 'done', notifyThread: 'thread-1', notifyGaveUp: '2026-12-04T00:59:00.000Z',
+      notifyAttempts: 3, notifyError: 'boom',
+    })]);
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).toContain('notifyGaveUp: 2026-12-04T00:59:00.000Z');
+    expect(loadTodos(home).items[0].notifyGaveUp).toBe('2026-12-04T00:59:00.000Z');
+    expect(resolveNotifyMaxAttempts(loadTodos(home))).toBe(3);
+    expect(pendingNotifications(loadTodos(home))).toEqual([]);
+  });
+
+  it('rejects a notify.maxAttempts outside 1..10', () => {
+    const queueDefaults = (maxAttempts: number): TodoDefaults => (
+      { agent: 'pi', model: null, effort: null, notify: { maxAttempts } }
+    );
+    expect(resolveNotifyMaxAttempts({ defaults: queueDefaults(4) })).toBe(4);
+    for (const bad of [0, 11, 2.5]) {
+      seed([baseItem(1)], 2, queueDefaults(bad));
+      expect(() => loadTodos(home)).toThrow(/maxAttempts must be an integer 1\.\.10/);
+    }
+  });
+
+  it('prints the notify state, the last error and the give-up mark in todo show', () => {
+    seed([baseItem(1, {
+      state: 'failed', error: 'boom', notifyThread: 'thread-1',
+      notifyError: 'send_id must be 16-80 letters, digits, - or _',
+      notifyAttempts: 3,
+      notifyGaveUp: '2026-12-04T00:59:00.000Z',
+    })]);
+    const text = todoShowLines(loadTodos(home).items[0], loadTodos(home)).join('\n');
+    expect(text).toContain('notify  thread thread-1 · 3/3 lần thử');
+    expect(text).toContain('lỗi cuối: send_id must be 16-80 letters, digits, - or _');
+    expect(text).toContain('đã bỏ báo chat 2026-12-04T00:59:00.000Z');
+  });
+
+  it('marks a gave-up report as bỏ in the list table and list --json', () => {
+    seed([baseItem(1, {
+      state: 'done', notifyThread: 'thread-1', notifyError: 'boom', notifyAttempts: 3,
+      notifyGaveUp: '2026-12-04T00:59:00.000Z',
+    })]);
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, { json: true }, ['list']);
+      todoCommand(home, {}, ['list']);
+    } finally {
+      console.log = original;
+    }
+    const json = JSON.parse(out[0]);
+    expect(json.items[0]).toMatchObject({
+      notifyAttempts: 3, notifyGaveUp: '2026-12-04T00:59:00.000Z',
+    });
+    expect(out.join('\n')).toContain('bỏ');
   });
 });
 

@@ -834,6 +834,43 @@ describe('http surface', () => {
     expect(denied.status).toBe(401);
   });
 
+  it('shows a gave-up report in the one-todo Markdown', async () => {
+    seedProjects();
+    saveTodos(home, {
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', model: 'litellm/m', effort: 'high' },
+      items: [{
+        id: 9,
+        projects: ['alpha'],
+        agent: 'pi',
+        model: null,
+        effort: null,
+        name: 'job-nine',
+        brief: 'Objective: x',
+        after: [],
+        state: 'failed',
+        createdAt: '2026-11-30T00:00:00.000Z',
+        worktreePath: null,
+        worktrees: [],
+        orcaSessionId: null,
+        operationId: null,
+        branch: null,
+        error: 'boom',
+        notifyThread: 'thread-9',
+        notifyError: 'send_id must be 16-80 letters, digits, - or _',
+        notifyAttempts: 3,
+        lastNotifyAt: '2026-12-04T00:58:00.000Z',
+        notifyGaveUp: '2026-12-04T00:59:00.000Z',
+      }],
+    });
+    const handle = await start();
+    const body = await (await get(handle, '/api/todos/9.md')).text();
+    expect(body).toContain('- Thread: thread-9');
+    expect(body).toContain('- Số lần lỗi liên tiếp: 3');
+    expect(body).toContain('- Đã bỏ báo chat: 2026-12-04T00:59:00.000Z');
+  });
+
   it('lists actions, events and formats in /llms.txt', async () => {
     seedProjects();
     seedQueue();
