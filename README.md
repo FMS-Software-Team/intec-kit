@@ -73,12 +73,12 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 | `intec remove <name>` | gỡ khỏi manifest + xoá bản cài trên **mọi** agent detect được (chỉ khi hash khớp lockfile); match theo `installAs`/basename hoặc `path` — một `installAs` dùng chung nhiều variant (khác `targets`) gỡ hết các entry khớp; `--delete-source` xoá luôn thư mục trong kit |
 | `intec new <name>` | scaffold skill mới (SKILL.md + frontmatter) và đăng ký vào manifest |
 | `intec project list\|add\|remove\|resolve` | quản lý registry dự án per-máy `~/.config/intec/projects.yaml` (chạy được từ mọi thư mục); `resolve <a,b> --json` trả `cwd` tuyệt đối + Orca repo id cho skill `advise-dispatch` |
-| `intec todo add\|list\|show\|review\|ask\|reply\|send\|run\|verify\|stack\|wait\|approve\|retry\|cancel\|unblock` | hàng đợi brief per-máy `~/.config/intec/todos.yaml`: xếp việc, giao qua Orca theo slot, khai báo phụ thuộc, giao thêm việc cho worker đã xong; `intec web` chạy `todo run` mỗi 90 giây |
-| `intec web` | dashboard để xem dự án, todo, task pi đang chạy; duyệt/huỷ/retry todo, đặt model/effort mặc định, và tự chạy `intec todo run` mỗi 90 giây. `passwd` đặt mật khẩu; `start`/`stop`/`status`/`restart`/`logs` chạy nền; `service install\|uninstall\|status` cài service tự khởi động |
+| `intec todo add\|list\|show\|review\|ask\|reply\|send\|run\|verify\|stack\|wait\|approve\|retry\|cancel\|unblock\|timer` | hàng đợi brief per-máy `~/.config/intec/todos.yaml`: xếp việc, giao qua Orca theo slot, khai báo phụ thuộc, giao thêm việc cho worker đã xong; `intec web` chạy `todo run` theo lịch cấu hình được (mặc định 90 giây) |
+| `intec web` | dashboard để xem dự án, todo, task pi đang chạy; duyệt/huỷ/retry todo, đặt model/effort mặc định, và tự chạy `intec todo run` theo nhịp/khung giờ trong `todos.yaml` (mặc định 90 giây, 24/7). `passwd` đặt mật khẩu; `start`/`stop`/`status`/`restart`/`logs` chạy nền; `service install\|uninstall\|status` cài service tự khởi động |
 
 ## Flags
 
-`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove) · `--cwd <path>` / `--role <role>` (project add) · `--json` (project list/resolve, todo list) · `--brief-file <f>|-` / `--project a,b` / `--model <id>` / `--effort <level>` / `--name <name>` / `--after 1,2` / `--now` (todo add) · `--all` (todo list kèm `approved`/`cancelled`) · `--thread <id>` (todo notify-test) · `--timeout <s>` / `--interval <s>` / `--ignore-input` / `--json` (todo wait) · `--json` (todo ask) · `--text-file <f>|-` (todo reply, todo send) · `--verify` (todo add) · `--dry-run` (todo verify) · `--apply` (todo stack reap) · `--review` / `--review-rounds <1-10>` / `--review-agent <id>` / `--review-model <id>` / `--review-effort <level>` (todo add, todo review) · `--yes` / `--reconfigure` / `--project <name>=<path>` / `--password-stdin` / `--model` / `--effort` (setup) · `--port <n>` (web, mặc định 4317 và **không** tự đổi port) · `--host <addr>` (web, mặc định 127.0.0.1; `0.0.0.0` mở LAN) · `--password-stdin` (web passwd) · `--lines <n>` / `--follow` (web logs)
+`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove) · `--cwd <path>` / `--role <role>` (project add) · `--json` (project list/resolve, todo list) · `--brief-file <f>|-` / `--project a,b` / `--model <id>` / `--effort <level>` / `--name <name>` / `--after 1,2` / `--now` (todo add) · `--all` (todo list kèm `approved`/`cancelled`) · `--thread <id>` (todo notify-test) · `--timeout <s>` / `--interval <s>` / `--ignore-input` / `--json` (todo wait) · `--interval <30-900>` / `--window <HH:MM-HH:MM>\|off` (todo timer set) · `--json` (todo ask) · `--text-file <f>|-` (todo reply, todo send) · `--verify` (todo add) · `--dry-run` (todo verify) · `--apply` (todo stack reap) · `--review` / `--review-rounds <1-10>` / `--review-agent <id>` / `--review-model <id>` / `--review-effort <level>` / `--review-timeout <s>` (todo add, todo review) · `--yes` / `--reconfigure` / `--project <name>=<path>` / `--password-stdin` / `--model` / `--effort` (setup) · `--port <n>` (web, mặc định 4317 và **không** tự đổi port) · `--host <addr>` (web, mặc định 127.0.0.1; `0.0.0.0` mở LAN) · `--password-stdin` (web passwd) · `--lines <n>` / `--follow` (web logs)
 
 ## Hàng đợi todo per-máy
 
@@ -128,6 +128,43 @@ Sửa bằng `intec web` → Cài đặt (có combobox model đọc từ `pi --l
 intec **không bao giờ** ghi `~/.pi/agent/settings.json` và không đọc/hiển thị `models.json` hay
 `auth.json`; danh sách model chỉ lấy từ `pi --list-models` và cache ở
 `~/.local/state/intec/models.json`.
+
+### Lịch chạy (`timer`)
+
+Mặc định `intec web` giao việc mỗi 90 giây và chạy 24/7. Thêm khối `timer` cạnh `maxParallel` khi
+cần nhịp khác hoặc chỉ muốn giao việc trong giờ làm:
+
+```yaml
+version: 1
+maxParallel: 2
+timer:
+  intervalSeconds: 60      # 30..900 giây; thiếu = 90
+  window: '08:00-18:00'    # giờ máy; thiếu hoặc chuỗi rỗng = 24/7; qua đêm: 22:00-06:00
+items: []
+```
+
+Sửa bằng CLI hoặc `intec web` → Cài đặt → Lịch chạy:
+
+```bash
+intec todo timer show                          # nhịp + khung giờ hiện tại
+intec todo timer set --interval 60 --window 08:00-18:00
+intec todo timer set --window off              # trả khung giờ về 24/7
+```
+
+Runner của `intec web` đọc lại khối này **mỗi lượt**, nên thay đổi có hiệu lực từ lượt kế mà không phải
+restart service. Lượt đang chờ giữ nhịp cũ, nên chậm nhất một khoảng bằng nhịp trước đó (tối đa 15 phút)
+nếu bạn vừa rút ngắn nhịp. Ngoài khung giờ, `intec web` **không** giao việc: todo giữ nguyên trạng thái (không bị
+`failed`/`blocked`), chỉ chờ lâu hơn cho tới khi khung mở lại, và log service ghi một dòng
+`[todo] outside the run window <khung>`. Chạy tay `intec todo run` hoặc `intec todo add --now` vẫn chạy
+bất kể khung giờ.
+
+Giá trị sai (nhịp ngoài 30..900, khung không đúng `HH:MM-HH:MM`) bị **từ chối** và file giữ nguyên; queue
+của bản 0.9.0 không có khối `timer` vẫn đọc bình thường, và bản 0.9.0 đọc được queue có khối này
+(bản cũ bỏ qua khoá lạ, và nếu nó ghi lại file thì khối `timer` mất — quay về 90 giây/24-7 chứ không hỏng).
+Khung có giờ đầu bằng giờ cuối (`00:00-00:00`) được hiểu là chạy cả ngày; giờ cuối là mốc **loại trừ**
+(`08:00-18:00` dừng ở 18:00). Nhịp 30 giây nghĩa là một dòng `outside the run window` mỗi 30 giây khi
+ngoài khung — chấp nhận được vì log của service bị xoay vòng, nhưng đừng đặt nhịp quá nhỏ nếu hiếm khi
+chạy trong khung.
 
 ### Trạng thái chạy của agent: `runs/<id>.json`
 
@@ -447,7 +484,7 @@ manager. Với `--home` khác home thật, lệnh chỉ ghi file và bỏ qua se
 | `POST /api/projects/remove` | xoá alias khỏi registry (không đụng queue/worktree) |
 | `POST /api/todos/<id>/approve\|cancel\|retry` | đúng ba thao tác của queue; web **không** tạo todo |
 | `POST /api/todos/<id>/send` | `{text}`: giao thêm việc cho todo `done`/`failed`; server spawn `intec todo send <id> --text-file -` trong tiến trình con (Orca đồng bộ + `--wait-submit` không được chặn dashboard), trả `200 {ok:true}` hoặc `400` kèm output lỗi của con |
-| `POST /api/settings` | `maxParallel` + `defaults`; runner bị khoá ở `pi` |
+| `POST /api/settings` | `maxParallel` + `defaults` + `timer` (`{ intervalSeconds?, window? }`, `null` để xoá một trường hoặc cả khối `timer: null`); runner bị khoá ở `pi` |
 
 Cho agent đọc: `/llms.txt` liệt kê cả bốn action `POST /api/todos/<id>/approve|cancel|retry|send`
 (kèm body `{text}` của `send`), schema `GET /api/events` (SSE, event mặc định `message`, mỗi khung

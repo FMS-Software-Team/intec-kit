@@ -34,6 +34,8 @@ interface Draft {
   reviewAgent: string;
   reviewModel: string | null;
   reviewEffort: Effort;
+  intervalSeconds: string;
+  runWindow: string;
 }
 
 function statusLine(dirty: boolean, saved: boolean): React.ReactNode {
@@ -52,6 +54,11 @@ const REVIEW_ROUNDS_MIN = 1;
 const REVIEW_ROUNDS_MAX = 10;
 const REVIEW_ROUNDS_DEFAULT = 4;
 
+/** Mirrors the bounds `src/todos.ts` enforces, so a typo is caught before the POST. */
+const TIMER_INTERVAL_MIN = 30;
+const TIMER_INTERVAL_MAX = 900;
+const TIMER_WINDOW_RE = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/;
+
 export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSaved: () => Promise<void> | void }) {
   const toast = useToast();
   const savedModel = snapshot.settings.defaults.model ?? null;
@@ -64,6 +71,8 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
   const savedReviewAgent = savedReview.agent ?? '';
   const savedReviewModel = savedReview.model ?? null;
   const savedReviewEffort = ((savedReview.effort as Effort) ?? '');
+  const savedIntervalSeconds = String(snapshot.settings.timer?.intervalSeconds ?? 90);
+  const savedRunWindow = snapshot.settings.timer?.window ?? '';
 
   const [maxParallel, setMaxParallel] = useState(savedParallel);
   const [model, setModel] = useState<string | null>(savedModel);
@@ -74,6 +83,8 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
   const [reviewAgent, setReviewAgent] = useState(savedReviewAgent);
   const [reviewModel, setReviewModel] = useState<string | null>(savedReviewModel);
   const [reviewEffort, setReviewEffort] = useState<Effort>(savedReviewEffort);
+  const [intervalSeconds, setIntervalSeconds] = useState(savedIntervalSeconds);
+  const [runWindow, setRunWindow] = useState(savedRunWindow);
   const [catalogue, setCatalogue] = useState<ModelCache | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -85,7 +96,8 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
   const isDirty = model !== savedModel || effort !== savedEffort || maxParallel !== savedParallel
     || notifyThread !== savedNotifyThread
     || reviewEnabled !== savedReviewEnabled || reviewRounds !== savedReviewRounds
-    || reviewAgent !== savedReviewAgent || reviewModel !== savedReviewModel || reviewEffort !== savedReviewEffort;
+    || reviewAgent !== savedReviewAgent || reviewModel !== savedReviewModel || reviewEffort !== savedReviewEffort
+    || intervalSeconds !== savedIntervalSeconds || runWindow !== savedRunWindow;
 
   /** What the queue holds right now, so "Hoàn tác" restores the last saved values. */
   function savedDraft(): Draft {
@@ -99,6 +111,8 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
       reviewAgent: savedReviewAgent,
       reviewModel: savedReviewModel,
       reviewEffort: savedReviewEffort,
+      intervalSeconds: savedIntervalSeconds,
+      runWindow: savedRunWindow,
     };
   }
 
@@ -112,6 +126,8 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     setReviewAgent(next.reviewAgent);
     setReviewModel(next.reviewModel);
     setReviewEffort(next.reviewEffort);
+    setIntervalSeconds(next.intervalSeconds);
+    setRunWindow(next.runWindow);
   }
 
   // Sync incoming SSE updates only when there are no unsaved edits in the form.
@@ -126,9 +142,11 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     setReviewAgent(savedReviewAgent);
     setReviewModel(savedReviewModel);
     setReviewEffort(savedReviewEffort);
+    setIntervalSeconds(savedIntervalSeconds);
+    setRunWindow(savedRunWindow);
   }, [
     isDirty, savedParallel, savedModel, savedEffort, savedNotifyThread, savedReviewEnabled, savedReviewRounds,
-    savedReviewAgent, savedReviewModel, savedReviewEffort,
+    savedReviewAgent, savedReviewModel, savedReviewEffort, savedIntervalSeconds, savedRunWindow,
   ]);
 
   useEffect(() => {
@@ -179,8 +197,19 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
       if (!Number.isInteger(rounds) || rounds < REVIEW_ROUNDS_MIN || rounds > REVIEW_ROUNDS_MAX) {
         throw new Error(`Số vòng review phải là số nguyên ${REVIEW_ROUNDS_MIN}..${REVIEW_ROUNDS_MAX}`);
       }
+      const interval = Number(intervalSeconds);
+      if (!Number.isInteger(interval) || interval < TIMER_INTERVAL_MIN || interval > TIMER_INTERVAL_MAX) {
+        throw new Error(`Nhịp dispatch phải là số nguyên ${TIMER_INTERVAL_MIN}..${TIMER_INTERVAL_MAX} giây`);
+      }
+      const window = runWindow.trim();
+      if (window && !TIMER_WINDOW_RE.test(window)) {
+        throw new Error('Khung giờ phải có dạng HH:MM-HH:MM (vd 08:00-18:00) hoặc để trống cho 24/7');
+      }
+      // Only a changed schedule is written: an untouched form must not create a `timer` block.
+      const timerChanged = intervalSeconds !== savedIntervalSeconds || runWindow !== savedRunWindow;
       await api.saveSettings({
         maxParallel: parallel,
+        ...(timerChanged ? { timer: { intervalSeconds: interval, window: window || null } } : {}),
         defaults: {
           model: model ?? null,
           effort: effort === '' ? null : effort,
@@ -209,7 +238,8 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     } finally {
       setBusy(false);
     }
-  }, [effort, maxParallel, model, notifyThread, onSaved, reviewAgent, reviewEffort, reviewEnabled, reviewModel, reviewRounds, toast]);
+  }, [effort, intervalSeconds, maxParallel, model, notifyThread, onSaved, reviewAgent, reviewEffort,
+    reviewEnabled, reviewModel, reviewRounds, runWindow, savedIntervalSeconds, savedRunWindow, toast]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's' && isDirty && !busy) {
@@ -231,6 +261,8 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     setReviewAgent(savedReviewAgent);
     setReviewModel(savedReviewModel);
     setReviewEffort(savedReviewEffort);
+    setIntervalSeconds(savedIntervalSeconds);
+    setRunWindow(savedRunWindow);
     setError(null);
   }
 
@@ -450,6 +482,50 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
             <p className="mt-1.5 text-[11px] text-ink-faint">
               Trường <code className="font-mono">maxParallel</code> trong <code className="font-mono">todos.yaml</code>; mục chờ phụ thuộc không chiếm slot.
             </p>
+          </div>
+
+          <div className="space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
+            <div>
+              <span className="block text-xs font-medium text-ink">Lịch chạy</span>
+              <p className="mt-1 text-[11px] text-ink-faint">
+                Nhịp và khung giờ <code className="font-mono">intec web</code> giao việc cho agent. Giá trị đọc lại mỗi lượt, nên đổi xong không cần restart service.
+              </p>
+            </div>
+
+            <div>
+              <label htmlFor="timer-interval" className="mb-1.5 block text-xs font-medium text-ink">
+                Nhịp dispatch (giây)
+              </label>
+              <Input
+                id="timer-interval"
+                type="number"
+                min={TIMER_INTERVAL_MIN}
+                max={TIMER_INTERVAL_MAX}
+                value={intervalSeconds}
+                onChange={(event) => setIntervalSeconds(event.target.value)}
+                className="w-24 text-center font-mono num"
+              />
+              <p className="mt-1.5 text-[11px] text-ink-faint">
+                {TIMER_INTERVAL_MIN}–{TIMER_INTERVAL_MAX} giây; mặc định 90.
+              </p>
+            </div>
+
+            <div>
+              <label htmlFor="timer-window" className="mb-1.5 block text-xs font-medium text-ink">
+                Khung giờ
+              </label>
+              <Input
+                id="timer-window"
+                value={runWindow}
+                onChange={(event) => setRunWindow(event.target.value)}
+                placeholder="08:00-18:00"
+                className="w-40 font-mono"
+              />
+              <p className="mt-1.5 text-[11px] text-ink-faint">
+                Giờ máy, dạng <code className="font-mono">HH:MM-HH:MM</code>; qua đêm được (<code className="font-mono">22:00-06:00</code>).
+                Để trống = chạy 24/7. Ngoài khung, todo chỉ chờ lâu hơn chứ không mất việc.
+              </p>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-sunken px-3 py-2.5">

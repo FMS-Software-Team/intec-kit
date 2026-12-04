@@ -156,6 +156,8 @@ export interface Snapshot {
   settings: {
     maxParallel: number;
     defaults: { agent: string; model: string | null; effort: string | null; notifyThread?: string | null; review?: ReviewConfig };
+    /** Dispatch schedule: seconds between passes, and the local window (`null` = 24/7). */
+    timer: { intervalSeconds: number; window: string | null };
     runner: string;
     allowedRunners: string[];
   };

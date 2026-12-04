@@ -45,6 +45,8 @@ commands:
                         openmausbot send --dry-run and prints the CLI and send id
   todo retry|cancel|approve|unblock <id>   move one todo to another state
   todo wait <id[,id]>   block until todos finish (exit 0 done, 2 failed/cancelled/blocked, 3 timeout)
+  todo timer show       print the dispatch schedule: seconds between passes and the run window
+  todo timer set        [--interval <30-900>] [--window <HH:MM-HH:MM>|off]; off/blank = 24/7
   web                   dashboard for projects, todos and running pi tasks
   web start|stop|status|restart|logs   run it in the background and control that process
   web passwd            set/change the dashboard password (TTY or --password-stdin)
@@ -81,7 +83,9 @@ options:
   --apply               todo stack reap: xoá thật các container có nhãn intec.qa=1
   --all                 todo list: include approved and cancelled
   --timeout <s>         todo wait: give up after this many seconds (default: no limit)
-  --interval <s>        todo wait: seconds between checks (default 15)
+  --interval <s>        todo wait: seconds between checks (default 15);
+                        todo timer set: dispatch interval 30-900 seconds
+  --window <HH:MM-HH:MM>|off   todo timer set: local-time run window; off = 24/7
   --yes                 setup: never ask; fail with the list of flags a non-interactive run needs
   --reconfigure         setup: ask every step again, including the ones already done
   --project <name>=<path>   setup: register a project (repeatable)

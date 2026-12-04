@@ -200,10 +200,28 @@ export interface TodoDefaults {
   notify?: NotifyConfig;
 }
 
+/**
+ * When `intec web` dispatches. Both fields are optional, so a queue written before the
+ * timer existed keeps the old 90s/24-7 behaviour.
+ */
+export interface TodoTimer {
+  /** Seconds between dispatch passes; absent means TIMER_INTERVAL_DEFAULT. */
+  intervalSeconds?: number;
+  /** `HH:MM-HH:MM` in the machine's local time; absent means 24/7. */
+  window?: string;
+}
+
+/** A settings patch can clear one field with `null`, or the whole block with `timer: null`. */
+export interface TimerPatch {
+  intervalSeconds?: number | null;
+  window?: string | null;
+}
+
 export interface TodoQueue {
   version: 1;
   maxParallel: number;
   defaults?: TodoDefaults;
+  timer?: TodoTimer;
   items: TodoItem[];
 }
 
@@ -219,6 +237,12 @@ export const NOTIFY_MAX_ATTEMPTS = 10;
 /** How long a notify record waits for a busy queue lock before it gives up loudly. */
 export const NOTIFY_LOCK_RETRY_MS = 2000;
 export const NOTIFY_LOCK_RETRY_INTERVAL_MS = 50;
+/** Rounds a review runs by default, and the hard limits `--review-rounds` accepts. */
+/** Dispatch rhythm: the default, and the range `--interval` / the Settings field accept. */
+export const TIMER_INTERVAL_DEFAULT = 90;
+export const TIMER_INTERVAL_MIN = 30;
+export const TIMER_INTERVAL_MAX = 900;
+
 /** Rounds a review runs by default, and the hard limits `--review-rounds` accepts. */
 export const REVIEW_DEFAULT_ROUNDS = 4;
 export const REVIEW_MIN_ROUNDS = 1;
@@ -553,6 +577,75 @@ function parseItem(raw: unknown, where: string): TodoItem {
   };
 }
 
+/** `HH:MM-HH:MM` on a 24-hour clock; the same shape the Settings field and `--window` accept. */
+const TIMER_WINDOW_RE = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/;
+
+export function parseTimerInterval(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)
+    || value < TIMER_INTERVAL_MIN || value > TIMER_INTERVAL_MAX) {
+    throw new Error(`${where} must be an integer between ${TIMER_INTERVAL_MIN} and ${TIMER_INTERVAL_MAX} seconds, got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+/** Blank means 24/7, so clearing the field needs no special value. */
+export function parseTimerWindow(value: unknown, where: string): string | undefined {
+  if (typeof value !== 'string') {
+    throw new Error(`${where} must be "HH:MM-HH:MM" (for example "08:00-18:00")`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (!TIMER_WINDOW_RE.test(trimmed)) {
+    throw new Error(`${where} must be "HH:MM-HH:MM" (for example "08:00-18:00"), got "${trimmed}"`);
+  }
+  return trimmed;
+}
+
+/** Only the fields the YAML actually carries, so an untouched queue gains no empty block. */
+function parseTimer(raw: unknown, where: string): TodoTimer {
+  const o = asRecord(raw, where);
+  const out: TodoTimer = {};
+  if (o.intervalSeconds !== undefined && o.intervalSeconds !== null) {
+    out.intervalSeconds = parseTimerInterval(o.intervalSeconds, `${where}.intervalSeconds`);
+  }
+  if (o.window !== undefined && o.window !== null) {
+    const window = parseTimerWindow(o.window, `${where}.window`);
+    if (window) out.window = window;
+  }
+  return out;
+}
+
+/** What the runner and the UI use: the queue values, or the documented defaults. */
+export interface ResolvedTimer {
+  intervalSeconds: number;
+  /** `null` means 24/7. */
+  window: string | null;
+}
+
+export function resolveTimer(timer: TodoTimer | undefined): ResolvedTimer {
+  return {
+    intervalSeconds: timer?.intervalSeconds ?? TIMER_INTERVAL_DEFAULT,
+    window: timer?.window ?? null,
+  };
+}
+
+/**
+ * True when `date` falls inside the window. The end is exclusive, and a window that
+ * crosses midnight (`22:00-06:00`) is inside when it is after the start or before the end.
+ */
+export function isWithinWindow(window: string, date: Date): boolean {
+  const match = TIMER_WINDOW_RE.exec(window.trim());
+  // A window that cannot be read never blocks the queue; loadTodos rejects it before this runs.
+  if (!match) return true;
+  const minutes = (hour: string, minute: string): number => Number(hour) * 60 + Number(minute);
+  const start = minutes(match[1], match[2]);
+  const end = minutes(match[3], match[4]);
+  if (start === end) return true;
+  const now = date.getHours() * 60 + date.getMinutes();
+  if (start < end) return now >= start && now < end;
+  return now >= start || now < end;
+}
+
 /** Absent file = an empty queue with the default slot count. */
 export function loadTodos(home: string): TodoQueue {
   const file = todosPath(home);
@@ -575,7 +668,14 @@ export function loadTodos(home: string): TodoQueue {
   items.sort((a, b) => a.id - b.id);
   assertDependencies(items);
   const defaults = parseDefaults(raw.defaults, `${file}: defaults`);
-  return { version: 1, maxParallel, defaults, items };
+  const timer = raw.timer === undefined || raw.timer === null ? undefined : parseTimer(raw.timer, `${file}: timer`);
+  return {
+    version: 1,
+    maxParallel,
+    defaults,
+    items,
+    ...(timer && Object.keys(timer).length ? { timer } : {}),
+  };
 }
 
 function serializeItem(item: TodoItem): Record<string, unknown> {
@@ -672,6 +772,7 @@ export function saveTodos(home: string, queue: TodoQueue): string {
       version: queue.version,
       maxParallel: queue.maxParallel,
       defaults: queue.defaults ?? DEFAULT_DEFAULTS,
+      ...(queue.timer && Object.keys(queue.timer).length ? { timer: queue.timer } : {}),
       items: queue.items.map(serializeItem),
     },
     { lineWidth: 0 },
@@ -833,6 +934,27 @@ export interface QueueSettings {
   maxParallel?: number;
   /** `review: null` removes the review block from the defaults. */
   defaults?: Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread'>> & { review?: ReviewConfig | null };
+  /** `timer: null` removes the block; a field set to `null` clears just that field. */
+  timer?: TimerPatch | null;
+}
+
+/** Validates a timer patch and keeps every field the patch does not name. */
+function mergeTimer(current: TodoTimer | undefined, patch: TimerPatch | null): TodoTimer | undefined {
+  if (patch === null) return undefined;
+  const next: TodoTimer = { ...(current ?? {}) };
+  if ('intervalSeconds' in patch) {
+    if (patch.intervalSeconds === null || patch.intervalSeconds === undefined) delete next.intervalSeconds;
+    else next.intervalSeconds = parseTimerInterval(patch.intervalSeconds, 'timer.intervalSeconds');
+  }
+  if ('window' in patch) {
+    if (patch.window === null) delete next.window;
+    else {
+      const window = parseTimerWindow(patch.window, 'timer.window');
+      if (window) next.window = window;
+      else delete next.window;
+    }
+  }
+  return Object.keys(next).length ? next : undefined;
 }
 
 /** Only the keys a settings patch actually names survive, so a partial save keeps the rest. */
@@ -902,6 +1024,11 @@ export function updateQueueSettings(home: string, patch: QueueSettings): TodoQue
         throw new Error(`runner "${next.agent}" is not supported (expected: ${ALLOWED_RUNNERS.join(', ')})`);
       }
       queue.defaults = next;
+    }
+    if ('timer' in patch) {
+      const timer = mergeTimer(queue.timer, patch.timer ?? null);
+      if (timer) queue.timer = timer;
+      else delete queue.timer;
     }
     saveTodos(home, queue);
     return queue;
