@@ -445,7 +445,11 @@ worktree/model, spawn lỗi) cũng được ghi `blocked` để có đúng một
 
 Giới hạn: không review todo đang `running`; mỗi todo một cuộc review tại một thời điểm (lock riêng);
 không có `worktreePath` thì không review; reviewer chạy `--surface terminal` trong worktree của todo
-nên cần model review cấu hình (`review.model` hoặc `defaults.review.model`/`runner.model`).
+nên cần model review cấu hình (`review.model` hoặc `defaults.review.model`/`runner.model`). Reviewer mở
+terminal cùng agent trong cùng worktree, nên `review.reviewerTerminals` giữ mọi handle reviewer của các
+attempt; tất cả bị loại khỏi danh sách terminal của worker (`send`, `reply`, chọn `main`), và khi mở
+attempt mới intec đóng best-effort các terminal reviewer cũ trước khi launch reviewer mới (đóng lỗi chỉ
+ghi log, không chặn review).
 
 Cách giao dùng đúng lệnh Orca của skill: `worktree create --repo id:<id> --name <name> --no-parent` cho từng repo phụ (`--setup skip`, không agent), rồi repo chính kèm `--agent/--model/--effort/--prompt "/ak-cook\n\n<ghi chú chạy không người trông>\n\n<brief + worktree repo phụ>"`. Ghi chú đó dặn agent tự quyết, ghi giả định vào báo cáo, và chỉ dừng hỏi khi thật sự bị chặn; câu hỏi khi đó hiện ở `intec todo ask`. Giao xong khi `result.launch.prompt.outcome` là `handed-to-terminal` hoặc `journaled`; mất phản hồi thì replay đúng lệnh cũ với `--retry-launch <operationId>`; lỗi khác thì đánh `failed` kèm nguyên văn lỗi và không tự retry.
 

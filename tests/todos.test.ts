@@ -2160,6 +2160,8 @@ describe('review conversation', () => {
     sends: string[][];
     launches: string[][];
     reads: string[][];
+    /** Handles closed by the review, in order. */
+    closes: string[];
   }
 
   interface ReviewFakeOptions {
@@ -2169,18 +2171,26 @@ describe('review conversation', () => {
     failSend?: string | null;
     /** Seed a reviewer terminal left open by an earlier run, so the review reuses it. */
     storedReviewer?: boolean;
+    /** Extra live terminals in the same worktree, e.g. reviewers of earlier attempts. */
+    extraTerminals?: string[];
+    /** Make `terminal close` fail, so a review has to go on with a terminal still open. */
+    failClose?: string | null;
   }
 
   function reviewOrca(options: ReviewFakeOptions = {}): ReviewFake {
     const sends: string[][] = [];
     const launches: string[][] = [];
     const reads: string[][] = [];
+    const closes: string[] = [];
     const queue = new Map(Object.entries(options.replies ?? {}).map(([key, value]) => [key, [...value]]));
     const states = [...(options.transcriptStates ?? [])];
     const current: Record<string, string> = {};
     const terminals: { handle: string; connected: boolean; writable: boolean; agentIdentity: string | null }[] = [
       { handle: 'term-main', connected: true, writable: true, agentIdentity: 'pi' },
       ...(options.storedReviewer ? [{ handle: 'term-rev', connected: true, writable: true, agentIdentity: 'pi' }] : []),
+      ...(options.extraTerminals ?? []).map((handle) => ({
+        handle, connected: true, writable: true, agentIdentity: 'pi' as string | null,
+      })),
     ];
     const next = (handle: string): string => {
       const queued = queue.get(handle)?.shift() ?? '';
@@ -2197,6 +2207,14 @@ describe('review conversation', () => {
       }
       if (args[0] === 'terminal' && args[1] === 'list') {
         return JSON.stringify({ ok: true, result: { terminals } });
+      }
+      if (args[0] === 'terminal' && args[1] === 'close') {
+        if (options.failClose) throw new Error(options.failClose);
+        const handle = args[args.indexOf('--terminal') + 1];
+        closes.push(handle);
+        const at = terminals.findIndex((terminal) => terminal.handle === handle);
+        if (at >= 0) terminals.splice(at, 1);
+        return JSON.stringify({ ok: true, result: {} });
       }
       if (args[0] === 'terminal' && args[1] === 'send') {
         if (options.failSend) throw new Error(options.failSend);
@@ -2264,7 +2282,7 @@ describe('review conversation', () => {
       }
       throw new Error(`unexpected Orca call: ${args.join(' ')}`);
     };
-    return { run, sends, launches, reads };
+    return { run, sends, launches, reads, closes };
   }
 
   /** A clock that only moves when the loop waits, so a missing reply times out instead of hanging. */
@@ -2594,6 +2612,78 @@ describe('review conversation', () => {
     expect(orca.launches[0][orca.launches[0].indexOf('--prompt') + 1]).toContain('attempt=2');
     expect(item.review?.attempt).toBe(2);
     expect(item.review?.state).toBe('agreed');
+  });
+
+  it('closes the reviewer terminals of earlier attempts before launching a new one', () => {
+    const orca = reviewOrca({
+      extraTerminals: ['term-old', 'term-new'],
+      replies: { 'term-rev': [verdict(true)], 'term-main': [answer()] },
+    });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      review: {
+        state: 'blocked', round: 2, attempt: 2, messages: [],
+        reviewerTerminal: 'term-new', reviewerTerminals: ['term-old', 'term-new'],
+      },
+    })]);
+    const item = review(1, { run: orca.run });
+    expect(orca.closes).toEqual(['term-old', 'term-new']);
+    expect(orca.launches).toHaveLength(1);
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.mainTerminal).toBe('term-main');
+    // The new reviewer joins the list, so no attempt's terminal can pass as the worker later.
+    expect(item.review?.reviewerTerminals).toEqual(['term-old', 'term-new', 'term-rev']);
+  });
+
+  it('keeps the worker unambiguous while several reviewer terminals are open', () => {
+    const orca = reviewOrca({
+      extraTerminals: ['term-old', 'term-new'],
+      replies: { 'term-new': [verdict(true)], 'term-main': [answer()] },
+    });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      review: {
+        state: 'running', round: 1, attempt: 1, messages: [],
+        reviewerTerminal: 'term-new', reviewerTerminals: ['term-old', 'term-new'],
+      },
+    })]);
+    const item = review(1, { run: orca.run });
+    // Without the list, three terminals of the same agent would read as "2 could be the worker".
+    expect(item.review?.mainTerminal).toBe('term-main');
+    expect(orca.launches).toEqual([]);
+    expect(orca.closes).toEqual([]);
+    expect(orca.sends.map((args) => args[args.indexOf('--terminal') + 1])).toEqual(['term-new', 'term-main']);
+    expect(item.review?.state).toBe('agreed');
+  });
+
+  it('still reviews when an earlier reviewer terminal cannot be closed', () => {
+    const orca = reviewOrca({
+      extraTerminals: ['term-old'],
+      failClose: 'the terminal is already gone',
+      replies: { 'term-rev': [verdict(true)], 'term-main': [answer()] },
+    });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      review: { state: 'blocked', round: 1, attempt: 1, messages: [], reviewerTerminal: 'term-old' },
+    })]);
+    const item = review(1, { run: orca.run });
+    expect(logs.join('\n')).toContain('không đóng được terminal reviewer term-old');
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.reviewerTerminal).toBe('term-rev');
+  });
+
+  it('reads a review that names only one reviewer terminal as a list of one', () => {
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: wt(),
+      review: { state: 'agreed', round: 1, attempt: 1, messages: [], reviewerTerminal: 'term-rev' },
+    })]);
+    expect(loadTodos(home).items[0].review?.reviewerTerminals).toEqual(['term-rev']);
+    const queue = loadTodos(home);
+    queue.items[0].review!.reviewerTerminals = ['term-old', 'term-new'];
+    saveTodos(home, queue);
+    // The single handle is still the current reviewer, so reading it back unions both forms.
+    expect(loadTodos(home).items[0].review?.reviewerTerminals).toEqual(['term-old', 'term-new', 'term-rev']);
   });
 
   it('launches a new reviewer when the stored reviewer terminal is gone', () => {

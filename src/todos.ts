@@ -106,6 +106,12 @@ export interface TodoReview {
   /** Handles of the two sessions, so a later round types into the right terminal. */
   mainTerminal?: string;
   reviewerTerminal?: string;
+  /**
+   * Every reviewer terminal this todo has opened, oldest first. A reviewer opens a terminal of the
+   * same agent in the same worktree, so all of them must be excluded from the worker's candidates.
+   * Older records only carry `reviewerTerminal`; that reads as a list of one.
+   */
+  reviewerTerminals?: string[];
   /** Pid of the detached `intec todo review` child that owns this attempt. */
   pid?: number;
   /** When this attempt was claimed (or started by hand). */
@@ -638,6 +644,11 @@ function parseReview(raw: unknown, where: string): TodoReview {
   const reopen = o.reopen === true;
   const mainTerminal = optionalString(o.mainTerminal);
   const reviewerTerminal = optionalString(o.reviewerTerminal);
+  // The single handle is the older form of the same fact, so both read as one list.
+  const reviewerTerminals = [...new Set([
+    ...optionalStringList(o.reviewerTerminals, `${where}.reviewerTerminals`),
+    ...(reviewerTerminal ? [reviewerTerminal] : []),
+  ])];
   const pid = o.pid === undefined ? undefined : optionalCount(o.pid, `${where}.pid`);
   const startedAt = optionalString(o.startedAt);
   const logPath = optionalString(o.logPath);
@@ -650,6 +661,7 @@ function parseReview(raw: unknown, where: string): TodoReview {
     ...(reopen ? { reopen: true } : {}),
     ...(mainTerminal ? { mainTerminal } : {}),
     ...(reviewerTerminal ? { reviewerTerminal } : {}),
+    ...(reviewerTerminals.length ? { reviewerTerminals } : {}),
     ...(pid === undefined ? {} : { pid }),
     ...(startedAt ? { startedAt } : {}),
     ...(logPath ? { logPath } : {}),
@@ -902,6 +914,7 @@ function serializeReview(review: TodoReview): Record<string, unknown> {
     ...(review.reopen ? { reopen: true } : {}),
     ...(review.mainTerminal ? { mainTerminal: review.mainTerminal } : {}),
     ...(review.reviewerTerminal ? { reviewerTerminal: review.reviewerTerminal } : {}),
+    ...(review.reviewerTerminals?.length ? { reviewerTerminals: review.reviewerTerminals } : {}),
     ...(review.pid === undefined ? {} : { pid: review.pid }),
     ...(review.startedAt ? { startedAt: review.startedAt } : {}),
     ...(review.logPath ? { logPath: review.logPath } : {}),
@@ -3174,11 +3187,16 @@ function ownAgentTerminals(item: TodoItem, cmd: string, run: OrcaRun): string[] 
 
 /**
  * Terminals the review already claimed. A reviewer opens a terminal of the same agent in the same
- * worktree, so it must never be mistaken for the worker, whether or not the review was reused.
+ * worktree, so every handle it ever used must never be mistaken for the worker, whether or not the
+ * review was reused; a record written before the list existed names only one.
  */
 function reviewerHandles(item: TodoItem): string[] {
-  const handle = item.review?.reviewerTerminal;
-  return typeof handle === 'string' && handle ? [handle] : [];
+  const review = item.review;
+  if (!review) return [];
+  return [...new Set([
+    ...(review.reviewerTerminals ?? []),
+    ...(review.reviewerTerminal ? [review.reviewerTerminal] : []),
+  ].filter((handle): handle is string => typeof handle === 'string' && handle.length > 0))];
 }
 
 /** The live, writable terminal of the todo's agent in its main worktree. */
@@ -4093,6 +4111,29 @@ function partyTerminal(item: TodoItem, exclude: string | null, cmd: string, run:
     : `todo #${item.id}: ${count} terminals could be the ${role}; close the extra ones, then review again`);
 }
 
+/**
+ * Best-effort close of the reviewer terminals an earlier attempt left behind: one worktree holding
+ * several reviewers makes the worker itself ambiguous, and a closed one never answers again.
+ */
+function closeReviewerTerminals(
+  item: TodoItem,
+  handles: readonly string[],
+  cmd: string,
+  run: OrcaRun,
+  log: (line: string) => void,
+): void {
+  for (const handle of handles) {
+    try {
+      const out = run(cmd, ['terminal', 'close', '--terminal', handle, '--json']);
+      const parsed = out.trim() ? asRecord(JSON.parse(out), 'orca terminal close output') : {};
+      if (parsed.ok === false) throw new Error(errorMessageOf(parsed));
+    } catch (e) {
+      // A terminal that is already gone is fine; the exclusion list still keeps it out of the way.
+      log(`todo #${item.id}: không đóng được terminal reviewer ${handle} (attempt trước): ${errorText(e)}`);
+    }
+  }
+}
+
 export interface ReviewPatch {
   state?: ReviewState;
   round?: number;
@@ -4101,6 +4142,8 @@ export interface ReviewPatch {
   error?: string | null;
   mainTerminal?: string;
   reviewerTerminal?: string;
+  /** The full list of reviewer terminals, replacing whatever the record had. */
+  reviewerTerminals?: string[];
   reviewerSessionId?: string | null;
   pid?: number | null;
   startedAt?: string | null;
@@ -4150,6 +4193,11 @@ function applyReviewPatch(home: string, id: number, patch: ReviewPatch): TodoRev
   }
   if (patch.mainTerminal) review.mainTerminal = patch.mainTerminal;
   if (patch.reviewerTerminal) review.reviewerTerminal = patch.reviewerTerminal;
+  if (patch.reviewerTerminals) {
+    const handles = [...new Set(patch.reviewerTerminals.filter(Boolean))];
+    if (handles.length) review.reviewerTerminals = handles;
+    else delete review.reviewerTerminals;
+  }
   if (patch.reviewerSessionId !== undefined) {
     if (patch.reviewerSessionId) item.reviewOrcaSessionId = patch.reviewerSessionId;
     else delete item.reviewOrcaSessionId;
@@ -4548,10 +4596,14 @@ function runReview(
   const previous = item.review;
   const handles = liveHandles(item, cmd, run);
   const storedReviewer = previous?.reviewerTerminal ?? null;
+  const storedReviewers = reviewerHandles(item);
   const storedSession = item.reviewOrcaSessionId ?? null;
   // A reviewer still open in the worktree keeps its conversation; pi launches return no session id,
   // so the terminal handle alone decides whether the old reviewer is still there.
   const reuse = reuseAllowed && Boolean(storedReviewer && handles.includes(storedReviewer));
+  // A fresh attempt must not leave the previous reviewer open: it is a second terminal of the same
+  // agent in this worktree, which is exactly what makes the worker look ambiguous.
+  if (!reuse) closeReviewerTerminals(item, storedReviewers, cmd, run, log);
   // The reviewer's terminal never counts as a candidate for the worker, reused or not.
   const mainTerminal = partyTerminal(item, storedReviewer, cmd, run, 'worker (main)');
   patchReview(home, item.id, { state: 'running', round: 1, error: null, mainTerminal, attempt });
@@ -4571,6 +4623,8 @@ function runReview(
     noteTyped(reviewer, prompt);
     patchReview(home, item.id, {
       reviewerTerminal: launched.agentHandle ?? undefined,
+      // Every attempt's reviewer stays listed, so none of them can pass as the worker later.
+      reviewerTerminals: [...new Set([...storedReviewers, ...(launched.agentHandle ? [launched.agentHandle] : [])])],
       reviewerSessionId: launched.orcaSessionId,
       attempt,
     });
