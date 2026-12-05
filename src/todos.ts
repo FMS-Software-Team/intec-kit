@@ -2115,19 +2115,36 @@ export interface ReviewSpawnResult {
 }
 
 /** Test seam: starts the detached child that runs one review attempt. */
-export type ReviewSpawn = (job: ReviewJob & { home: string }) => ReviewSpawnResult;
+export type ReviewSpawn = (
+  job: ReviewJob & { home: string },
+  extra?: { reviewTimeoutMs?: number },
+) => ReviewSpawnResult;
+
+/**
+ * The argv of one detached review child. Exported so a test can prove the child is told which
+ * attempt to own and which ceiling to use, without spawning a real process.
+ */
+export function reviewChildArgs(
+  cli: string,
+  job: ReviewJob & { home: string },
+  extra: { reviewTimeoutMs?: number } = {},
+): string[] {
+  const args = [cli, 'todo', 'review', String(job.id), '--attempt', String(job.attempt)];
+  // A one-run ceiling belongs to the run, so it travels to the child that actually reviews.
+  if (extra.reviewTimeoutMs) args.push('--review-timeout', String(Math.round(extra.reviewTimeoutMs / 1000)));
+  // The queue is per-machine, so a service for another home must name it explicitly.
+  if (path.resolve(job.home) !== path.resolve(os.homedir())) args.push('--home', job.home);
+  return args;
+}
 
 /** Starts `intec todo review <id> --attempt <n>` detached, with its output in the review log. */
-function defaultSpawnReview(job: ReviewJob & { home: string }): ReviewSpawnResult {
+function defaultSpawnReview(job: ReviewJob & { home: string }, extra: { reviewTimeoutMs?: number } = {}): ReviewSpawnResult {
   fs.mkdirSync(path.dirname(job.logPath), { recursive: true });
   const fd = fs.openSync(job.logPath, 'a');
   try {
     const cli = process.argv[1];
     if (!cli) throw new Error('cannot locate the intec CLI to start a review child');
-    const args = [cli, 'todo', 'review', String(job.id), '--attempt', String(job.attempt)];
-    // The queue is per-machine, so a service for another home must name it explicitly.
-    if (path.resolve(job.home) !== path.resolve(os.homedir())) args.push('--home', job.home);
-    const child = spawn(process.execPath, args, {
+    const child = spawn(process.execPath, reviewChildArgs(cli, job, extra), {
       cwd: process.cwd(),
       detached: true,
       stdio: ['ignore', fd, fd],
@@ -4408,6 +4425,91 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
     // `agreed` and `blocked` both report immediately; a failed send stays queued for the next pass.
     flushReviewNotifications(home, id, options, log);
   }
+}
+
+/** Result of opening one review attempt as a detached child. */
+export interface StartedReview {
+  item: TodoItem;
+  attempt: number;
+  /** Pid of the detached child; null when it could not start (the attempt is then blocked). */
+  pid: number | null;
+  logPath: string;
+}
+
+/**
+ * Opens one review attempt as a detached child, exactly as a queue pass does, so closing the
+ * terminal that asked for the review no longer kills it. The attempt is claimed under the queue
+ * lock before the spawn, so the queue shows `queued` with the pid while the child owns it. A child
+ * that cannot start ends that attempt at `blocked` with the real reason, never at `queued`.
+ */
+export function startReviewAttempt(home: string, id: number, options: ReviewOptions = {}): StartedReview {
+  const log = options.log ?? (() => {});
+  const spawnReview = options.spawnReview ?? defaultSpawnReview;
+  const now = (options.now ?? Date.now)();
+  // Fail in front of the person who asked: a todo that cannot be reviewed never reaches a spawn.
+  const before = requireTodo(loadTodos(home), id);
+  const registry = registryFor(home, log).registry;
+  assertReviewable(before, verifyConfigOf(registry, before));
+  if (!normalizeOptional(before.worktreePath)) {
+    throw new Error(`todo #${id} has no worktree to review; the worker never created one`);
+  }
+  if (!resolveReview(before, loadTodos(home), registry).model) {
+    throw new Error(missingModelError(before.projects[0], REVIEW_MODEL_KEYS));
+  }
+  const claim = withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id);
+    const previous = item.review;
+    if (previous && (previous.state === 'queued' || previous.state === 'running')) {
+      // Re-claiming the same attempt is how a lost child is replaced; a different one would race it.
+      if (options.attempt !== previous.attempt) {
+        throw new Error(`todo #${id}: review attempt ${previous.attempt} đang ${previous.state}; chờ nó kết luận rồi review lại`);
+      }
+    }
+    const attempt = options.attempt ?? (previous?.attempt ?? 0) + 1;
+    const logPath = reviewLogPath(home, id, attempt);
+    const review: TodoReview = previous ?? blankReview();
+    // The mail stays as history for the reviewer prompt; round/pid belong to this attempt alone.
+    review.state = 'queued';
+    review.round = 0;
+    review.attempt = attempt;
+    review.startedAt = new Date(now).toISOString();
+    review.logPath = logPath;
+    delete review.pid;
+    delete review.error;
+    delete review.reopen;
+    item.review = review;
+    saveTodos(home, queue);
+    return { attempt, logPath };
+  }, log);
+
+  const job = { id, attempt: claim.attempt, logPath: claim.logPath, home };
+  let pid: number | null = null;
+  let reason = 'không spawn được tiến trình review';
+  try {
+    const spawned = spawnReview(job, {
+      ...(options.reviewTimeoutMs === undefined ? {} : { reviewTimeoutMs: options.reviewTimeoutMs }),
+    });
+    pid = spawned.pid;
+    if (!pid && spawned.error) reason = spawned.error;
+  } catch (e) {
+    reason = errorText(e);
+  }
+  if (!pid) {
+    blockReviewJob(home, job, reason, log);
+    flushReviewNotifications(home, id, options, log);
+    return { item: requireTodo(loadTodos(home), id), attempt: claim.attempt, pid: null, logPath: claim.logPath };
+  }
+  // Record the pid only while this attempt still owns the review, as a queue pass does.
+  withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = queue.items.find((entry) => entry.id === id);
+    if (!item?.review || item.review.attempt !== claim.attempt) return;
+    item.review.pid = pid;
+    saveTodos(home, queue);
+  }, log);
+  log(`todo #${id}: review attempt ${claim.attempt} chạy nền (pid ${pid}, log ${claim.logPath})`);
+  return { item: requireTodo(loadTodos(home), id), attempt: claim.attempt, pid, logPath: claim.logPath };
 }
 
 /**

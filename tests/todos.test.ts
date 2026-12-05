@@ -16,6 +16,7 @@ import {
   type ReviewSpawn,
   findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE, failReview,
   updateQueueSettings, waitForTodos, SEND_GRACE_MS, parseMailBlocks, buildReviewPrompt, resolveReview, resolveTurnTimeoutSeconds, reviewTodo, todoShowLines,
+  startReviewAttempt, reviewChildArgs,
   REVIEW_HISTORY_BUDGET,
   type AgentRow, type ReviewConfig, type TodoDefaults, type TodoItem, type TodoMail, type TodoQueue,
 } from '../src/todos.js';
@@ -2031,6 +2032,105 @@ describe('review config', () => {
     expect(resolveReviewer(runnerOnly, queue.items[0], { defaults: undefined })).toMatchObject({
       model: 'litellm/only-runner',
     });
+  });
+});
+
+describe('review start detached', () => {
+  const wt = (): string => worktreeFor('job-1');
+  const done = (overrides: Partial<TodoItem> = {}): TodoItem => baseItem(1, {
+    state: 'done',
+    worktreePath: wt(),
+    branch: 'feat/job-1',
+    orcaSessionId: 's-main',
+    ...overrides,
+  });
+  const seedReview = (items: TodoItem[]): void => seed(
+    items,
+    2,
+    { agent: 'pi', model: 'litellm/m', effort: null, review: { enabled: true } },
+  );
+
+  it('claims the attempt under the queue lock and starts the child detached', () => {
+    seedReview([done()]);
+    const spawned: { id: number; attempt: number; logPath: string; timeout?: number }[] = [];
+    const started = startReviewAttempt(home, 1, {
+      cmd: 'orca-ide',
+      log: (line) => logs.push(line),
+      reviewTimeoutMs: 90_000,
+      spawnReview: (job, extra) => {
+        spawned.push({ id: job.id, attempt: job.attempt, logPath: job.logPath, timeout: extra?.reviewTimeoutMs });
+        return { pid: 4242 };
+      },
+    });
+    expect(spawned).toEqual([{ id: 1, attempt: 1, logPath: reviewLogPath(home, 1, 1), timeout: 90_000 }]);
+    expect(started.pid).toBe(4242);
+    const review = loadTodos(home).items[0].review;
+    expect(review?.state).toBe('queued');
+    expect(review?.attempt).toBe(1);
+    expect(review?.pid).toBe(4242);
+    expect(review?.logPath).toBe(reviewLogPath(home, 1, 1));
+    expect(review?.startedAt).toBeDefined();
+    expect(logs.join('\n')).toContain('chạy nền (pid 4242');
+  });
+
+  it('tells the child which id, attempt, ceiling and home to use', () => {
+    const args = reviewChildArgs('/cli.js', { id: 3, attempt: 2, logPath: '/log', home }, { reviewTimeoutMs: 90_000 });
+    expect(args).toEqual([
+      '/cli.js', 'todo', 'review', '3', '--attempt', '2', '--review-timeout', '90', '--home', home,
+    ]);
+    // No ceiling means no flag at all: the child resolves it from the queue as usual.
+    expect(reviewChildArgs('/cli.js', { id: 3, attempt: 1, logPath: '/log', home })).toEqual([
+      '/cli.js', 'todo', 'review', '3', '--attempt', '1', '--home', home,
+    ]);
+  });
+
+  it('refuses before spawning when the todo cannot be reviewed', () => {
+    seedReview([done({ worktreePath: null })]);
+    let spawned = 0;
+    expect(() => startReviewAttempt(home, 1, {
+      log: (line) => logs.push(line),
+      spawnReview: () => { spawned += 1; return { pid: 1 }; },
+    })).toThrow(/no worktree to review/);
+    expect(spawned).toBe(0);
+  });
+
+  it('blocks the attempt with the real reason when the child cannot start', () => {
+    seedReview([done()]);
+    const started = startReviewAttempt(home, 1, {
+      log: (line) => logs.push(line),
+      spawnReview: () => ({ pid: null, error: 'spawn EACCES' }),
+    });
+    expect(started.pid).toBeNull();
+    const review = loadTodos(home).items[0].review;
+    // Never left at `queued`: a person can see the failure and retry it.
+    expect(review?.state).toBe('blocked');
+    expect(review?.error).toContain('spawn EACCES');
+    expect(review?.pid).toBeUndefined();
+  });
+
+  it('opens the next attempt when the previous one is settled', () => {
+    seedReview([done({ review: { state: 'blocked', round: 2, attempt: 2, messages: [], error: 'round limit' } })]);
+    const spawned: number[] = [];
+    startReviewAttempt(home, 1, {
+      log: (line) => logs.push(line),
+      spawnReview: (job) => { spawned.push(job.attempt); return { pid: 99 }; },
+    });
+    expect(spawned).toEqual([3]);
+    const review = loadTodos(home).items[0].review;
+    expect(review?.attempt).toBe(3);
+    expect(review?.state).toBe('queued');
+    expect(review?.round).toBe(0);
+    expect(review?.error).toBeUndefined();
+  });
+
+  it('keeps the foreground review behind --wait', () => {
+    // A todo without a worktree fails inside reviewTodo itself, before any Orca call.
+    seedReview([done({ worktreePath: null })]);
+    expect(() => todoCommand(home, { wait: true }, ['review', '1'])).toThrow(/review blocked/);
+    const review = loadTodos(home).items[0].review;
+    expect(review?.state).toBe('blocked');
+    expect(review?.error).toContain('worktree');
+    expect(review?.pid).toBeUndefined();
   });
 });
 

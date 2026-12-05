@@ -19,6 +19,7 @@ import { expandHome, globalPrefix } from './paths.js';
 import {
   addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile, requireTodo,
   replyTodo, resolveReviewer, resolveRunner, resolveTimer, retryTodo, reviewTodo, runQueue, sendTodo,
+  startReviewAttempt,
   todosNeedingInput, todosPath, todoShowLines, unblockTodo, updateQueueSettings, verifyConfigOf, verifyTodo,
   waitForTodos, REVIEW_DEFAULT_ROUNDS, REVIEW_MAX_ROUNDS, REVIEW_MAX_TURN_TIMEOUT_S, REVIEW_MIN_ROUNDS,
   REVIEW_MIN_TURN_TIMEOUT_S, TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
@@ -405,7 +406,8 @@ commands:
   review <id>           run the two-session review now: one reviewer beside the worker
                         in the same worktree, exchanging mail until both agree;
                         opens a new attempt (--attempt <n> is the settled child's claim)
-                        [--review-timeout <giây>]
+                        and runs it detached by default, so closing this terminal is safe
+                        [--review-timeout <giây>] [--wait] (--wait keeps it in this process)
   reply <id> <answer>   type the answer into that agent's terminal and submit it
                         (or --text-file <f>|-)
   send <id> <request>   hand more work to a done/failed worker and run it again: types
@@ -757,19 +759,39 @@ function todoShow(home: string, arg: string | undefined): void {
   for (const line of todoShowLines(requireTodo(queue, id), queue, registry)) console.log(line);
 }
 
-/** The manual entry point: ignores `review.enabled` but still refuses a todo that is running. */
+/**
+ * The manual entry point: ignores `review.enabled` but still refuses a todo that is running.
+ * Detached by default, because a review outlives the terminal that asked for it; `--wait` keeps
+ * the old foreground behaviour for a person who wants the tree printed in place.
+ */
 function todoReview(home: string, arg: string | undefined, flags: Record<string, string | boolean>): void {
-  const id = parseTodoId(arg, 'usage: intec todo review <id> [--review-timeout <giây>] [--attempt <n>]');
+  const usage = 'usage: intec todo review <id> [--wait] [--review-timeout <giây>] [--attempt <n>]';
+  const id = parseTodoId(arg, usage);
   const seconds = parseReviewTimeoutFlag(optionalFlag(flags, 'review-timeout'));
   const attempt = parseAttemptFlag(optionalFlag(flags, 'attempt'));
-  const item = reviewTodo(home, id, {
-    log: (line) => console.log(line),
+  const runFlags = {
+    log: (line: string) => console.log(line),
     ...(seconds === undefined ? {} : { reviewTimeoutMs: seconds * 1000 }),
     ...(attempt === undefined ? {} : { attempt }),
-  });
-  const review = item.review;
-  console.log(`review #${item.id}: ${review?.state ?? 'idle'} attempt ${review?.attempt ?? 0} — ${review?.messages.length ?? 0} mail, ${review?.round ?? 0} round(s)`);
-  for (const line of todoShowLines(item, loadTodos(home), readRegistry(home).registry)) console.log(line);
+  };
+  if (flags.wait === true) {
+    const item = reviewTodo(home, id, runFlags);
+    const review = item.review;
+    console.log(`review #${item.id}: ${review?.state ?? 'idle'} attempt ${review?.attempt ?? 0} — ${review?.messages.length ?? 0} mail, ${review?.round ?? 0} round(s)`);
+    for (const line of todoShowLines(item, loadTodos(home), readRegistry(home).registry)) console.log(line);
+    return;
+  }
+  const started = startReviewAttempt(home, id, runFlags);
+  if (started.pid === null) {
+    const reason = started.item.review?.error ?? 'không spawn được tiến trình review';
+    console.log(`review #${id}: blocked attempt ${started.attempt} — ${reason}`);
+    console.log(`  log ${started.logPath}`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`review #${id}: queued attempt ${started.attempt} (pid ${started.pid}) — chạy nền, đóng terminal vẫn tiếp tục`);
+  console.log(`  log ${started.logPath}`);
+  console.log(`  xem: intec todo show ${id}`);
 }
 
 function todoAsk(home: string, flags: Record<string, string | boolean>): void {
