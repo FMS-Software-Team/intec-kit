@@ -433,7 +433,7 @@ export interface ServiceRefreshResult {
 export const REQUIRED_UNIT_DIRECTIVES = ['KillMode=process'];
 
 /** Idempotent text upgrade for an installed unit; anything it cannot anchor on is left alone. */
-export function upgradeUnitText(text: string): string {
+export function upgradeUnitText(text: string): { text: string; skipped: string | null } {
   const lines = text.split('\n');
   // A unit that already names the directive is left alone, even with another value: an explicit
   // choice by the operator beats this release's default.
@@ -441,11 +441,16 @@ export function upgradeUnitText(text: string): string {
     const key = `${directive.split('=')[0]}=`;
     return !lines.some((line) => line.startsWith(key));
   });
-  if (missing.length === 0) return text;
+  if (missing.length === 0) return { text, skipped: null };
   // `RestartSec` is the line this release renders right before them; without it the file is not
-  // ours to edit and `service install` should re-render it instead.
-  if (!lines.some((line) => line.startsWith('RestartSec='))) return text;
-  return text.replace(/^(RestartSec=.*)$/m, (line) => [line, ...missing].join('\n'));
+  // ours to edit, so say so instead of reporting an update that never happened.
+  if (!lines.some((line) => line.startsWith('RestartSec='))) {
+    return {
+      text,
+      skipped: `unit thiếu RestartSec= nên không tự thêm ${missing.join(', ')}; chạy \`intec web service install\` để ghi lại unit`,
+    };
+  }
+  return { text: text.replace(/^(RestartSec=.*)$/m, (line) => [line, ...missing].join('\n')), skipped: null };
 }
 
 /**
@@ -456,29 +461,44 @@ export function upgradeUnitText(text: string): string {
  * those stay as installed until `intec web service install` re-renders them.
  */
 export function refreshService(options: ServiceRunOptions): ServiceRefreshResult {
+  const log = options.log ?? (() => {});
   const plan = servicePlan(options.context, options.platform);
   if (plan.kind !== 'systemd') return { plan, updated: [], reloaded: false, skipped: null };
+  const skipped: string[] = [];
   const updates = plan.artifacts.flatMap((artifact) => {
     if (!fs.existsSync(artifact.path)) return [];
     const current = fs.readFileSync(artifact.path, 'utf-8');
-    const next = upgradeUnitText(current);
-    return next === current ? [] : [{ path: artifact.path, content: next }];
+    const upgraded = upgradeUnitText(current);
+    if (upgraded.skipped) {
+      skipped.push(upgraded.skipped);
+      return [];
+    }
+    return upgraded.text === current ? [] : [{ path: artifact.path, content: upgraded.text }];
   });
+  const skipReason = skipped[0] ?? null;
+  if (skipReason) log(skipReason);
   if (options.dryRun) {
-    return { plan, updated: updates.map((update) => update.path), reloaded: false, skipped: null };
+    return { plan, updated: updates.map((update) => update.path), reloaded: false, skipped: skipReason };
   }
   for (const update of updates) fs.writeFileSync(update.path, update.content);
   if (updates.length === 0 || plan.reload.length === 0) {
-    return { plan, updated: updates.map((update) => update.path), reloaded: false, skipped: null };
+    return { plan, updated: updates.map((update) => update.path), reloaded: false, skipped: skipReason };
   }
   const activation = mayActivate(options);
   if (!activation.ok) {
-    if (activation.reason) (options.log ?? (() => {}))(activation.reason);
+    if (activation.reason) log(activation.reason);
     return { plan, updated: updates.map((update) => update.path), reloaded: false, skipped: activation.reason };
   }
   const run = options.run ?? execCommand;
-  for (const command of plan.reload) run(command);
-  return { plan, updated: updates.map((update) => update.path), reloaded: true, skipped: null };
+  for (const command of plan.reload) {
+    try {
+      run(command);
+    } catch (e) {
+      // Same wording as installService: the operator needs the command that failed.
+      throw new Error(`${command.command} ${command.args.join(' ')} thất bại: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return { plan, updated: updates.map((update) => update.path), reloaded: true, skipped: skipReason };
 }
 
 export interface UninstallResult {

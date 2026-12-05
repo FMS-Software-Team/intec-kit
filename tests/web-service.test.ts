@@ -232,6 +232,41 @@ describe('install and uninstall', () => {
     expect(fs.existsSync(serviceArtifactPath(home, 'linux'))).toBe(false);
   });
 
+  it('reports which reload command failed instead of throwing raw', () => {
+    installService({ context: ctx, platform: 'linux', realHome: home, run: () => {} });
+    const file = path.join(home, '.config', 'systemd', 'user', LINUX_UNIT);
+    fs.writeFileSync(file, renderSystemdUnit(ctx).replace('KillMode=process\n', ''));
+    expect(() => refreshService({
+      context: ctx,
+      platform: 'linux',
+      realHome: home,
+      run: () => {
+        throw new Error('Failed to connect to bus');
+      },
+    })).toThrow(/systemctl --user daemon-reload thất bại: Failed to connect to bus/);
+  });
+
+  it('says so when a hand-edited unit has no anchor to patch', () => {
+    const file = path.join(home, '.config', 'systemd', 'user', LINUX_UNIT);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '[Service]\nExecStart=/usr/bin/node /cli.js web\n');
+    const logs: string[] = [];
+    const ran: string[] = [];
+    const result = refreshService({
+      context: ctx,
+      platform: 'linux',
+      realHome: home,
+      log: (line) => logs.push(line),
+      run: (command) => ran.push(commands([command])[0]),
+    });
+    expect(result.updated).toEqual([]);
+    expect(result.reloaded).toBe(false);
+    expect(result.skipped).toMatch(/RestartSec=/);
+    expect(logs.join(' ')).toMatch(/service install/);
+    expect(ran).toEqual([]);
+    expect(fs.readFileSync(file, 'utf-8')).not.toContain('KillMode=');
+  });
+
   it('reports which manager command failed', () => {
     expect(() => installService({
       context: ctx,
