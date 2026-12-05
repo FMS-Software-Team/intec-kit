@@ -3014,6 +3014,126 @@ describe('review lifecycle', () => {
   });
 });
 
+describe('review reopen after a follow-up', () => {
+  const wt = (): string => worktreeFor('job-1');
+  const mail: TodoMail = { at: '2026-12-04T00:00:00.000Z', from: 'reviewer', kind: 'findings', text: 'thiếu test' };
+  const blockedReview = (overrides: Partial<TodoItem> = {}): TodoItem => baseItem(1, {
+    state: 'done',
+    worktreePath: wt(),
+    branch: 'feat/job-1',
+    review: {
+      state: 'blocked', round: 2, attempt: 2, messages: [mail], error: 'round limit', logPath: '/log/review-1-2.log',
+    },
+    ...overrides,
+  });
+  /** The worker terminal, plus the reply a send needs; nothing else is reachable here. */
+  const sendRun: OrcaRun = (_cmd, args) => {
+    if (args[0] === 'terminal' && args[1] === 'list') {
+      return JSON.stringify({
+        ok: true,
+        result: { terminals: [{ handle: 'term-pi', connected: true, writable: true, agentIdentity: 'pi' }] },
+      });
+    }
+    if (args[0] === 'terminal' && args[1] === 'send') return JSON.stringify({ ok: true, result: {} });
+    throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+  };
+  const idleOrca: OrcaRun = (_cmd, args) => {
+    if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+    throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+  };
+
+  it('marks a blocked review for reopening and keeps its attempt, mail and log', () => {
+    seed([blockedReview()]);
+    const result = sendTodo(home, 1, 'sửa findings', { run: sendRun, cmd: 'orca-ide' });
+    expect(result.via).toBe('terminal');
+    const review = loadTodos(home).items[0].review;
+    expect(review?.reopen).toBe(true);
+    expect(review?.state).toBe('blocked');
+    expect(review?.attempt).toBe(2);
+    expect(review?.messages).toEqual([mail]);
+    expect(review?.logPath).toBe('/log/review-1-2.log');
+  });
+
+  it('prints the reopen hint from the CLI send', () => {
+    seed([blockedReview()]);
+    const fake = path.join(home, 'fake-orca');
+    fs.writeFileSync(fake, [
+      '#!/bin/sh',
+      'case "$*" in',
+      '  *"terminal list"*) echo \'{"ok":true,"result":{"terminals":[{"handle":"term-pi","connected":true,"writable":true,"agentIdentity":"pi"}]}}\' ;;',
+      '  *) echo \'{"ok":true,"result":{}}\' ;;',
+      'esac',
+    ].join('\n'), { mode: 0o755 });
+    process.env.ORCA_CLI_COMMAND = fake;
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, {}, ['send', '1', 'sửa findings']);
+    } finally {
+      console.log = original;
+    }
+    expect(out.join('\n')).toContain('review blocked → đã mở lại attempt kế tiếp');
+    expect(out.join('\n')).toContain('intec todo review 1');
+  });
+
+  it('claims attempt N+1 for a reopened review with a fresh round and mail', () => {
+    seed([blockedReview({ review: { ...blockedReview().review!, reopen: true } })], 2, {
+      agent: 'pi', model: 'litellm/m', effort: null, review: { enabled: true },
+    });
+    const spawned: { id: number; attempt: number }[] = [];
+    runQueue(home, {
+      run: idleOrca,
+      cmd: 'orca-ide',
+      log: (line) => logs.push(line),
+      spawnReview: (job) => {
+        spawned.push({ id: job.id, attempt: job.attempt });
+        return { pid: 888 };
+      },
+      pidAlive: () => true,
+    });
+    expect(spawned).toEqual([{ id: 1, attempt: 3 }]);
+    const review = loadTodos(home).items[0].review;
+    expect(review?.state).toBe('queued');
+    expect(review?.attempt).toBe(3);
+    expect(review?.round).toBe(0);
+    expect(review?.messages).toEqual([]);
+    // The reopened flag belongs to one decision; a claim consumes it.
+    expect(review?.reopen).toBeUndefined();
+  });
+
+  it('leaves a reopened review on a running worker out of the review slots', () => {
+    seed([
+      blockedReview({
+        state: 'running',
+        review: { ...blockedReview().review!, reopen: true },
+      }),
+      baseItem(2, { state: 'done', worktreePath: worktreeFor('job-2') }),
+    ], 2, { agent: 'pi', model: 'litellm/m', effort: null, review: { enabled: true, maxParallel: 1 } });
+    // The worker still runs, so the reopened review waits and does not hold the only slot.
+    expect(reviewsToStart(loadTodos(home))).toEqual([2]);
+  });
+
+  it('does not reopen a review that already agreed', () => {
+    seed([blockedReview({
+      review: { state: 'agreed', round: 2, attempt: 2, messages: [mail] },
+    })]);
+    sendTodo(home, 1, 'một việc khác', { run: sendRun, cmd: 'orca-ide' });
+    const review = loadTodos(home).items[0].review;
+    expect(review?.state).toBe('agreed');
+    expect(review?.reopen).toBeUndefined();
+  });
+
+  it('round-trips the reopen flag and reads a queue written without it', () => {
+    seed([blockedReview()]);
+    expect(loadTodos(home).items[0].review?.reopen).toBeUndefined();
+    const queue = loadTodos(home);
+    queue.items[0].review!.reopen = true;
+    saveTodos(home, queue);
+    expect(loadTodos(home).items[0].review?.reopen).toBe(true);
+  });
+});
+
 describe('review failure recording', () => {
   const queueLock = (): string => path.join(home, '.config', 'intec', 'todos.lock');
   const writeLock = (content: string): void => {

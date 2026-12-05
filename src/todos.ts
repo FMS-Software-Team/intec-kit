@@ -98,6 +98,11 @@ export interface TodoReview {
   messages: TodoMail[];
   /** Why the review stopped at `blocked`; one short line. */
   error?: string;
+  /**
+   * Set by `todo send` on a blocked review: the follow-up answers its findings, so the queue may
+   * open the next attempt once the worker is done. Cleared when that attempt is claimed.
+   */
+  reopen?: boolean;
   /** Handles of the two sessions, so a later round types into the right terminal. */
   mainTerminal?: string;
   reviewerTerminal?: string;
@@ -630,6 +635,7 @@ function parseReview(raw: unknown, where: string): TodoReview {
   }
   const messages = (o.messages ?? []).map((entry: unknown, i: number) => parseMail(entry, `${where}.messages[${i}]`));
   const error = optionalString(o.error);
+  const reopen = o.reopen === true;
   const mainTerminal = optionalString(o.mainTerminal);
   const reviewerTerminal = optionalString(o.reviewerTerminal);
   const pid = o.pid === undefined ? undefined : optionalCount(o.pid, `${where}.pid`);
@@ -641,6 +647,7 @@ function parseReview(raw: unknown, where: string): TodoReview {
     attempt: attempt ?? 0,
     messages,
     ...(error ? { error } : {}),
+    ...(reopen ? { reopen: true } : {}),
     ...(mainTerminal ? { mainTerminal } : {}),
     ...(reviewerTerminal ? { reviewerTerminal } : {}),
     ...(pid === undefined ? {} : { pid }),
@@ -892,6 +899,7 @@ function serializeReview(review: TodoReview): Record<string, unknown> {
       ...(mail.blocking === undefined ? {} : { blocking: mail.blocking }),
     })),
     ...(review.error ? { error: review.error } : {}),
+    ...(review.reopen ? { reopen: true } : {}),
     ...(review.mainTerminal ? { mainTerminal: review.mainTerminal } : {}),
     ...(review.reviewerTerminal ? { reviewerTerminal: review.reviewerTerminal } : {}),
     ...(review.pid === undefined ? {} : { pid: review.pid }),
@@ -2087,7 +2095,9 @@ export function reviewsToStart(queue: TodoQueue): number[] {
     if (!item.worktreePath) continue;
     if (item.state !== 'done') continue;
     if (!resolveReview(item, queue).enabled) continue;
-    if (item.review) continue;
+    // A blocked review is terminal for its attempt; only `todo send` may reopen it, because the
+    // follow-up is what the reviewer asked for. Everything else waits for that decision.
+    if (item.review && !item.review.reopen) continue;
     out.push(item.id);
   }
   return out;
@@ -3295,6 +3305,15 @@ function recordSend(item: TodoItem, text: string, via: 'terminal' | 'launch', no
 }
 
 /**
+ * Records that a follow-up answers a blocked review, so the next pass may open a new attempt. The
+ * attempt, mail and log stay: they are the history the next reviewer resumes from.
+ */
+function reopenBlockedReview(item: TodoItem): void {
+  if (item.review?.state !== 'blocked') return;
+  item.review.reopen = true;
+}
+
+/**
  * Hands one more request to a finished worker: types it into the agent's own terminal when it
  * still runs, otherwise starts a fresh agent in the existing worktree. The todo returns to
  * `running`, so the queue, the dashboard, `todo wait` and `todo ask` watch it like any other run.
@@ -3333,6 +3352,7 @@ export function sendTodo(home: string, id: number, request: string, options: Run
     if (own.length === 1) {
       typeInto(item, own[0], text, cmd, run, 'the request');
       recordSend(item, text, 'terminal', now);
+      reopenBlockedReview(item);
       // The old conclusion is not this turn's answer: a stale `done`/report would read as finished
       // on the very next status tick, before the worker has done anything at all.
       resetWorkerRun(home, item.id, now);
@@ -3360,6 +3380,7 @@ export function sendTodo(home: string, id: number, request: string, options: Run
     item.orcaSessionId = launched.orcaSessionId;
     item.operationId = launched.operationId;
     recordSend(item, text, 'launch', now);
+    reopenBlockedReview(item);
     // A fresh session starts its own record; the concluded one must not be shown against it.
     clearRun(home, item.id);
     saveTodos(home, queue);

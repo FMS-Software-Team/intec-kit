@@ -823,6 +823,9 @@ function todoSend(home: string, flags: Record<string, string | boolean>, args: s
     : `started a new ${result.item.agent} agent in ${result.item.worktreePath ?? '(no worktree)'}`;
   console.log(`sent to #${result.item.id} (${result.item.name}) — ${where}`);
   console.log(`  state → ${result.item.state}`);
+  if (result.item.review?.reopen) {
+    console.log(`  review blocked → đã mở lại attempt kế tiếp; chạy: intec todo review ${result.item.id}`);
+  }
   console.log(`  follow it with: intec todo wait ${result.item.id}`);
 }
 
