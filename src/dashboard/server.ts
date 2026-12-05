@@ -31,6 +31,7 @@ import {
 } from './daemon.js';
 import { startTodoRunner, runTodoSend, type TodoRunnerSettings, type TodoSendSettings } from './runner.js';
 import { describePortInUse as describePortInUseImpl, portOwner as portOwnerImpl } from './ports.js';
+import { SseClient, responseSink } from './sse.js';
 import {
   mdCell, parseFields, pickStateFields, readTodoQuery, renderTodoMarkdown, selectTodos, slimTodo,
   STATE_FIELDS, type TodoQuery,
@@ -555,7 +556,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     markClosed = resolve;
   });
   // A stream is only as good as the session that opened it, so the token stays beside it.
-  const clients = new Set<{ res: http.ServerResponse; session: string }>();
+  const clients = new Set<SseClient>();
   let cachedRepos: OrcaRepo[] = [];
   let lastSerialized = '';
   let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -644,20 +645,40 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     };
   }
 
+  /**
+   * The frame text and the data it carries. `generatedAt` is minted on every call, so it must
+   * stay out of the change key; splicing it back in keeps the wire shape without serializing
+   * the whole snapshot twice.
+   */
+  function snapshotFrame(snap: Snapshot): { key: string; payload: string } {
+    const data = JSON.stringify({ ...snap, generatedAt: undefined });
+    return {
+      key: data,
+      payload: `{"generatedAt":${JSON.stringify(snap.generatedAt)},${data.slice(1)}`,
+    };
+  }
+
+  /** Every frame goes through the per-client buffer, so a stuck socket cannot grow the heap. */
+  function sendFrame(payload: string): void {
+    const text = `data: ${payload}\n\n`;
+    for (const client of [...clients]) client.send(text);
+  }
+
   function broadcast(force = false): void {
     if (clients.size === 0) return;
     pruneClients(now());
     if (clients.size === 0) return;
-    let payload: string;
+    let frame: { key: string; payload: string };
     try {
-      payload = JSON.stringify(snapshot());
+      frame = snapshotFrame(snapshot());
     } catch (e) {
       log(`snapshot failed: ${e instanceof Error ? e.message : String(e)}`);
       return;
     }
-    if (!force && payload === lastSerialized) return;
-    lastSerialized = payload;
-    for (const client of clients) client.res.write(`data: ${payload}\n\n`);
+    // Only real data changes reach the wire; a fresh `generatedAt` on every tick is not one.
+    if (!force && frame.key === lastSerialized) return;
+    lastSerialized = frame.key;
+    sendFrame(frame.payload);
   }
 
   /**
@@ -674,12 +695,8 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     }
     for (const client of [...clients]) {
       if (config && verifySession(config.secret, client.session, at)) continue;
-      clients.delete(client);
-      try {
-        client.res.end();
-      } catch {
-        // The socket may already be gone.
-      }
+      // `close` runs the drop hook, which removes the client and stops polling when empty.
+      client.close('closed');
     }
     if (clients.size === 0) stopPolling();
   }
@@ -688,7 +705,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
   function heartbeat(): void {
     if (clients.size === 0) return;
     pruneClients(now());
-    for (const client of clients) client.res.write(': keepalive\n\n');
+    for (const client of [...clients]) client.keepalive(': keepalive\n\n');
   }
 
   function startPolling(): void {
@@ -826,6 +843,42 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     res: http.ServerResponse;
     body: JsonBody;
   }) => void | Promise<void>;
+
+  /** The stream route: one session-bound client, the initial frame, and cleanup on close. */
+  function openEventsStream(req: http.IncomingMessage, res: http.ServerResponse): void {
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-store',
+      connection: 'keep-alive',
+    });
+    res.write('retry: 2000\n\n');
+    let client: SseClient | null = null;
+    client = new SseClient(responseSink(res), {
+      session: parseCookies(req.headers.cookie)[SESSION_COOKIE] ?? '',
+      onDrop: (reason) => {
+        // A quiet drop would look like a browser bug; say why the stream ended.
+        if (reason === 'slow') log('sse: ngắt client đọc chậm — bộ đệm SSE vượt ngưỡng');
+        if (client) clients.delete(client);
+        if (clients.size === 0) stopPolling();
+      },
+    });
+    const opened = client;
+    clients.add(opened);
+    startPolling();
+    // A write error is the socket dying, not a reason to crash the process.
+    res.on('error', () => opened.close('error'));
+    try {
+      const frame = snapshotFrame(snapshot());
+      opened.send(`data: ${frame.payload}\n\n`);
+      // With nobody else listening this frame is the point every client has been told about, so
+      // the first tick can stay quiet instead of resending the same snapshot. With other clients
+      // open, the key must not move: they may still be owed a change this frame already carries.
+      if (clients.size === 1) lastSerialized = frame.key;
+    } catch (e) {
+      log(`snapshot failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    req.on('close', () => opened.close('closed'));
+  }
 
   async function handlePostTodos(id: number, action: string, res: http.ServerResponse): Promise<void> {
     try {
@@ -1062,24 +1115,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     }
 
     if ((req.method ?? 'GET') === 'GET' && url.pathname === '/api/events') {
-      res.writeHead(200, {
-        'content-type': 'text/event-stream; charset=utf-8',
-        'cache-control': 'no-store',
-        connection: 'keep-alive',
-      });
-      res.write('retry: 2000\n\n');
-      const client = { res, session: parseCookies(req.headers.cookie)[SESSION_COOKIE] ?? '' };
-      clients.add(client);
-      startPolling();
-      try {
-        res.write(`data: ${JSON.stringify(snapshot())}\n\n`);
-      } catch (e) {
-        log(`snapshot failed: ${e instanceof Error ? e.message : String(e)}`);
-      }
-      req.on('close', () => {
-        clients.delete(client);
-        if (clients.size === 0) stopPolling();
-      });
+      openEventsStream(req, res);
       return;
     }
 
@@ -1254,7 +1290,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     closing = true;
     todoRunner?.stop();
     stopPolling();
-    for (const client of clients) client.res.end();
+    for (const client of [...clients]) client.close('closed');
     clients.clear();
     clearWebState(options.home, process.pid);
     await new Promise<void>((resolve) => {

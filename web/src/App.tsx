@@ -377,8 +377,9 @@ function Dashboard() {
                 <span className={cn('size-2 rounded-full', connected ? 'bg-accent' : 'bg-attention pulse-dot')} />
                 <span>{connected ? 'Realtime' : 'Kết nối lại'}</span>
               </span>
-              <span className="num" title={snapshot.generatedAt}>
-                {relative(snapshot.generatedAt, now)}
+              <span className="num" title={`lần dữ liệu đổi cuối: ${snapshot.generatedAt}`}>
+                {/* Khung SSE chỉ đến khi dữ liệu đổi, nên đây là lần đổi cuối, không phải nhịp poll. */}
+                cập nhật {relative(snapshot.generatedAt, now)}
               </span>
             </div>
             <div className="flex items-center justify-between text-ink-faint">
