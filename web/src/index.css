@@ -47,6 +47,33 @@ body,
   height: 100%;
 }
 
+/*
+ * iOS standalone: 100dvh tracks the visible viewport and the insets keep the shell clear of
+ * the notch, the Dynamic Island and the home indicator. Outside a standalone window every
+ * inset is 0, so nothing moves in a normal browser tab.
+ */
+.app-shell {
+  height: 100%;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+.safe-area-pad {
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@supports (height: 100dvh) {
+  html,
+  body,
+  #root,
+  .app-shell {
+    height: 100dvh;
+  }
+}
+
 body {
   margin: 0;
   background: var(--color-canvas);
@@ -101,6 +128,20 @@ dialog {
   border: 0;
   background: transparent;
   color: inherit;
+  height: 100%;
+}
+
+@supports (height: 100dvh) {
+  dialog {
+    height: 100dvh;
+  }
+}
+
+/* A right drawer runs edge to edge, so it carries the insets itself. */
+.dialog-right {
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
 }
 
 dialog:not([open]) {

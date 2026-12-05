@@ -479,7 +479,7 @@ dưới `$HOME` thật, nên muốn thấy trạng thái agent thì dùng home t
 | file | nội dung |
 |---|---|
 | `~/.config/intec/web.json` | hash mật khẩu (scrypt + salt) và secret ký cookie; quyền `0600` |
-| `~/.local/state/intec/web.json` | state của tiến trình nền: `pid`, `port`, `host`, `mode`, `controlKey`; quyền `0600` |
+| `~/.local/state/intec/web.json` | state của tiến trình nền: `pid`, `port`, `host`, `mode`, `controlKey`, và `publicHosts` khi có `--public-host`; quyền `0600` |
 | `~/.local/state/intec/web.log` | stdout/stderr của tiến trình nền (service cũng ghi vào đây) |
 | `~/.local/state/intec/web.lock` | khoá `O_EXCL`: không bao giờ có hai instance cùng home |
 
@@ -538,6 +538,49 @@ chạy như tiến trình con. Khi tìm thấy `orca-ide` lúc cài, unit/plist 
 
 `--dry-run` in nguyên nội dung unit/plist/XML cùng lệnh sẽ chạy, không ghi file, không gọi service
 manager. Với `--home` khác home thật, lệnh chỉ ghi file và bỏ qua service manager (dùng để thử).
+
+### Mở qua HTTPS tunnel (`--public-host`) và cài PWA
+
+PWA chỉ cài được trên HTTPS hoặc `localhost`. Mở `intec web` qua Cloudflare Tunnel thì phải khai báo
+đúng hostname mà tunnel gửi trong header `Host`:
+
+```bash
+intec web service install --public-host intec.example.com   # ghi hostname vào unit
+intec web restart                                           # hoặc foreground: intec web --public-host intec.example.com
+```
+
+- `--public-host <host>` nhận `host` hoặc `host:port` và lặp lại được (`--public-host a --public-host b`).
+  Chỉ chấp nhận tên miền ASCII hoặc IPv4; giá trị có scheme (`https://`), path, query, IPv6 hay ký tự lạ
+  bị từ chối ngay khi chạy lệnh, trước khi spawn tiến trình hay ghi file service.
+- `:443` là cổng mặc định nên `intec.example.com` và `intec.example.com:443` là một; cổng khác
+  (`:8443`) phải khớp đúng, và dấu chấm cuối host được bỏ qua khi so sánh.
+- Host lạ vẫn bị chặn `403`: allowlist công khai chỉ chứa đúng những authority đã khai, không phải wildcard.
+- Đã cài service mà chạy `intec web start|restart --public-host ...` sẽ báo lỗi và yêu cầu chạy lại
+  `intec web service install --public-host ...`, vì danh sách nằm trong file service chứ không trong tiến trình.
+- `restart` không truyền cờ sẽ giữ nguyên danh sách public host đang chạy (đọc từ state file).
+- Banner khởi động và `intec web status` in thêm dòng `công khai: https://<authority>/`.
+
+Chỉ dùng **named tunnel với hostname cố định** (`cloudflared tunnel route dns ...`). Quick tunnel
+`*.trycloudflare.com` đổi hostname mỗi lần chạy nên origin, cookie và cache PWA đều lệch.
+
+Lưu ý Cloudflare:
+
+- Tắt Rocket Loader và Email Obfuscation cho hostname này, nếu không CSP của dashboard sẽ vỡ.
+- Bật Cloudflare Access thì `manifest.webmanifest`, `sw.js`, `icons/*` cũng phải qua Access; trình duyệt
+  không tự đăng nhập Access khi tải lại trong nền, nên PWA có thể hiện trang đăng nhập của Cloudflare.
+- Rate-limit đăng nhập (5 lần/phút) chia chung một bucket khi mọi request đi qua tunnel; phơi ra internet
+  dài hạn thì nên bật WAF hoặc Access.
+- Cookie chỉ có `Secure` khi đăng nhập qua public host (`https`); `http://127.0.0.1:4317` giữ cookie không
+  `Secure`. Hai origin là hai phiên độc lập, nên cài PWA từ đúng origin HTTPS.
+- `/healthz` và `/api/_control/shutdown` **không** đi qua tunnel (trả `403`), để tunnel không thể tắt
+  tiến trình hay đọc `pid`.
+
+Cài PWA: mở `https://<public-host>/` bằng Chrome hoặc Edge để thấy banner `Cài ứng dụng` dưới header
+(hoặc mục `Cài ứng dụng` trong trang Cài đặt); trên iPhone mở Safari, chạm `Chia sẻ` rồi
+`Thêm vào Màn hình chính`. `/login`, `/manifest.webmanifest`, `/sw.js`, `/offline.html` và bộ icon tải
+được trước khi đăng nhập nhưng vẫn phải đúng Host; Service Worker chỉ đăng ký trong SPA sau khi đăng
+nhập, và chỉ trên HTTPS hoặc `localhost`. Khi mất mạng, điều hướng trả `/offline.html` (không cache
+HTML hay `/api/*`).
 
 | API | việc |
 |---|---|

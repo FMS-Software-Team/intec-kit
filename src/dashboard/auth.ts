@@ -167,9 +167,15 @@ export function parseCookies(header: string | undefined): Record<string, string>
   return out;
 }
 
-export function sessionCookie(token: string, ttlMs = SESSION_TTL_MS): string {
+/** `Secure` is added only for an https origin: a loopback login over http must still work. */
+export function sessionCookie(
+  token: string,
+  ttlMs = SESSION_TTL_MS,
+  options: { secure?: boolean } = {},
+): string {
   const maxAge = Math.floor(ttlMs / 1000);
-  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`;
+  const secure = options.secure === true ? '; Secure' : '';
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`;
 }
 
 export function expiredCookie(): string {

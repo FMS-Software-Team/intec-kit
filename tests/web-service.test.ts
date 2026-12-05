@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -7,6 +8,26 @@ import {
   renderWindowsTask, serviceArtifactPath, serviceContext, serviceInstalled, servicePlan, serviceStatus,
   uninstallService, type ServiceCommand, type ServiceContext,
 } from '../src/dashboard/service.js';
+import { webLogPath, writeWebState } from '../src/dashboard/daemon.js';
+
+/** `/healthz` stand-in, so the restart path sees a healthy server without spawning one. */
+async function fakeHealthServer(): Promise<{ port: number; close: () => Promise<void> }> {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, pid: null, port: 0 }));
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  return {
+    port,
+    close: () => new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    }),
+  };
+}
 
 let home: string;
 let ctx: ServiceContext;
@@ -279,5 +300,131 @@ describe('service status', () => {
     if (process.platform !== 'darwin') {
       expect(status).toMatchObject({ installed: true, active: null });
     }
+  });
+});
+
+describe('public hosts in the service file', () => {
+  it('renders one --public-host pair per authority, in order, for all three managers', () => {
+    const withHosts = serviceContext({
+      home,
+      node: '/usr/bin/node',
+      cli: '/opt/intec-kit/dist/cli.js',
+      port: 4317,
+      host: '127.0.0.1',
+      publicHosts: ['intec.example.com', 'intec.example.com:8443'],
+      user: 'BOX\\vif',
+    });
+    const args = 'web --port 4317 --host 127.0.0.1 --public-host intec.example.com --public-host intec.example.com:8443';
+    expect(renderSystemdUnit(withHosts)).toContain(`ExecStart=/usr/bin/node /opt/intec-kit/dist/cli.js ${args}`);
+    expect(renderWindowsTask(withHosts)).toContain(args);
+    const plist = renderLaunchAgent(withHosts);
+    const first = plist.indexOf('<string>intec.example.com</string>');
+    const second = plist.indexOf('<string>intec.example.com:8443</string>');
+    expect(first).toBeGreaterThan(-1);
+    expect(second).toBeGreaterThan(first);
+    expect(plist.match(/<string>--public-host<\/string>/g)).toHaveLength(2);
+  });
+
+  it('adds nothing to the rendered files when no authority was given', () => {
+    // The snapshot fixtures prove the bytes; this pins that nothing renders from an empty field.
+    expect(ctx.publicHosts).toBeUndefined();
+    expect(renderSystemdUnit(ctx)).not.toContain('--public-host');
+    expect(renderLaunchAgent(ctx)).not.toContain('--public-host');
+    expect(renderWindowsTask(ctx)).not.toContain('--public-host');
+  });
+
+  it('refuses a bad authority before rendering or writing anything', async () => {
+    const { web } = await import('../src/commands.js');
+    await expect(web(home, { 'dry-run': true, 'public-host': 'https://x.example' }, ['service', 'install'], {
+      'public-host': ['https://x.example'],
+    })).rejects.toThrow(/không hợp lệ/);
+    expect(fs.existsSync(serviceArtifactPath(home, 'linux'))).toBe(false);
+  });
+
+  it('writes the canonical authority into the unit a dry run prints', async () => {
+    const { web } = await import('../src/commands.js');
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((line: string) => {
+      lines.push(String(line));
+    });
+    try {
+      await web(home, { 'dry-run': true, 'public-host': 'INTEC.example.com.:443' }, ['service', 'install'], {
+        'public-host': ['INTEC.example.com.:443'],
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    const output = lines.join('\n');
+    expect(output).toContain('--public-host intec.example.com');
+    expect(output).not.toContain('--public-host INTEC');
+    expect(fs.existsSync(serviceArtifactPath(home, 'linux'))).toBe(false);
+  });
+});
+
+describe('public host with an installed service', () => {
+  it('refuses --public-host on start and restart before stopping the service', async () => {
+    const { web } = await import('../src/commands.js');
+    // Any existing unit file is enough: the guard runs before the manager is asked anything.
+    const unit = serviceArtifactPath(home, 'linux');
+    fs.mkdirSync(path.dirname(unit), { recursive: true });
+    fs.writeFileSync(unit, '[Service]\n');
+    const flags = { 'public-host': 'intec.example.com' };
+    const repeated = { 'public-host': ['intec.example.com'] };
+    const ran: string[] = [];
+    const runService = (command: ServiceCommand): void => {
+      ran.push(`${command.command} ${command.args.join(' ')}`);
+    };
+    await expect(web(home, flags, ['start'], repeated, { runService })).rejects.toThrow(/service install/);
+    await expect(web(home, flags, ['restart'], repeated, { runService })).rejects.toThrow(/service install/);
+    // Nothing was stopped or started, and the unit file is untouched.
+    expect(ran).toEqual([]);
+    expect(fs.readFileSync(unit, 'utf-8')).toBe('[Service]\n');
+  });
+
+  it('restarts through the service manager when the flagless call keeps stored hosts', async () => {
+    const { web } = await import('../src/commands.js');
+    const unit = serviceArtifactPath(home, 'linux');
+    fs.mkdirSync(path.dirname(unit), { recursive: true });
+    fs.writeFileSync(unit, '[Service]\n');
+    const health = await fakeHealthServer();
+    try {
+      // A dead pid from the previous service run, plus the hosts that run had declared.
+      writeWebState(home, {
+        version: 1,
+        pid: 999_999_999,
+        port: health.port,
+        host: '127.0.0.1',
+        mode: 'service',
+        controlKey: 'control',
+        startedAt: new Date().toISOString(),
+        logPath: webLogPath(home),
+        publicHosts: ['intec.example.com'],
+      });
+      const ran: string[] = [];
+      const lines: string[] = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((line: string) => {
+        lines.push(String(line));
+      });
+      try {
+        await expect(web(home, { port: String(health.port) }, ['restart'], {}, {
+          runService: (command) => ran.push(`${command.command} ${command.args.join(' ')}`),
+        })).resolves.toBeUndefined();
+      } finally {
+        spy.mockRestore();
+      }
+      // The unit owns the list, so the stop then start pair runs and nothing is re-passed to it.
+      expect(ran[0]).toContain('systemctl --user stop');
+      expect(ran[1]).toContain('systemctl --user start');
+      expect(lines.join('\n')).not.toContain('công khai:');
+    } finally {
+      await health.close();
+    }
+  });
+
+  it('keeps the stored hosts when restart names none, and replaces them when it does', async () => {
+    const { resolveRestartPublicHosts } = await import('../src/commands.js');
+    expect(resolveRestartPublicHosts([], ['intec.example.com'])).toEqual(['intec.example.com']);
+    expect(resolveRestartPublicHosts(['new.example'], ['intec.example.com'])).toEqual(['new.example']);
+    expect(resolveRestartPublicHosts([], undefined)).toEqual([]);
   });
 });

@@ -31,7 +31,7 @@
     "version": "node scripts/kit-version.mjs sync && git add kit.manifest.json",
     "version:check": "node scripts/kit-version.mjs check",
     "build:web": "npm --prefix web run build",
-    "build:verify": "node -e \"const fs=require('node:fs');const miss=['dist/cli.js','dist/dashboard/server.js','dist/web/index.html'].filter((p)=>!fs.existsSync(p));if(miss.length){console.error('missing build output: '+miss.join(', '));process.exit(1)}console.log('build output complete')\"",
+    "build:verify": "node -e \"const fs=require('node:fs');const want=['dist/cli.js','dist/dashboard/server.js','dist/web/index.html','dist/web/manifest.webmanifest','dist/web/sw.js','dist/web/offline.html','dist/web/apple-touch-icon.png','dist/web/icons/icon-192.png','dist/web/icons/icon-512.png','dist/web/icons/icon-512-maskable.png'];const miss=want.filter((p)=>!fs.existsSync(p));if(miss.length){console.error('missing build output: '+miss.join(', '));process.exit(1)}const sw=fs.readFileSync('dist/web/sw.js','utf-8');if(sw.includes('__INTEC_SW_VERSION__')){console.error('dist/web/sw.js still carries the version token');process.exit(1)}console.log('build output complete')\"",
     "eval:live": "node evals/intec-web/live.mjs"
   },
   "engines": {

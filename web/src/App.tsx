@@ -3,7 +3,7 @@ import {
   AlertTriangle, Copy, FolderGit2, LayoutDashboard, ListTodo, Menu, PanelLeftClose, PanelLeftOpen,
   PlugZap, RefreshCw, Search, Settings2, WifiOff, X,
 } from 'lucide-react';
-import { api, ApiError, openEvents } from './lib/api';
+import { api, ApiError, openEvents, type EventStream } from './lib/api';
 import { cn } from './lib/cn';
 import { countTodos } from './lib/dashboard';
 import { copyText, relative } from './lib/format';
@@ -17,6 +17,7 @@ import { CommandPalette } from './components/ui/command-palette';
 import { DashboardSkeleton } from './components/ui/skeleton';
 import { ToastProvider, useToast } from './components/ui/toast';
 import { AddProjectDialog } from './components/add-project-dialog';
+import { PwaInstallBanner } from './components/pwa-install-banner';
 import { TodoDrawer } from './components/todo-drawer';
 import { OverviewPage } from './pages/overview';
 import { TodosPage } from './pages/todos';
@@ -82,20 +83,63 @@ function Dashboard() {
     void load();
   }, [load]);
 
+  const streamRef = useRef<EventStream | null>(null);
+  const lastProbeRef = useRef(0);
+
+  /**
+   * A stream error can mean the session was revoked by `intec web passwd`. Asking for state
+   * makes the server answer 401, and `api.state` already redirects that to /login. The probe
+   * is throttled so a flapping network does not hammer the server.
+   */
+  const probeSession = useCallback(() => {
+    if (document.visibilityState === 'hidden') return;
+    const at = Date.now();
+    if (at - lastProbeRef.current < 5000) return;
+    lastProbeRef.current = at;
+    void load();
+  }, [load]);
+
   useEffect(() => {
     const timer = setTimeout(() => setSseSettled(true), 2000);
-    const stop = openEvents(
+    const stream = openEvents(
       (next) => setSnapshot(next),
       (isUp) => {
         setConnected(isUp);
         if (isUp) setSseSettled(true);
       },
+      probeSession,
     );
+    streamRef.current = stream;
     return () => {
       clearTimeout(timer);
-      stop();
+      stream.close();
+      streamRef.current = null;
     };
-  }, []);
+  }, [probeSession]);
+
+  // iOS drops the EventSource while the app is in the background; coming back must resync
+  // data and leave exactly one stream open.
+  useEffect(() => {
+    const resume = (): void => {
+      if (document.visibilityState === 'hidden') return;
+      void load();
+      const stream = streamRef.current;
+      if (stream && !stream.isOpen()) stream.reconnect();
+    };
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'visible') resume();
+    };
+    const onPageShow = (): void => resume();
+    const onOnline = (): void => resume();
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pageshow', onPageShow);
+    window.addEventListener('online', onOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pageshow', onPageShow);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [load]);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -350,7 +394,7 @@ function Dashboard() {
   return (
     <div
       className={cn(
-        'grid h-full grid-cols-1 overflow-hidden',
+        'app-shell grid grid-cols-1 overflow-hidden',
         collapsed ? 'lg:grid-cols-[64px_minmax(0,1fr)]' : 'lg:grid-cols-[240px_minmax(0,1fr)]',
       )}
     >
@@ -373,7 +417,7 @@ function Dashboard() {
             className="fixed inset-0 cursor-default bg-canvas/75 backdrop-blur-xs"
             onClick={() => setMobileNavOpen(false)}
           />
-          <aside className="relative z-10 h-full w-64 max-w-[82vw] border-r border-line-strong bg-panel shadow-[var(--shadow-overlay)]">
+          <aside className="relative z-10 h-full w-64 max-w-[82vw] safe-area-pad border-r border-line-strong bg-panel shadow-[var(--shadow-overlay)]">
             {sidebarContent(false)}
           </aside>
         </div>
@@ -449,6 +493,8 @@ function Dashboard() {
             </Button>
           </div>
         </header>
+
+        <PwaInstallBanner />
 
         {!defaultModel && page !== 'settings' ? (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-danger/35 bg-danger/10 px-4 py-2 text-xs lg:px-6">

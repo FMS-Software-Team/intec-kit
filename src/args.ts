@@ -9,7 +9,7 @@ export interface ParsedArgs {
 const VALUE_FLAGS: Record<string, true> = {
   agent: true, skill: true, home: true, type: true, cwd: true, role: true,
   'brief-file': true, project: true, model: true, effort: true, name: true, after: true, port: true,
-  host: true, lines: true, timeout: true, interval: true, 'text-file': true, 'notify-thread': true,
+  host: true, 'public-host': true, lines: true, timeout: true, interval: true, 'text-file': true, 'notify-thread': true,
   'review-rounds': true, 'review-agent': true, 'review-model': true, 'review-effort': true, 'review-timeout': true, thread: true,
   window: true, attempt: true,
 };

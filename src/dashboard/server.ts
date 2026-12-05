@@ -19,9 +19,12 @@ import {
   type GitRun, type ProjectSuggestion, type ProjectView,
 } from './projects-api.js';
 import {
-  SESSION_COOKIE, createLoginLimiter, issueSession, loadAuth, parseCookies,
+  SESSION_COOKIE, SESSION_TTL_MS, createLoginLimiter, issueSession, loadAuth, parseCookies,
   sessionCookie, verifyPassword, verifySession, type LoginLimiter,
 } from './auth.js';
+import {
+  normalizeAuthority, normalizePublicHosts, publicHostAllowedIn,
+} from './authority.js';
 import {
   CONTROL_HEADER, CONTROL_SHUTDOWN_PATH, HEALTH_PATH, clearWebState, isLoopback, probeHost,
   webLogPath, writeWebState, type WebMode, type WebState,
@@ -49,11 +52,6 @@ export { describePortInUse, portOwner };
 
 export type Log = (line: string) => void;
 
-function normalizeAuthority(authority: string): string {
-  // Lowercase, drop a trailing dot on the host (browsers may send `machine.local.:4317`).
-  return authority.trim().toLowerCase().replace(/\.(?=:\d+$)/, '');
-}
-
 function withPort(address: string, port: number): string {
   const clean = address.replace(/^\[|\]$/g, '').replace(/%.*$/, '');
   return clean.includes(':') ? `[${clean}]:${port}` : `${clean}:${port}`;
@@ -62,6 +60,18 @@ function withPort(address: string, port: number): string {
 /** `127.0.0.1:<port>`, `localhost:<port>` and `[::1]:<port>` always pass. */
 export function loopbackAuthorities(port: number): string[] {
   return [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`];
+}
+
+/** True when the socket peers with this machine, including the IPv4-mapped form. */
+export function isLoopbackAddress(address: string | undefined): boolean {
+  if (!address) return false;
+  const value = address.trim().toLowerCase();
+  return value === '::1' || value === '::ffff:127.0.0.1' || value.startsWith('127.');
+}
+
+/** A tunnel or reverse proxy always names the client; a local call never does. */
+export function isProxyForwarded(req: http.IncomingMessage): boolean {
+  return Boolean(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.headers.forwarded);
 }
 
 function localAddresses(): string[] {
@@ -83,8 +93,10 @@ export interface AuthorityOptions {
 }
 
 /**
- * The Host allowlist follows the bind address: loopback names, then the concrete LAN
- * address, or every local address plus the machine name for a wildcard bind.
+ * The local Host allowlist follows the bind address: loopback names, then the concrete LAN
+ * address, or every local address plus the machine name for a wildcard bind. A tunnel or
+ * reverse proxy adds its own authorities through `--public-host`, kept in a separate set so
+ * the two can never widen each other.
  */
 export function allowedAuthorities(options: AuthorityOptions): Set<string> {
   const { host, port } = options;
@@ -118,8 +130,16 @@ export function hostAllowed(hostHeader: string | undefined, port: number): boole
   return hostAllowedIn(new Set(loopbackAuthorities(port)), hostHeader);
 }
 
-/** A cross-site POST carries its own Origin; a missing Origin (curl, tests) is fine. */
-export function originAllowedIn(allowed: Set<string>, originHeader: string | undefined): boolean {
+/**
+ * A cross-site POST carries its own Origin; a missing Origin (curl, tests) is fine.
+ * `https:` belongs to a public authority and `http:` to a local one, so a public host cannot
+ * be posted to over plain http and a loopback address cannot pretend to be https.
+ */
+export function originAllowedIn(
+  allowed: Set<string>,
+  originHeader: string | undefined,
+  publicAllowed?: Set<string>,
+): boolean {
   if (!originHeader) return true;
   let parsed: URL;
   try {
@@ -127,9 +147,22 @@ export function originAllowedIn(allowed: Set<string>, originHeader: string | und
   } catch {
     return false;
   }
-  if (parsed.protocol !== 'http:') return false;
   if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return false;
+  if (parsed.protocol === 'https:') {
+    return publicAllowed ? publicHostAllowedIn(publicAllowed, parsed.host) : false;
+  }
+  if (parsed.protocol !== 'http:') return false;
   return hostAllowedIn(allowed, parsed.host);
+}
+
+/** A Host is acceptable when either allowlist owns it, each through its own canonical form. */
+export function hostAllowedFor(
+  allowed: Set<string>,
+  publicAllowed: Set<string> | undefined,
+  hostHeader: string | undefined,
+): boolean {
+  if (hostAllowedIn(allowed, hostHeader)) return true;
+  return publicAllowed ? publicHostAllowedIn(publicAllowed, hostHeader) : false;
 }
 
 export function originAllowed(originHeader: string | undefined, port: number): boolean {
@@ -145,6 +178,8 @@ export interface AuthorizeInput {
   /** Secret from `web.json`; null when no password was ever set. */
   secret: string | null;
   allowed: Set<string>;
+  /** Authorities a tunnel forwards for; absent keeps the loopback-only behaviour. */
+  publicAllowed?: Set<string>;
   now?: number;
 }
 
@@ -156,10 +191,11 @@ export interface AuthorizeResult {
 
 /** Host first, then Origin, then the signed session cookie. */
 export function authorize(input: AuthorizeInput): AuthorizeResult {
-  if (!hostAllowedIn(input.allowed, input.host)) {
+  if (!hostAllowedFor(input.allowed, input.publicAllowed, input.host)) {
     return { ok: false, status: 403, reason: `host "${input.host ?? ''}" không phải địa chỉ intec web bind` };
   }
-  if (input.method !== 'GET' && input.method !== 'HEAD' && !originAllowedIn(input.allowed, input.origin)) {
+  if (input.method !== 'GET' && input.method !== 'HEAD'
+    && !originAllowedIn(input.allowed, input.origin, input.publicAllowed)) {
     return { ok: false, status: 403, reason: `origin "${input.origin ?? ''}" không phải dashboard này` };
   }
   if (!input.secret) {
@@ -417,6 +453,10 @@ export interface ServerOptions {
   /** Test seam for the Host allowlist. */
   addresses?: string[];
   hostname?: string;
+  /** Extra authorities a tunnel or reverse proxy forwards for (`intec.example.com`). */
+  publicHosts?: string[];
+  /** Test seam for the SSE keepalive beat (default 20 seconds). */
+  sseHeartbeatMs?: number;
   loginLimiter?: LoginLimiter;
   /**
    * The queue dispatcher that runs beside the server (`intec todo run` every 90s, or the
@@ -461,10 +501,21 @@ const CONTENT_TYPES: Record<string, string> = {
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.woff2': 'font/woff2',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
 };
+
+/** Every static response carries them: the app must never be framed, sniffed or indexed. */
+const STATIC_SECURITY_HEADERS: Record<string, string> = {
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'no-referrer',
+  'x-robots-tag': 'noindex',
+};
+
+const APP_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 const MISSING_WEB = `<!doctype html><meta charset="utf-8"><title>intec web</title>
 <body style="font:14px system-ui;padding:2rem;background:#0b0b0d;color:#e5e5e5">
@@ -494,16 +545,40 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
   const controlKey = options.controlKey ?? crypto.randomBytes(24).toString('base64url');
   const limiter: LoginLimiter = options.loginLimiter ?? createLoginLimiter();
   const startedAt = new Date().toISOString();
-  let allowed = allowedAuthorities({ host, port, addresses: options.addresses, hostname: options.hostname });
+  const publicHosts = normalizePublicHosts(options.publicHosts ?? []);
+  const publicAllowed = new Set(publicHosts);
+  const heartbeatMs = options.sseHeartbeatMs ?? 20_000;
+  let localAllowed = allowedAuthorities({ host, port, addresses: options.addresses, hostname: options.hostname });
   let closing = false;
   let markClosed = (): void => {};
   const closed = new Promise<void>((resolve) => {
     markClosed = resolve;
   });
-  const clients = new Set<http.ServerResponse>();
+  // A stream is only as good as the session that opened it, so the token stays beside it.
+  const clients = new Set<{ res: http.ServerResponse; session: string }>();
   let cachedRepos: OrcaRepo[] = [];
   let lastSerialized = '';
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+  const hostAllowedNow = (hostHeader: string | undefined): boolean =>
+    hostAllowedFor(localAllowed, publicAllowed, hostHeader);
+
+  /**
+   * Local-only endpoints stay local even when a proxy rewrites `Host` to 127.0.0.1, so a
+   * forwarded request is never treated as a loopback one.
+   */
+  const isLocalRequest = (req: http.IncomingMessage): boolean =>
+    !isProxyForwarded(req) && hostAllowedIn(localAllowed, req.headers.host);
+
+  /** A browser on the public host, or a TLS-terminating proxy on loopback, gets a Secure cookie. */
+  function secureLogin(req: http.IncomingMessage): boolean {
+    if (publicHostAllowedIn(publicAllowed, req.headers.host)) return true;
+    if (!isProxyForwarded(req) || !isLoopbackAddress(req.socket.remoteAddress)) return false;
+    const proto = req.headers['x-forwarded-proto'];
+    const value = Array.isArray(proto) ? proto[0] : proto;
+    return typeof value === 'string' && value.split(',')[0].trim().toLowerCase().startsWith('https');
+  }
 
   function snapshot(): Snapshot {
     const errors: Snapshot['errors'] = {};
@@ -571,6 +646,8 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
 
   function broadcast(force = false): void {
     if (clients.size === 0) return;
+    pruneClients(now());
+    if (clients.size === 0) return;
     let payload: string;
     try {
       payload = JSON.stringify(snapshot());
@@ -580,19 +657,60 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     }
     if (!force && payload === lastSerialized) return;
     lastSerialized = payload;
-    for (const client of clients) client.write(`data: ${payload}\n\n`);
+    for (const client of clients) client.res.write(`data: ${payload}\n\n`);
+  }
+
+  /**
+   * `intec web passwd` rotates the signing secret, so a stream opened before the change must
+   * close on the next tick instead of waiting for the cookie to be checked again.
+   */
+  function pruneClients(at: number): void {
+    if (clients.size === 0) return;
+    let config: ReturnType<typeof loadAuth> = null;
+    try {
+      config = loadAuth(options.home);
+    } catch {
+      config = null;
+    }
+    for (const client of [...clients]) {
+      if (config && verifySession(config.secret, client.session, at)) continue;
+      clients.delete(client);
+      try {
+        client.res.end();
+      } catch {
+        // The socket may already be gone.
+      }
+    }
+    if (clients.size === 0) stopPolling();
+  }
+
+  /** Cloudflare Tunnel cuts an idle stream near 100s, so the comment keeps it warm. */
+  function heartbeat(): void {
+    if (clients.size === 0) return;
+    pruneClients(now());
+    for (const client of clients) client.res.write(': keepalive\n\n');
   }
 
   function startPolling(): void {
-    if (pollTimer !== null) return;
-    pollTimer = setInterval(() => broadcast(), pollMs);
-    if (typeof pollTimer.unref === 'function') pollTimer.unref();
+    if (pollTimer === null) {
+      pollTimer = setInterval(() => broadcast(), pollMs);
+      if (typeof pollTimer.unref === 'function') pollTimer.unref();
+    }
+    if (heartbeatTimer === null) {
+      heartbeatTimer = setInterval(heartbeat, heartbeatMs);
+      if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+    }
   }
 
   function stopPolling(): void {
-    if (pollTimer === null) return;
-    clearInterval(pollTimer);
-    pollTimer = null;
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
   }
 
   function sendText(res: http.ServerResponse, status: number, body: string, contentType: string): void {
@@ -610,32 +728,69 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     res.end(text);
   }
 
-  function serveStatic(res: http.ServerResponse, rel: string): void {
+  /**
+   * The public files a browser needs before anyone logged in. Everything else stays behind
+   * the session, and the Host allowlist still decides who may ask for these.
+   */
+  const isPublicPath = (pathname: string): boolean =>
+    pathname.startsWith('/assets/')
+    || pathname.startsWith('/icons/')
+    || pathname === '/favicon.ico'
+    || pathname === '/favicon.svg'
+    || pathname === '/apple-touch-icon.png'
+    || pathname === '/manifest.webmanifest'
+    || pathname === '/sw.js'
+    || pathname === '/offline.html';
+
+  /** Hashed chunks live forever; icons a day; the app shell and the worker never. */
+  function staticCacheControl(requested: string): string {
+    if (requested.startsWith('/assets/')) return 'public, max-age=31536000, immutable';
+    if (requested === '/manifest.webmanifest' || requested === '/offline.html') return 'no-cache';
+    if (requested.startsWith('/icons/')
+      || requested === '/apple-touch-icon.png'
+      || requested === '/favicon.ico'
+      || requested === '/favicon.svg') return 'public, max-age=86400';
+    return 'no-store';
+  }
+
+  function serveStatic(res: http.ServerResponse, rel: string, spaFallback = false): void {
     const root = path.resolve(options.webRoot);
     const requested = rel.startsWith('/') ? rel : `/${rel}`;
     const target = path.resolve(root, `.${requested}`);
     const inside = path.relative(root, target);
     if (inside.startsWith('..') || path.isAbsolute(inside)) {
-      res.writeHead(403).end('forbidden');
+      res.writeHead(403, { ...STATIC_SECURITY_HEADERS, 'cache-control': 'no-store' }).end('forbidden');
       return;
     }
     const indexPath = path.join(root, 'index.html');
-    const asset = requested.startsWith('/assets/');
-    // The app is a single page, so anything that is not a file falls back to index.html.
+    // A file that is missing stays missing: only an extension-less page route is the SPA.
+    const asset = requested.startsWith('/assets/') || requested.startsWith('/icons/');
+    const neverFallback = asset || path.posix.extname(requested) !== '';
     let file: string | null = null;
     if (fs.existsSync(target) && fs.statSync(target).isFile()) file = target;
-    else if (!asset) file = indexPath;
+    else if (!neverFallback && spaFallback) file = indexPath;
     if (!file || !fs.existsSync(file)) {
-      if (asset || fs.existsSync(indexPath)) {
-        res.writeHead(404).end('not found');
+      if (neverFallback || fs.existsSync(indexPath)) {
+        res.writeHead(404, {
+          ...STATIC_SECURITY_HEADERS, 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store',
+        }).end('not found');
         return;
       }
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.writeHead(200, {
+        ...STATIC_SECURITY_HEADERS, 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
+      });
       res.end(MISSING_WEB);
       return;
     }
-    const type = CONTENT_TYPES[path.extname(file)] ?? 'application/octet-stream';
-    res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
+    const served = file === indexPath ? '/index.html' : requested;
+    const headers: Record<string, string> = {
+      ...STATIC_SECURITY_HEADERS,
+      'content-type': CONTENT_TYPES[path.extname(file)] ?? 'application/octet-stream',
+      'cache-control': staticCacheControl(served),
+    };
+    if (served === '/index.html') headers['content-security-policy'] = APP_CSP;
+    if (served === '/sw.js') headers['service-worker-allowed'] = '/';
+    res.writeHead(200, headers);
     res.end(fs.readFileSync(file));
   }
 
@@ -770,10 +925,14 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     },
   };
 
-  const isPublicPath = (pathname: string): boolean =>
-    pathname.startsWith('/assets/') || pathname === '/favicon.ico' || pathname === '/favicon.svg';
-
   async function handleLogin(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    // The login form is the only page a stranger can reach, so the Host is checked first.
+    if (!hostAllowedNow(req.headers.host)) {
+      res.writeHead(403, {
+        ...STATIC_SECURITY_HEADERS, 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store',
+      }).end('forbidden');
+      return;
+    }
     const ip = req.socket.remoteAddress ?? 'unknown';
     const config = loadAuth(options.home);
     if ((req.method ?? 'GET') === 'GET') {
@@ -792,7 +951,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
       return;
     }
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    if (!originAllowedIn(allowed, origin)) {
+    if (!originAllowedIn(localAllowed, origin, publicAllowed)) {
       // A login POST is a state change; a foreign origin must not pick the session.
       sendLoginPage(res, 403, { passwordSet: config !== null, error: 'origin không phải dashboard này' });
       return;
@@ -827,7 +986,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     limiter.succeed(ip);
     res.writeHead(303, {
       location: '/',
-      'set-cookie': sessionCookie(issueSession(config.secret)),
+      'set-cookie': sessionCookie(issueSession(config.secret), SESSION_TTL_MS, { secure: secureLogin(req) }),
       'cache-control': 'no-store',
     });
     res.end();
@@ -838,8 +997,11 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     const url = new URL(req.url ?? '/', `http://${host}:${port}`);
 
     if (url.pathname === HEALTH_PATH) {
-      if (!hostAllowedIn(allowed, req.headers.host)) {
-        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' }).end('forbidden');
+      // A tunnel would happily forward /healthz; it stays a loopback probe.
+      if (!isLocalRequest(req)) {
+        res.writeHead(403, {
+          ...STATIC_SECURITY_HEADERS, 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store',
+        }).end('forbidden');
         return;
       }
       sendJson(res, 200, { ok: true, pid: process.pid, port, host, mode, startedAt });
@@ -853,8 +1015,12 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
 
     // The control key only reaches the same user, because the state file is 0600.
     if (method === 'POST' && url.pathname === CONTROL_SHUTDOWN_PATH) {
+      if (!isLocalRequest(req)) {
+        sendJson(res, 403, { ok: false, error: 'chỉ nhận từ loopback' });
+        return;
+      }
       const key = typeof req.headers[CONTROL_HEADER] === 'string' ? req.headers[CONTROL_HEADER] : '';
-      if (!hostAllowedIn(allowed, req.headers.host) || !sameControlKey(key, controlKey)) {
+      if (!sameControlKey(key, controlKey)) {
         sendJson(res, 401, { ok: false, error: 'control key sai hoặc thiếu' });
         return;
       }
@@ -873,12 +1039,13 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
       origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
       cookie: req.headers.cookie,
       secret: config?.secret ?? null,
-      allowed,
+      allowed: localAllowed,
+      publicAllowed,
       now: now(),
     });
     if (!auth.ok) {
       // Static assets carry no data; the page shell and every API still need a session.
-      if (isPublicPath(url.pathname) && hostAllowedIn(allowed, req.headers.host)) {
+      if (isPublicPath(url.pathname) && hostAllowedNow(req.headers.host)) {
         serveStatic(res, url.pathname);
         return;
       }
@@ -901,7 +1068,8 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
         connection: 'keep-alive',
       });
       res.write('retry: 2000\n\n');
-      clients.add(res);
+      const client = { res, session: parseCookies(req.headers.cookie)[SESSION_COOKIE] ?? '' };
+      clients.add(client);
       startPolling();
       try {
         res.write(`data: ${JSON.stringify(snapshot())}\n\n`);
@@ -909,7 +1077,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
         log(`snapshot failed: ${e instanceof Error ? e.message : String(e)}`);
       }
       req.on('close', () => {
-        clients.delete(res);
+        clients.delete(client);
         if (clients.size === 0) stopPolling();
       });
       return;
@@ -1029,7 +1197,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     }
 
     if (method === 'GET') {
-      serveStatic(res, url.pathname);
+      serveStatic(res, url.pathname, true);
       return;
     }
     res.writeHead(405).end('method not allowed');
@@ -1061,8 +1229,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
   });
   const address = server.address();
   if (address && typeof address === 'object') port = address.port;
-  allowed = allowedAuthorities({ host, port, addresses: options.addresses, hostname: options.hostname });
-
+  localAllowed = allowedAuthorities({ host, port, addresses: options.addresses, hostname: options.hostname });
   const state: WebState = {
     version: 1,
     pid: process.pid,
@@ -1072,6 +1239,8 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     controlKey,
     startedAt,
     logPath: webLogPath(options.home),
+    // Absent for a loopback-only server, so an old state file keeps exactly its old shape.
+    ...(publicHosts.length > 0 ? { publicHosts } : {}),
   };
   writeWebState(options.home, state);
 
@@ -1085,7 +1254,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     closing = true;
     todoRunner?.stop();
     stopPolling();
-    for (const client of clients) client.end();
+    for (const client of clients) client.res.end();
     clients.clear();
     clearWebState(options.home, process.pid);
     await new Promise<void>((resolve) => {
@@ -1129,18 +1298,21 @@ export interface LoginPageOptions {
 const LOGIN_STYLE = `
   :root { color-scheme: dark }
   * { box-sizing: border-box }
-  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0b0b0d;
-    color:#e5e5e5; font:14px/1.5 ui-sans-serif, system-ui, sans-serif }
-  form { width:min(92vw, 22rem); padding:1.5rem; border:1px solid #2a2a2f; border-radius:.6rem; background:#141416 }
-  h1 { margin:0 0 .35rem; font-size:1rem }
-  p { margin:0 0 1rem; color:#a1a1aa; font-size:.8rem }
-  label { display:block; margin-bottom:.35rem; font-size:.75rem; color:#a1a1aa }
-  input { width:100%; padding:.55rem .7rem; border-radius:.4rem; border:1px solid #2a2a2f;
-    background:#0b0b0d; color:inherit; font:inherit }
-  button { margin-top:1rem; width:100%; padding:.55rem .7rem; border-radius:.4rem; border:0;
-    background:#e5e5e5; color:#0b0b0d; font:inherit; font-weight:600; cursor:pointer }
-  .error { margin:.85rem 0 0; color:#f87171; font-size:.8rem }
-  code { background:#0b0b0d; border:1px solid #2a2a2f; border-radius:.25rem; padding:.1rem .3rem; font-size:.78rem }
+  html, body { background:#101218 }
+  body { margin:0; min-height:100vh; display:grid; place-items:center;
+    padding: calc(1.5rem + env(safe-area-inset-top, 0px)) max(1.5rem, env(safe-area-inset-right, 0px))
+      calc(1.5rem + env(safe-area-inset-bottom, 0px)) max(1.5rem, env(safe-area-inset-left, 0px));
+    background:#101218; color:#e9eaee; font:16px/1.5 ui-sans-serif, system-ui, sans-serif }
+  form { width:min(92vw, 22rem); padding:1.5rem; border:1px solid #2d3342; border-radius:10px; background:#161a22 }
+  h1 { margin:0 0 .35rem; font-size:1.05rem }
+  p { margin:0 0 1rem; color:#a8adb8; font-size:.85rem }
+  label { display:block; margin-bottom:.35rem; font-size:.8rem; color:#a8adb8 }
+  input { width:100%; min-height:44px; padding:.6rem .7rem; border-radius:6px; border:1px solid #2d3342;
+    background:#101218; color:inherit; font:inherit; font-size:16px }
+  button { margin-top:1rem; width:100%; min-height:44px; padding:.6rem .7rem; border-radius:6px; border:0;
+    background:#5ce0a8; color:#101218; font:inherit; font-weight:600; cursor:pointer }
+  .error { margin:.85rem 0 0; color:#f87171; font-size:.85rem }
+  code { background:#101218; border:1px solid #2d3342; border-radius:4px; padding:.1rem .3rem; font-size:.78rem }
 `;
 
 /** Server-rendered so the SPA never loads before a password is accepted. */
@@ -1161,8 +1333,18 @@ export function renderLoginPage(options: LoginPageOptions): string {
     </form>`;
   return `<!doctype html>
 <html lang="vi"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>intec web — đăng nhập</title><style>${LOGIN_STYLE}</style></head>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#101218">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="intec web">
+<title>intec web · Đăng nhập</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>${LOGIN_STYLE}</style></head>
 <body>${body}</body></html>`;
 }
 
@@ -1175,8 +1357,11 @@ function sendLoginPage(res: http.ServerResponse, status: number, options: LoginP
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
     'x-robots-tag': 'noindex',
+    'x-content-type-options': 'nosniff',
     'x-frame-options': 'DENY',
-    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'",
+    'referrer-policy': 'no-referrer',
+    // No script at all: the form posts, and only the manifest and icons load beside it.
+    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   });
   res.end(renderLoginPage(options));
 }
