@@ -7,10 +7,11 @@ import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import YAML from 'yaml';
 import {
-  allowedAuthorities, authorize, hostAllowed, hostAllowedFor, hostAllowedIn, loopbackAuthorities, originAllowed,
-  originAllowedIn, portOwner, safeJsonParse, startWebServer, DEFAULT_HOST, DEFAULT_PORT,
-  type WebServerHandle,
+  allowedAuthorities, attachStream, authorize, hostAllowed, hostAllowedFor, hostAllowedIn, loopbackAuthorities,
+  originAllowed, originAllowedIn, portOwner, safeJsonParse, startWebServer, DEFAULT_HOST, DEFAULT_PORT,
+  type StreamWiring, type WebServerHandle,
 } from '../src/dashboard/server.js';
+import { SseClient } from '../src/dashboard/sse.js';
 import {
   assertPublicHosts, canonicalPublicAuthority, normalizePublicHosts, publicHostAllowedIn,
 } from '../src/dashboard/authority.js';
@@ -1299,6 +1300,48 @@ function endsWithin(reader: ReadableStreamDefaultReader<Uint8Array>, timeoutMs: 
   });
 }
 
+/**
+ * An open stream that never loses a chunk: one read loop runs for the whole test, so counting
+ * frames over several poll ticks is reliable instead of racing a promise per read.
+ */
+async function openStream(handle: WebServerHandle) {
+  const controller = new AbortController();
+  const res = await fetch(`http://127.0.0.1:${handle.port}/api/events`, {
+    headers: { cookie: cookieHeader(handle) },
+    signal: controller.signal,
+  });
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const pump = (async () => {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      buffer += decoder.decode(value);
+    }
+  })().catch(() => {});
+  const frames = (text = buffer): number => text
+    .split('\n')
+    .filter((line) => line.startsWith('data: ')).length;
+  const waitFor = async (predicate: (text: string) => boolean, timeoutMs: number): Promise<string> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate(buffer)) return buffer;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return buffer;
+  };
+  return {
+    frames,
+    text: (): string => buffer,
+    waitFor,
+    close: async (): Promise<void> => {
+      controller.abort();
+      await pump;
+    },
+  };
+}
+
 /** The built frontend is produced by Vite; the PWA files live in `public/` and are copied as is. */
 function seedPwaAssets(): void {
   const source = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'web', 'public');
@@ -1521,6 +1564,100 @@ describe('live stream', () => {
     const text = await readUntil(reader, (chunk) => chunk.includes(': keepalive'), 4000);
     controller.abort();
     expect(text).toContain(': keepalive');
+  });
+
+  it('sends a frame only when the data changes, not on every poll tick', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start({ pollMs: 40 });
+    const stream = await openStream(handle);
+    await stream.waitFor((text) => text.includes('data: '), 4000);
+    // Several ticks with an unchanged queue: a fresh `generatedAt` alone must not count as news.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(stream.frames()).toBe(1);
+
+    // One real change is worth exactly one frame, and the ticks after it stay quiet.
+    const queue = loadTodos(home)!;
+    queue.items[0] = { ...queue.items[0], state: 'ready' };
+    saveTodos(home, queue);
+    await stream.waitFor((text) => stream.frames(text) === 2, 4000);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(stream.frames()).toBe(2);
+    expect(stream.text()).toContain('"state":"ready"');
+
+    // The frame is still the whole snapshot; only the minted timestamp stays out of the change key.
+    const line = stream.text().split('\n').filter((entry) => entry.startsWith('data: ')).pop()!;
+    const frame = JSON.parse(line.slice('data: '.length)) as { generatedAt: string; todos: unknown };
+    const state = await (await get(handle, '/api/state')).json() as { generatedAt: string; todos: unknown };
+    expect(Object.keys(frame)).toEqual(Object.keys(state));
+    expect(frame.todos).toEqual(state.todos);
+    expect(new Date(frame.generatedAt).toISOString()).toBe(frame.generatedAt);
+    await stream.close();
+  });
+});
+
+describe('stream wiring', () => {
+  /** A response whose `write` always reports a full buffer, like a socket nobody reads. */
+  function response(accepts: boolean): http.ServerResponse & { ended: boolean; chunks: string[] } {
+    const res = new EventEmitter() as unknown as http.ServerResponse & { ended: boolean; chunks: string[] };
+    res.chunks = [];
+    res.ended = false;
+    res.writeHead = (() => res) as unknown as http.ServerResponse['writeHead'];
+    res.write = ((chunk: string) => {
+      res.chunks.push(chunk);
+      return accepts;
+    }) as unknown as http.ServerResponse['write'];
+    res.end = (() => {
+      res.ended = true;
+      return res;
+    }) as unknown as http.ServerResponse['end'];
+    return res;
+  }
+
+  function wiring(res: http.ServerResponse, clients: Set<SseClient>, hooks: { stops: () => void; logs: string[] }): StreamWiring {
+    return {
+      req: new EventEmitter() as unknown as http.IncomingMessage,
+      res,
+      session: 'session-token',
+      clients,
+      startPolling: () => {},
+      stopPolling: () => hooks.stops(),
+      log: (line) => hooks.logs.push(line),
+      openingFrame: () => ({ key: '{}', text: 'data: {}\n\n' }),
+    };
+  }
+
+  it('drops a stuck client, forgets it and stops polling when nobody is left', () => {
+    const clients = new Set<SseClient>();
+    const logs: string[] = [];
+    let stops = 0;
+    const client = attachStream(wiring(response(false), clients, { stops: () => { stops += 1; }, logs }));
+    expect(clients.size).toBe(1);
+    expect(stops).toBe(0);
+
+    // Three broadcast ticks against a socket that always reports backpressure.
+    for (let tick = 1; tick <= 3; tick += 1) client.send(`data: ${tick}\n\n`);
+
+    expect(client.isClosed).toBe(true);
+    expect(clients.size).toBe(0);
+    expect(stops).toBe(1);
+    expect(logs).toEqual(['sse: ngắt client đọc chậm — bộ đệm SSE vượt ngưỡng']);
+  });
+
+  it('keeps polling while another client is still listening', () => {
+    const clients = new Set<SseClient>();
+    const logs: string[] = [];
+    let stops = 0;
+    const healthy = attachStream(wiring(response(true), clients, { stops: () => { stops += 1; }, logs }));
+    const stuck = attachStream(wiring(response(false), clients, { stops: () => { stops += 1; }, logs }));
+    expect(clients.size).toBe(2);
+
+    for (let tick = 1; tick <= 3; tick += 1) stuck.send(`data: ${tick}\n\n`);
+
+    expect(stuck.isClosed).toBe(true);
+    expect(clients.size).toBe(1);
+    expect(clients.has(healthy)).toBe(true);
+    expect(stops).toBe(0);
   });
 });
 

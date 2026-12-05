@@ -49,6 +49,8 @@ export interface ServicePlan {
   start: ServiceCommand[];
   stop: ServiceCommand[];
   status: ServiceCommand[];
+  /** Re-read the installed file after it changed; empty when the manager has no such step. */
+  reload: ServiceCommand[];
   /** What this platform cannot do, in the words an operator needs. */
   limitations: string[];
 }
@@ -147,6 +149,9 @@ export function renderSystemdUnit(ctx: ServiceContext): string {
     `ExecStart=${exec}`,
     'Restart=on-failure',
     'RestartSec=5',
+    // systemd's default `control-group` kills every child on stop, including a review child
+    // running in the same cgroup; stopping the dashboard must not end that review.
+    'KillMode=process',
     `StandardOutput=append:${ctx.logPath}`,
     `StandardError=append:${ctx.logPath}`,
     '',
@@ -259,9 +264,13 @@ export function servicePlan(ctx: ServiceContext, platform: NodeJS.Platform = pro
       start: [{ command: 'launchctl', args: ['bootstrap', `gui/${uid()}`, artifactPath] }],
       stop: [{ command: 'launchctl', args: ['bootout', `gui/${uid()}/${LAUNCHD_LABEL}`] }],
       status: [{ command: 'launchctl', args: ['print', `gui/${uid()}/${LAUNCHD_LABEL}`] }],
+      // A plist only takes effect on bootstrap, which restarts the job; `intec web restart`
+      // writes the file and bootstraps it again anyway.
+      reload: [],
       limitations: [
         'KeepAlive=true: launchd khởi động lại ngay khi tiến trình chết, kể cả khi bạn kill tay.',
         'stop dùng launchctl bootout nên service không tự chạy lại tới lần start kế tiếp.',
+        'launchd không có tuỳ chọn tương đương KillMode=process của systemd; bootout dừng job cùng các tiến trình con của nó.',
       ],
     };
   }
@@ -279,10 +288,13 @@ export function servicePlan(ctx: ServiceContext, platform: NodeJS.Platform = pro
       start: [{ command: 'schtasks', args: ['/run', '/tn', WINDOWS_TASK] }],
       stop: [{ command: 'schtasks', args: ['/end', '/tn', WINDOWS_TASK] }],
       status: [{ command: 'schtasks', args: ['/query', '/tn', WINDOWS_TASK] }],
+      // The task XML is recreated by `/create` on the next install; there is no reload step.
+      reload: [],
       limitations: [
         'RestartOnFailure của Task Scheduler tối thiểu 1 phút, nên kill tay có thể mất tới ~1 phút mới chạy lại.',
         'Task chạy với LogonType InteractiveToken: chỉ khởi động khi user đăng nhập, và schtasks /create /xml có thể cần shell Administrator tuỳ chính sách máy.',
         'Task Scheduler không đặt được biến môi trường, nên ORCA_CLI_COMMAND không ghi vào task; Orca CLI phải có trên PATH của user.',
+        'Windows không có tuỳ chọn tương đương KillMode=process; schtasks /end kết thúc task cùng các tiến trình con trong job object của nó.',
       ],
     };
   }
@@ -302,9 +314,11 @@ export function servicePlan(ctx: ServiceContext, platform: NodeJS.Platform = pro
     start: [{ command: 'systemctl', args: ['--user', 'start', LINUX_UNIT] }],
     stop: [{ command: 'systemctl', args: ['--user', 'stop', LINUX_UNIT] }],
     status: [{ command: 'systemctl', args: ['--user', 'is-active', LINUX_UNIT] }],
+    reload: [{ command: 'systemctl', args: ['--user', 'daemon-reload'] }],
     limitations: [
       'systemd user manager phải chạy: bật `loginctl enable-linger $USER` nếu muốn service sống sau khi logout.',
       'Restart=on-failure: kill -9 được coi là lỗi nên systemd khởi động lại sau RestartSec=5.',
+      'KillMode=process: stop/restart chỉ dừng chính tiến trình intec web, không giết `intec todo review` đang chạy trong cùng cgroup.',
     ],
   };
 }
@@ -313,14 +327,17 @@ export function serviceInstalled(home: string, platform: NodeJS.Platform = proce
   return fs.existsSync(serviceArtifactPath(home, platform));
 }
 
-function writeArtifact(artifact: ServiceArtifact): void {
-  fs.mkdirSync(path.dirname(artifact.path), { recursive: true });
+function artifactBytes(artifact: ServiceArtifact): Buffer {
   if (artifact.encoding === 'utf16le') {
     // schtasks /xml rejects a UTF-8 file, so write a BOM and UTF-16LE like Windows expects.
-    fs.writeFileSync(artifact.path, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(artifact.content, 'utf16le')]));
-    return;
+    return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(artifact.content, 'utf16le')]);
   }
-  fs.writeFileSync(artifact.path, artifact.content);
+  return Buffer.from(artifact.content);
+}
+
+function writeArtifact(artifact: ServiceArtifact): void {
+  fs.mkdirSync(path.dirname(artifact.path), { recursive: true });
+  fs.writeFileSync(artifact.path, artifactBytes(artifact));
 }
 
 export type CommandRunner = (command: ServiceCommand) => void;
@@ -397,6 +414,91 @@ export function installService(options: ServiceRunOptions): InstallResult {
     }
   }
   return { plan, artifacts: plan.artifacts, wrote: true, activated: true, skipped: null };
+}
+
+export interface ServiceRefreshResult {
+  plan: ServicePlan;
+  /** Artifacts whose text differed from the installed file and were rewritten. */
+  updated: string[];
+  /** True when the service manager was told to re-read them. */
+  reloaded: boolean;
+  skipped: string | null;
+}
+
+/**
+ * Directives this release requires from an installed systemd unit. They are added in place so the
+ * file keeps everything it was installed with (`--port`, `--host`, `--public-host`, `--home`),
+ * which the restart command cannot reproduce from its own flags.
+ */
+export const REQUIRED_UNIT_DIRECTIVES = ['KillMode=process'];
+
+/** Idempotent text upgrade for an installed unit; anything it cannot anchor on is left alone. */
+export function upgradeUnitText(text: string): { text: string; skipped: string | null } {
+  const lines = text.split('\n');
+  // A unit that already names the directive is left alone, even with another value: an explicit
+  // choice by the operator beats this release's default.
+  const missing = REQUIRED_UNIT_DIRECTIVES.filter((directive) => {
+    const key = `${directive.split('=')[0]}=`;
+    return !lines.some((line) => line.startsWith(key));
+  });
+  if (missing.length === 0) return { text, skipped: null };
+  // `RestartSec` is the line this release renders right before them; without it the file is not
+  // ours to edit, so say so instead of reporting an update that never happened.
+  if (!lines.some((line) => line.startsWith('RestartSec='))) {
+    return {
+      text,
+      skipped: `unit thiếu RestartSec= nên không tự thêm ${missing.join(', ')}; chạy \`intec web service install\` để ghi lại unit`,
+    };
+  }
+  return { text: text.replace(/^(RestartSec=.*)$/m, (line) => [line, ...missing].join('\n')), skipped: null };
+}
+
+/**
+ * Apply the current release's directives to an installed unit and reload the manager when the
+ * text changed, so an upgrade that adds one also reaches a machine that installed an older unit.
+ * Nothing is created here, and the systemd unit is the only file patched in place: launchd and
+ * Task Scheduler have neither a reload step nor a way to add a directive to a loaded job, so
+ * those stay as installed until `intec web service install` re-renders them.
+ */
+export function refreshService(options: ServiceRunOptions): ServiceRefreshResult {
+  const log = options.log ?? (() => {});
+  const plan = servicePlan(options.context, options.platform);
+  if (plan.kind !== 'systemd') return { plan, updated: [], reloaded: false, skipped: null };
+  const skipped: string[] = [];
+  const updates = plan.artifacts.flatMap((artifact) => {
+    if (!fs.existsSync(artifact.path)) return [];
+    const current = fs.readFileSync(artifact.path, 'utf-8');
+    const upgraded = upgradeUnitText(current);
+    if (upgraded.skipped) {
+      skipped.push(upgraded.skipped);
+      return [];
+    }
+    return upgraded.text === current ? [] : [{ path: artifact.path, content: upgraded.text }];
+  });
+  const skipReason = skipped[0] ?? null;
+  if (skipReason) log(skipReason);
+  if (options.dryRun) {
+    return { plan, updated: updates.map((update) => update.path), reloaded: false, skipped: skipReason };
+  }
+  for (const update of updates) fs.writeFileSync(update.path, update.content);
+  if (updates.length === 0 || plan.reload.length === 0) {
+    return { plan, updated: updates.map((update) => update.path), reloaded: false, skipped: skipReason };
+  }
+  const activation = mayActivate(options);
+  if (!activation.ok) {
+    if (activation.reason) log(activation.reason);
+    return { plan, updated: updates.map((update) => update.path), reloaded: false, skipped: activation.reason };
+  }
+  const run = options.run ?? execCommand;
+  for (const command of plan.reload) {
+    try {
+      run(command);
+    } catch (e) {
+      // Same wording as installService: the operator needs the command that failed.
+      throw new Error(`${command.command} ${command.args.join(' ')} thất bại: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return { plan, updated: updates.map((update) => update.path), reloaded: true, skipped: skipReason };
 }
 
 export interface UninstallResult {

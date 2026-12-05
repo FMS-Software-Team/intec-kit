@@ -4,9 +4,9 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  LAUNCHD_LABEL, LINUX_UNIT, WINDOWS_TASK, installService, renderLaunchAgent, renderSystemdUnit,
-  renderWindowsTask, serviceArtifactPath, serviceContext, serviceInstalled, servicePlan, serviceStatus,
-  uninstallService, type ServiceCommand, type ServiceContext,
+  LAUNCHD_LABEL, LINUX_UNIT, WINDOWS_TASK, installService, refreshService, renderLaunchAgent,
+  renderSystemdUnit, renderWindowsTask, serviceArtifactPath, serviceContext, serviceInstalled,
+  servicePlan, serviceStatus, uninstallService, type ServiceCommand, type ServiceContext,
 } from '../src/dashboard/service.js';
 import { webLogPath, writeWebState } from '../src/dashboard/daemon.js';
 
@@ -62,6 +62,8 @@ describe('rendered service files', () => {
     expect(unit).toContain('ExecStart=/usr/bin/node /opt/intec-kit/dist/cli.js web --port 4317 --host 127.0.0.1');
     expect(unit).toContain('Restart=on-failure');
     expect(unit).toContain('RestartSec=5');
+    // Stopping the dashboard must not take a review child in the same cgroup with it.
+    expect(unit).toContain('KillMode=process');
     expect(unit).toContain(`StandardOutput=append:${ctx.logPath}`);
     expect(unit).toContain('WantedBy=default.target');
     expect(unit).not.toContain('web start');
@@ -177,6 +179,92 @@ describe('install and uninstall', () => {
       'systemctl --user daemon-reload',
       `systemctl --user enable --now ${LINUX_UNIT}`,
     ]);
+  });
+
+  it('rewrites an outdated unit and reloads the manager', () => {
+    installService({ context: ctx, platform: 'linux', realHome: home, run: () => {} });
+    const file = path.join(home, '.config', 'systemd', 'user', LINUX_UNIT);
+    // An install from before this release: the same unit without the new directive.
+    fs.writeFileSync(file, renderSystemdUnit(ctx).replace('KillMode=process\n', ''));
+    const ran: string[] = [];
+    const result = refreshService({
+      context: ctx,
+      platform: 'linux',
+      realHome: home,
+      run: (command) => ran.push(commands([command])[0]),
+    });
+    expect(result.updated).toEqual([file]);
+    expect(result.reloaded).toBe(true);
+    expect(ran).toEqual(['systemctl --user daemon-reload']);
+    expect(fs.readFileSync(file, 'utf-8')).toContain('KillMode=process');
+
+    // A unit that already matches is left alone, and nothing is reloaded for nothing.
+    const again = refreshService({
+      context: ctx,
+      platform: 'linux',
+      realHome: home,
+      run: (command) => ran.push(commands([command])[0]),
+    });
+    expect(again.updated).toEqual([]);
+    expect(again.reloaded).toBe(false);
+    expect(ran).toEqual(['systemctl --user daemon-reload']);
+  });
+
+  it('patches an installed unit without losing the flags it was installed with', () => {
+    const installedContext = serviceContext({
+      home, node: '/usr/bin/node', cli: '/cli.js', port: 4400, host: '0.0.0.0', publicHosts: ['intec.example.com'],
+    });
+    installService({ context: installedContext, platform: 'linux', realHome: home, run: () => {} });
+    const file = path.join(home, '.config', 'systemd', 'user', LINUX_UNIT);
+    fs.writeFileSync(file, renderSystemdUnit(installedContext).replace('KillMode=process\n', ''));
+
+    // A bare `intec web restart` carries no flags, so the patch must not re-render from defaults.
+    refreshService({ context: ctx, platform: 'linux', realHome: home, run: () => {} });
+    const text = fs.readFileSync(file, 'utf-8');
+    expect(text).toContain('KillMode=process');
+    expect(text).toContain('web --port 4400 --host 0.0.0.0 --public-host intec.example.com');
+  });
+
+  it('never creates a unit that was not installed', () => {
+    const result = refreshService({ context: ctx, platform: 'linux', realHome: home, run: () => {} });
+    expect(result.updated).toEqual([]);
+    expect(result.reloaded).toBe(false);
+    expect(fs.existsSync(serviceArtifactPath(home, 'linux'))).toBe(false);
+  });
+
+  it('reports which reload command failed instead of throwing raw', () => {
+    installService({ context: ctx, platform: 'linux', realHome: home, run: () => {} });
+    const file = path.join(home, '.config', 'systemd', 'user', LINUX_UNIT);
+    fs.writeFileSync(file, renderSystemdUnit(ctx).replace('KillMode=process\n', ''));
+    expect(() => refreshService({
+      context: ctx,
+      platform: 'linux',
+      realHome: home,
+      run: () => {
+        throw new Error('Failed to connect to bus');
+      },
+    })).toThrow(/systemctl --user daemon-reload thất bại: Failed to connect to bus/);
+  });
+
+  it('says so when a hand-edited unit has no anchor to patch', () => {
+    const file = path.join(home, '.config', 'systemd', 'user', LINUX_UNIT);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '[Service]\nExecStart=/usr/bin/node /cli.js web\n');
+    const logs: string[] = [];
+    const ran: string[] = [];
+    const result = refreshService({
+      context: ctx,
+      platform: 'linux',
+      realHome: home,
+      log: (line) => logs.push(line),
+      run: (command) => ran.push(commands([command])[0]),
+    });
+    expect(result.updated).toEqual([]);
+    expect(result.reloaded).toBe(false);
+    expect(result.skipped).toMatch(/RestartSec=/);
+    expect(logs.join(' ')).toMatch(/service install/);
+    expect(ran).toEqual([]);
+    expect(fs.readFileSync(file, 'utf-8')).not.toContain('KillMode=');
   });
 
   it('reports which manager command failed', () => {

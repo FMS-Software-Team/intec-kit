@@ -528,7 +528,7 @@ chạy như tiến trình con. Khi tìm thấy `orca-ide` lúc cài, unit/plist 
 `ORCA_CLI_COMMAND=<đường dẫn tuyệt đối>` vì PATH của service thường thiếu `~/.local/bin`:
 
 - **Linux**: `~/.config/systemd/user/intec-web.service`, `Restart=on-failure`, `RestartSec=5`,
-  `systemctl --user enable --now`. Cần `loginctl enable-linger $USER` nếu muốn sống sau logout.
+  `KillMode=process`, `systemctl --user enable --now`. Cần `loginctl enable-linger $USER` nếu muốn sống sau logout.
 - **macOS**: `~/Library/LaunchAgents/io.intec.web.plist`, `RunAtLoad` + `KeepAlive`, cài bằng
   `launchctl bootstrap gui/$UID`; `stop` là `launchctl bootout` nên không tự bật lại.
 - **Windows**: Task Scheduler task `intec web` tạo từ XML (`LogonTrigger`, `RestartOnFailure`,
@@ -538,6 +538,32 @@ chạy như tiến trình con. Khi tìm thấy `orca-ide` lúc cài, unit/plist 
 
 `--dry-run` in nguyên nội dung unit/plist/XML cùng lệnh sẽ chạy, không ghi file, không gọi service
 manager. Với `--home` khác home thật, lệnh chỉ ghi file và bỏ qua service manager (dùng để thử).
+
+`KillMode=process` (systemd): mặc định systemd dừng cả cgroup, nên `intec web stop|restart|service
+uninstall` từng giết luôn `intec todo review` đang chạy trong cùng service và đẩy todo sang
+`blocked`. Với `KillMode=process` chỉ tiến trình dashboard bị dừng (review đang chạy tiếp tục và tự
+chốt kết quả). launchd (`launchctl bootout`) và Task Scheduler (`schtasks /end`) không có tuỳ chọn
+tương đương nên vẫn dừng cả cây tiến trình của job.
+
+Nâng cấp có thể thêm directive vào unit (ví dụ `KillMode=process`). `intec web restart` và
+`intec web service install` bổ sung directive còn thiếu vào đúng file đang cài (giữ nguyên
+`--port`, `--host`, `--public-host`, `--home` đã ghi lúc cài) rồi `systemctl --user daemon-reload`,
+nên sau khi nâng cấp chỉ cần chạy `intec web restart` một lần là unit trên máy được cập nhật, không
+phải gỡ rồi cài lại. Thay đổi lớn hơn nội dung một directive thì vẫn dùng
+`intec web service install ...` với đúng cờ cũ.
+
+Xem RAM thật của tiến trình dashboard (byte; vài chục MB là bình thường, hàng trăm MB kèm client
+chậm nghĩa là có bất thường):
+
+```bash
+systemctl --user show intec-web.service -p MemoryCurrent
+```
+
+Khung SSE chỉ được gửi khi dữ liệu thật đổi, nên dashboard không còn đẩy lại toàn bộ snapshot mỗi
+5 giây: nhãn thời gian trong sidebar là **lần dữ liệu đổi cuối**, không phải nhịp poll. Một client
+đọc chậm (proxy, tab bị treo) chỉ được giữ tối đa một khung — khung mới thay khung cũ — và client
+còn kẹt sau khoảng hai khung (~10 giây) bị ngắt kèm dòng log `sse: ngắt client đọc chậm`; trình
+duyệt tự kết nối lại và nhận snapshot mới, còn RAM của tiến trình thì không phình theo thời gian.
 
 ### Mở qua HTTPS tunnel (`--public-host`) và cài PWA
 

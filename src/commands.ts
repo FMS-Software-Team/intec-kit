@@ -38,8 +38,8 @@ import {
   webLogPath, webStatePath, type WebState,
 } from './dashboard/daemon.js';
 import {
-  installService, runServiceCommand, serviceContext, serviceInstalled, servicePlan, serviceStatus,
-  uninstallService, type CommandRunner, type ServicePlan,
+  installService, refreshService, runServiceCommand, serviceContext, serviceInstalled, servicePlan,
+  serviceStatus, uninstallService, type CommandRunner, type ServicePlan,
 } from './dashboard/service.js';
 import { acquireFileLock } from './flock.js';
 import { loadModels } from './dashboard/models.js';
@@ -1141,6 +1141,19 @@ function serviceContextFor(home: string, port: number, host: string, publicHosts
   return serviceContext({ home, cli: cliEntryPath(), port, host, publicHosts, orca: resolveOrcaExecutable() });
 }
 
+/**
+ * An upgrade can add a directive to the installed unit (`KillMode=process`). Patch it before the
+ * next stop or start so the change reaches machines that installed an older unit. The context only
+ * locates the artifact and its reload command: the file keeps the port, host and public hosts it
+ * was installed with, which a flagless `intec web restart` could not reproduce.
+ */
+function refreshServiceUnit(home: string, port: number, host: string, log: Log, runService?: CommandRunner): void {
+  if (!serviceInstalled(home)) return;
+  const result = refreshService({ context: serviceContextFor(home, port, host), run: runService });
+  if (result.updated.length === 0) return;
+  log(`đã cập nhật ${result.updated.join(', ')}${result.reloaded ? ' và nạp lại service manager' : ''}`);
+}
+
 function printServicePlan(plan: ServicePlan, dryRun: boolean, removed = false): void {
   for (const artifact of plan.artifacts) {
     console.log(`# ${artifact.path}${removed ? ' (sẽ xoá)' : ''}`);
@@ -1190,6 +1203,7 @@ async function webStart(
   if (serviceInstalled(home)) {
     // The installed unit already carries the authority list; `web()` refuses a CLI flag before
     // this point, so a restart never stops the service and then refuses to start it again.
+    refreshServiceUnit(home, port, host, log, runService);
     const plan = servicePlan(serviceContextFor(home, port, host));
     runServiceCommand(plan.start[0], runService);
     const waited = await waitForState(home, START_TIMEOUT_MS, port, host);
@@ -1362,6 +1376,9 @@ export async function web(
       // An installed unit already carries its authorities; only a detached restart has to read
       // them back from the state file, and it must do so before the stop clears that file.
       const previous = installed ? [] : readWebState(home)?.publicHosts;
+      // Patch the installed unit before stopping: the stop is what kills children, so it must
+      // already run under the new `KillMode=process` rather than the one loaded from the old file.
+      refreshServiceUnit(home, webPort(flags), webHost(flags), log, runOptions.runService);
       await webStop(home, webPort(flags), webHost(flags), log, runOptions.runService);
       await webStart(home, webPort(flags), webHost(flags), log, resolveRestartPublicHosts(publicHosts, previous), runOptions.runService);
       return;
