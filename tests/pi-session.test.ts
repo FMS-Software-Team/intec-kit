@@ -5,7 +5,7 @@ import path from 'node:path';
 import {
   findPiSessionFile, newestPiSessionFile, piAssistantText, piSessionDir, piSessionDirName, piSessionFile,
   piSessionHasText, piSessionMessages, piSessionSnapshot, piSessionsRoot, piTurnAfter,
-  readPiSessionMail,
+  readPiSessionMail, upstreamFailure,
 } from '../src/pi-session.js';
 
 let home: string;
@@ -313,6 +313,48 @@ describe('pi session progress and turn anchoring', () => {
     const turn = piTurnAfter(piSessionMessages(file), marker);
     expect(turn?.role).toBe('toolResult');
     expect(turn?.stopReason).toBeNull();
+  });
+});
+
+describe('upstream failure classification', () => {
+  it('exposes the provider error of a turn and reads its retry hints', () => {
+    const file = path.join(home, 'error.jsonl');
+    const marker = '[intec-review vòng 1 nonce 0123456789abcdef]';
+    fs.writeFileSync(file, `${user(marker)}\n${JSON.stringify({
+      type: 'message',
+      message: {
+        role: 'assistant',
+        stopReason: 'error',
+        errorMessage: '502 {"retryable":true,"retry_after":60}',
+        content: [],
+      },
+    })}\n`);
+    const messages = piSessionMessages(file);
+    expect(messages[0].errorMessage).toBeNull();
+    expect(messages[1].errorMessage).toBe('502 {"retryable":true,"retry_after":60}');
+    const turn = piTurnAfter(messages, marker);
+    expect(turn?.stopReason).toBe('error');
+    expect(turn?.errorMessage).toContain('retryable');
+    expect(upstreamFailure(turn?.errorMessage)).toEqual({ retryable: true, retryAfterSeconds: 60, status: 502 });
+  });
+
+  it('classifies socket text and rate limits, and keeps a normal failure final', () => {
+    expect(upstreamFailure('read ECONNRESET')).toEqual({ retryable: true, retryAfterSeconds: null, status: null });
+    expect(upstreamFailure('AggregateError (ETIMEDOUT)')?.retryable).toBe(true);
+    expect(upstreamFailure('429 rate limit exceeded')?.retryable).toBe(true);
+    expect(upstreamFailure('HTTP 504')).toEqual({ retryable: true, retryAfterSeconds: null, status: 504 });
+    expect(upstreamFailure('ENOENT: no such file or directory, open src/x.ts')).toEqual({
+      retryable: false, retryAfterSeconds: null, status: null,
+    });
+    expect(upstreamFailure(null)).toBeNull();
+    expect(upstreamFailure('   ')).toBeNull();
+  });
+
+  it('never throws on a malformed payload and ignores an unusable retry hint', () => {
+    expect(upstreamFailure('502 {not json at all')).toEqual({ retryable: true, retryAfterSeconds: null, status: 502 });
+    expect(upstreamFailure('503 {"retryable":true,"retry_after":"soon"}').retryAfterSeconds).toBeNull();
+    expect(upstreamFailure('503 {"retryable":true,"retry_after":"45"}').retryAfterSeconds).toBe(45);
+    expect(upstreamFailure('503 {"retryable":true,"retry_after":0}').retryAfterSeconds).toBeNull();
   });
 });
 

@@ -14,8 +14,9 @@ import {
   runQueue, saveTodos, unblockTodo, resolveNotifyMaxAttempts,
   resolveRunner, resolveReviewer, maxParallelReviews, reviewLogPath, warnLegacyModelFields,
   type ReviewSpawn,
-  findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE,
+  findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE, failReview,
   updateQueueSettings, waitForTodos, SEND_GRACE_MS, parseMailBlocks, buildReviewPrompt, resolveReview, resolveTurnTimeoutSeconds, reviewTodo, todoShowLines,
+  startReviewAttempt, reviewChildArgs,
   REVIEW_HISTORY_BUDGET,
   type AgentRow, type ReviewConfig, type TodoDefaults, type TodoItem, type TodoMail, type TodoQueue,
 } from '../src/todos.js';
@@ -2034,6 +2035,127 @@ describe('review config', () => {
   });
 });
 
+describe('review start detached', () => {
+  const wt = (): string => worktreeFor('job-1');
+  const done = (overrides: Partial<TodoItem> = {}): TodoItem => baseItem(1, {
+    state: 'done',
+    worktreePath: wt(),
+    branch: 'feat/job-1',
+    orcaSessionId: 's-main',
+    ...overrides,
+  });
+  const seedReview = (items: TodoItem[]): void => seed(
+    items,
+    2,
+    { agent: 'pi', model: 'litellm/m', effort: null, review: { enabled: true } },
+  );
+
+  it('claims the attempt under the queue lock and starts the child detached', () => {
+    seedReview([done()]);
+    const spawned: { id: number; attempt: number; logPath: string; timeout?: number }[] = [];
+    const started = startReviewAttempt(home, 1, {
+      cmd: 'orca-ide',
+      log: (line) => logs.push(line),
+      reviewTimeoutMs: 90_000,
+      spawnReview: (job, extra) => {
+        spawned.push({ id: job.id, attempt: job.attempt, logPath: job.logPath, timeout: extra?.reviewTimeoutMs });
+        return { pid: 4242 };
+      },
+    });
+    expect(spawned).toEqual([{ id: 1, attempt: 1, logPath: reviewLogPath(home, 1, 1), timeout: 90_000 }]);
+    expect(started.pid).toBe(4242);
+    const review = loadTodos(home).items[0].review;
+    expect(review?.state).toBe('queued');
+    expect(review?.attempt).toBe(1);
+    expect(review?.pid).toBe(4242);
+    expect(review?.logPath).toBe(reviewLogPath(home, 1, 1));
+    expect(review?.startedAt).toBeDefined();
+    expect(logs.join('\n')).toContain('chạy nền (pid 4242');
+  });
+
+  it('tells the child which id, attempt, ceiling and home to use', () => {
+    const args = reviewChildArgs('/cli.js', { id: 3, attempt: 2, logPath: '/log', home }, { reviewTimeoutMs: 90_000 });
+    expect(args).toEqual([
+      '/cli.js', 'todo', 'review', '3', '--attempt', '2', '--wait', '--review-timeout', '90', '--home', home,
+    ]);
+    // No ceiling means no flag at all: the child resolves it from the queue as usual.
+    expect(reviewChildArgs('/cli.js', { id: 3, attempt: 1, logPath: '/log', home })).toEqual([
+      '/cli.js', 'todo', 'review', '3', '--attempt', '1', '--wait', '--home', home,
+    ]);
+  });
+
+  it('runs the child argv in place instead of spawning another child', () => {
+    seedReview([done()]);
+    const args = reviewChildArgs('/cli.js', { id: 1, attempt: 1, logPath: reviewLogPath(home, 1, 1), home });
+    // The child is this same CLI: without `--wait` it would claim and spawn again, forever.
+    expect(args).toContain('--wait');
+    const parsed = parseArgs(args.slice(1));
+    expect(parsed.cmd).toBe('todo');
+    // No Orca in this fixture: a foreground review fails fast instead of starting a process.
+    process.env.ORCA_CLI_COMMAND = 'orca-missing-for-test';
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      expect(() => todoCommand(home, parsed.flags, parsed.positional)).toThrow(/review blocked/);
+    } finally {
+      console.log = original;
+    }
+    const review = loadTodos(home).items[0].review;
+    expect(review?.state).toBe('blocked');
+    expect(review?.pid).toBeUndefined();
+  });
+
+  it('refuses before spawning when the todo cannot be reviewed', () => {
+    seedReview([done({ worktreePath: null })]);
+    let spawned = 0;
+    expect(() => startReviewAttempt(home, 1, {
+      log: (line) => logs.push(line),
+      spawnReview: () => { spawned += 1; return { pid: 1 }; },
+    })).toThrow(/no worktree to review/);
+    expect(spawned).toBe(0);
+  });
+
+  it('blocks the attempt with the real reason when the child cannot start', () => {
+    seedReview([done()]);
+    const started = startReviewAttempt(home, 1, {
+      log: (line) => logs.push(line),
+      spawnReview: () => ({ pid: null, error: 'spawn EACCES' }),
+    });
+    expect(started.pid).toBeNull();
+    const review = loadTodos(home).items[0].review;
+    // Never left at `queued`: a person can see the failure and retry it.
+    expect(review?.state).toBe('blocked');
+    expect(review?.error).toContain('spawn EACCES');
+    expect(review?.pid).toBeUndefined();
+  });
+
+  it('opens the next attempt when the previous one is settled', () => {
+    seedReview([done({ review: { state: 'blocked', round: 2, attempt: 2, messages: [], error: 'round limit' } })]);
+    const spawned: number[] = [];
+    startReviewAttempt(home, 1, {
+      log: (line) => logs.push(line),
+      spawnReview: (job) => { spawned.push(job.attempt); return { pid: 99 }; },
+    });
+    expect(spawned).toEqual([3]);
+    const review = loadTodos(home).items[0].review;
+    expect(review?.attempt).toBe(3);
+    expect(review?.state).toBe('queued');
+    expect(review?.round).toBe(0);
+    expect(review?.error).toBeUndefined();
+  });
+
+  it('keeps the foreground review behind --wait', () => {
+    // A todo without a worktree fails inside reviewTodo itself, before any Orca call.
+    seedReview([done({ worktreePath: null })]);
+    expect(() => todoCommand(home, { wait: true }, ['review', '1'])).toThrow(/review blocked/);
+    const review = loadTodos(home).items[0].review;
+    expect(review?.state).toBe('blocked');
+    expect(review?.error).toContain('worktree');
+    expect(review?.pid).toBeUndefined();
+  });
+});
+
 describe('review conversation', () => {
   const wt = (): string => worktreeFor('job-1');
   /** The reviewer model now comes from defaults/project config, never from the todo's snapshot. */
@@ -2060,6 +2182,8 @@ describe('review conversation', () => {
     sends: string[][];
     launches: string[][];
     reads: string[][];
+    /** Handles closed by the review, in order. */
+    closes: string[];
   }
 
   interface ReviewFakeOptions {
@@ -2069,18 +2193,26 @@ describe('review conversation', () => {
     failSend?: string | null;
     /** Seed a reviewer terminal left open by an earlier run, so the review reuses it. */
     storedReviewer?: boolean;
+    /** Extra live terminals in the same worktree, e.g. reviewers of earlier attempts. */
+    extraTerminals?: string[];
+    /** Make `terminal close` fail, so a review has to go on with a terminal still open. */
+    failClose?: string | null;
   }
 
   function reviewOrca(options: ReviewFakeOptions = {}): ReviewFake {
     const sends: string[][] = [];
     const launches: string[][] = [];
     const reads: string[][] = [];
+    const closes: string[] = [];
     const queue = new Map(Object.entries(options.replies ?? {}).map(([key, value]) => [key, [...value]]));
     const states = [...(options.transcriptStates ?? [])];
     const current: Record<string, string> = {};
     const terminals: { handle: string; connected: boolean; writable: boolean; agentIdentity: string | null }[] = [
       { handle: 'term-main', connected: true, writable: true, agentIdentity: 'pi' },
       ...(options.storedReviewer ? [{ handle: 'term-rev', connected: true, writable: true, agentIdentity: 'pi' }] : []),
+      ...(options.extraTerminals ?? []).map((handle) => ({
+        handle, connected: true, writable: true, agentIdentity: 'pi' as string | null,
+      })),
     ];
     const next = (handle: string): string => {
       const queued = queue.get(handle)?.shift() ?? '';
@@ -2097,6 +2229,14 @@ describe('review conversation', () => {
       }
       if (args[0] === 'terminal' && args[1] === 'list') {
         return JSON.stringify({ ok: true, result: { terminals } });
+      }
+      if (args[0] === 'terminal' && args[1] === 'close') {
+        if (options.failClose) throw new Error(options.failClose);
+        const handle = args[args.indexOf('--terminal') + 1];
+        closes.push(handle);
+        const at = terminals.findIndex((terminal) => terminal.handle === handle);
+        if (at >= 0) terminals.splice(at, 1);
+        return JSON.stringify({ ok: true, result: {} });
       }
       if (args[0] === 'terminal' && args[1] === 'send') {
         if (options.failSend) throw new Error(options.failSend);
@@ -2164,7 +2304,7 @@ describe('review conversation', () => {
       }
       throw new Error(`unexpected Orca call: ${args.join(' ')}`);
     };
-    return { run, sends, launches, reads };
+    return { run, sends, launches, reads, closes };
   }
 
   /** A clock that only moves when the loop waits, so a missing reply times out instead of hanging. */
@@ -2494,6 +2634,112 @@ describe('review conversation', () => {
     expect(orca.launches[0][orca.launches[0].indexOf('--prompt') + 1]).toContain('attempt=2');
     expect(item.review?.attempt).toBe(2);
     expect(item.review?.state).toBe('agreed');
+  });
+
+  it('closes the reviewer terminals of earlier attempts before launching a new one', () => {
+    const orca = reviewOrca({
+      extraTerminals: ['term-old', 'term-new'],
+      replies: { 'term-rev': [verdict(true)], 'term-main': [answer()] },
+    });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      review: {
+        state: 'blocked', round: 2, attempt: 2, messages: [],
+        reviewerTerminal: 'term-new', reviewerTerminals: ['term-old', 'term-new'],
+      },
+    })]);
+    const item = review(1, { run: orca.run });
+    expect(orca.closes).toEqual(['term-old', 'term-new']);
+    expect(orca.launches).toHaveLength(1);
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.mainTerminal).toBe('term-main');
+    // The new reviewer joins the list, so no attempt's terminal can pass as the worker later.
+    expect(item.review?.reviewerTerminals).toEqual(['term-old', 'term-new', 'term-rev']);
+  });
+
+  it('keeps the worker unambiguous while several reviewer terminals are open', () => {
+    const orca = reviewOrca({
+      extraTerminals: ['term-old', 'term-new'],
+      replies: { 'term-new': [verdict(true)], 'term-main': [answer()] },
+    });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      review: {
+        state: 'running', round: 1, attempt: 1, messages: [],
+        reviewerTerminal: 'term-new', reviewerTerminals: ['term-old', 'term-new'],
+      },
+    })]);
+    const item = review(1, { run: orca.run });
+    // Without the list, three terminals of the same agent would read as "2 could be the worker".
+    expect(item.review?.mainTerminal).toBe('term-main');
+    expect(orca.launches).toEqual([]);
+    expect(orca.closes).toEqual([]);
+    expect(orca.sends.map((args) => args[args.indexOf('--terminal') + 1])).toEqual(['term-new', 'term-main']);
+    expect(item.review?.state).toBe('agreed');
+  });
+
+  it('still reviews when an earlier reviewer terminal cannot be closed', () => {
+    const orca = reviewOrca({
+      extraTerminals: ['term-old'],
+      failClose: 'the terminal is already gone',
+      replies: { 'term-rev': [verdict(true)], 'term-main': [answer()] },
+    });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      review: { state: 'blocked', round: 1, attempt: 1, messages: [], reviewerTerminal: 'term-old' },
+    })]);
+    const item = review(1, { run: orca.run });
+    expect(logs.join('\n')).toContain('không đóng được terminal reviewer term-old');
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.reviewerTerminal).toBe('term-rev');
+  });
+
+  it('opens a fresh reviewer for the attempt a detached review claimed', () => {
+    const orca = reviewOrca({
+      extraTerminals: ['term-old'],
+      replies: { 'term-rev': [verdict(true)], 'term-main': [answer()] },
+    });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      review: { state: 'blocked', round: 2, attempt: 2, messages: [], reviewerTerminal: 'term-old' },
+    })]);
+    // What the CLI does before it spawns the child: a queued claim that keeps the old history.
+    const started = startReviewAttempt(home, 1, {
+      log: (line) => logs.push(line),
+      spawnReview: () => ({ pid: 4242 }),
+    });
+    expect(started.attempt).toBe(3);
+    let clock = 0;
+    const item = reviewTodo(home, 1, {
+      run: orca.run,
+      cmd: 'orca-ide',
+      attempt: 3,
+      reviewSleep: (ms) => { clock += ms; },
+      reviewPollMs: 10,
+      reviewTimeoutMs: 1_000,
+      now: () => clock,
+      log: (line) => logs.push(line),
+    });
+    // A `queued` claim has no conversation of its own, so the blocked reviewer is closed, not reused.
+    expect(orca.closes).toEqual(['term-old']);
+    expect(orca.launches).toHaveLength(1);
+    expect(orca.sends.some((args) => args[args.indexOf('--terminal') + 1] === 'term-old')).toBe(false);
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.mainTerminal).toBe('term-main');
+  });
+
+  it('reads a review that names only one reviewer terminal as a list of one', () => {
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: wt(),
+      review: { state: 'agreed', round: 1, attempt: 1, messages: [], reviewerTerminal: 'term-rev' },
+    })]);
+    expect(loadTodos(home).items[0].review?.reviewerTerminals).toEqual(['term-rev']);
+    const queue = loadTodos(home);
+    queue.items[0].review!.reviewerTerminals = ['term-old', 'term-new'];
+    saveTodos(home, queue);
+    // The single handle is still the current reviewer, so reading it back unions both forms.
+    expect(loadTodos(home).items[0].review?.reviewerTerminals).toEqual(['term-old', 'term-new', 'term-rev']);
   });
 
   it('launches a new reviewer when the stored reviewer terminal is gone', () => {
@@ -3014,6 +3260,178 @@ describe('review lifecycle', () => {
   });
 });
 
+describe('review reopen after a follow-up', () => {
+  const wt = (): string => worktreeFor('job-1');
+  const mail: TodoMail = { at: '2026-12-04T00:00:00.000Z', from: 'reviewer', kind: 'findings', text: 'thiếu test' };
+  const blockedReview = (overrides: Partial<TodoItem> = {}): TodoItem => baseItem(1, {
+    state: 'done',
+    worktreePath: wt(),
+    branch: 'feat/job-1',
+    review: {
+      state: 'blocked', round: 2, attempt: 2, messages: [mail], error: 'round limit', logPath: '/log/review-1-2.log',
+    },
+    ...overrides,
+  });
+  /** The worker terminal, plus the reply a send needs; nothing else is reachable here. */
+  const sendRun: OrcaRun = (_cmd, args) => {
+    if (args[0] === 'terminal' && args[1] === 'list') {
+      return JSON.stringify({
+        ok: true,
+        result: { terminals: [{ handle: 'term-pi', connected: true, writable: true, agentIdentity: 'pi' }] },
+      });
+    }
+    if (args[0] === 'terminal' && args[1] === 'send') return JSON.stringify({ ok: true, result: {} });
+    throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+  };
+  const idleOrca: OrcaRun = (_cmd, args) => {
+    if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+    throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+  };
+
+  it('marks a blocked review for reopening and keeps its attempt, mail and log', () => {
+    seed([blockedReview()]);
+    const result = sendTodo(home, 1, 'sửa findings', { run: sendRun, cmd: 'orca-ide' });
+    expect(result.via).toBe('terminal');
+    const review = loadTodos(home).items[0].review;
+    expect(review?.reopen).toBe(true);
+    expect(review?.state).toBe('blocked');
+    expect(review?.attempt).toBe(2);
+    expect(review?.messages).toEqual([mail]);
+    expect(review?.logPath).toBe('/log/review-1-2.log');
+  });
+
+  it('prints the reopen hint from the CLI send', () => {
+    seed([blockedReview()]);
+    const fake = path.join(home, 'fake-orca');
+    fs.writeFileSync(fake, [
+      '#!/bin/sh',
+      'case "$*" in',
+      '  *"terminal list"*) echo \'{"ok":true,"result":{"terminals":[{"handle":"term-pi","connected":true,"writable":true,"agentIdentity":"pi"}]}}\' ;;',
+      '  *) echo \'{"ok":true,"result":{}}\' ;;',
+      'esac',
+    ].join('\n'), { mode: 0o755 });
+    process.env.ORCA_CLI_COMMAND = fake;
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, {}, ['send', '1', 'sửa findings']);
+    } finally {
+      console.log = original;
+    }
+    expect(out.join('\n')).toContain('review blocked → đã mở lại attempt kế tiếp');
+    expect(out.join('\n')).toContain('intec todo review 1');
+  });
+
+  it('claims attempt N+1 for a reopened review with a fresh round and mail', () => {
+    seed([blockedReview({ review: { ...blockedReview().review!, reopen: true } })], 2, {
+      agent: 'pi', model: 'litellm/m', effort: null, review: { enabled: true },
+    });
+    const spawned: { id: number; attempt: number }[] = [];
+    runQueue(home, {
+      run: idleOrca,
+      cmd: 'orca-ide',
+      log: (line) => logs.push(line),
+      spawnReview: (job) => {
+        spawned.push({ id: job.id, attempt: job.attempt });
+        return { pid: 888 };
+      },
+      pidAlive: () => true,
+    });
+    expect(spawned).toEqual([{ id: 1, attempt: 3 }]);
+    const review = loadTodos(home).items[0].review;
+    expect(review?.state).toBe('queued');
+    expect(review?.attempt).toBe(3);
+    expect(review?.round).toBe(0);
+    expect(review?.messages).toEqual([]);
+    // The reopened flag belongs to one decision; a claim consumes it.
+    expect(review?.reopen).toBeUndefined();
+  });
+
+  it('leaves a reopened review on a running worker out of the review slots', () => {
+    seed([
+      blockedReview({
+        state: 'running',
+        review: { ...blockedReview().review!, reopen: true },
+      }),
+      baseItem(2, { state: 'done', worktreePath: worktreeFor('job-2') }),
+    ], 2, { agent: 'pi', model: 'litellm/m', effort: null, review: { enabled: true, maxParallel: 1 } });
+    // The worker still runs, so the reopened review waits and does not hold the only slot.
+    expect(reviewsToStart(loadTodos(home))).toEqual([2]);
+  });
+
+  it('does not reopen a review that already agreed', () => {
+    seed([blockedReview({
+      review: { state: 'agreed', round: 2, attempt: 2, messages: [mail] },
+    })]);
+    sendTodo(home, 1, 'một việc khác', { run: sendRun, cmd: 'orca-ide' });
+    const review = loadTodos(home).items[0].review;
+    expect(review?.state).toBe('agreed');
+    expect(review?.reopen).toBeUndefined();
+  });
+
+  it('round-trips the reopen flag and reads a queue written without it', () => {
+    seed([blockedReview()]);
+    expect(loadTodos(home).items[0].review?.reopen).toBeUndefined();
+    const queue = loadTodos(home);
+    queue.items[0].review!.reopen = true;
+    saveTodos(home, queue);
+    expect(loadTodos(home).items[0].review?.reopen).toBe(true);
+  });
+});
+
+describe('review failure recording', () => {
+  const queueLock = (): string => path.join(home, '.config', 'intec', 'todos.lock');
+  const writeLock = (content: string): void => {
+    fs.mkdirSync(path.dirname(queueLock()), { recursive: true });
+    fs.writeFileSync(queueLock(), content);
+  };
+  const blocked = (overrides: Partial<TodoItem> = {}): TodoItem => baseItem(1, {
+    state: 'done',
+    worktreePath: worktreeFor('job-1'),
+    review: { state: 'running', round: 1, attempt: 1, messages: [] },
+    ...overrides,
+  });
+
+  it('keeps the real failure when the queue lock is busy for a moment', () => {
+    seed([blocked()]);
+    let child: { unref: () => void } | null = null;
+    try {
+      // Another command holds the queue for a few hundred ms; only a short retry sees it go.
+      writeLock(`${process.pid}\n`);
+      child = spawn(process.execPath, ['-e',
+        `setTimeout(() => require('node:fs').rmSync(${JSON.stringify(queueLock())}, { force: true }), 300)`,
+      ], { stdio: 'ignore' });
+      expect(() => failReview(home, 1, new Error('upstream 502 {\"retryable\":true}'), (line) => logs.push(line), 1))
+        .toThrow(/review blocked — upstream 502/);
+    } finally {
+      child?.unref();
+    }
+    const review = loadTodos(home).items[0].review;
+    expect(review?.state).toBe('blocked');
+    expect(review?.error).toBe('upstream 502 {"retryable":true}');
+    expect(review?.attempt).toBe(1);
+    // Proof the write waited instead of giving up on the first busy lock.
+    expect(logs.some((line) => line.includes('queue lock busy'))).toBe(true);
+    expect(logs.some((line) => line.includes('could not record the review'))).toBe(false);
+  });
+
+  it('logs the busy lock on its own line instead of replacing the real failure', () => {
+    seed([blocked()]);
+    writeLock(`${process.pid}\n`);
+    expect(() => failReview(home, 1, new Error('reviewer ended with stopReason error'), (line) => logs.push(line), 1))
+      .toThrow(/review blocked — reviewer ended with stopReason error/);
+    const review = loadTodos(home).items[0].review;
+    // Nothing was recorded, and the queue still tells which failure ended the review.
+    expect(review?.state).toBe('running');
+    expect(review?.error).toBeUndefined();
+    const lockLine = logs.find((line) => line.includes('could not record the review conclusion'));
+    expect(lockLine).toBeDefined();
+    expect(lockLine).toContain('another intec todo command holds');
+    expect(logs).toContain('todo #1: review blocked — reviewer ended with stopReason error');
+  });
+});
+
 describe('review notifications', () => {
   const done = (overrides: Partial<TodoItem> = {}): TodoItem => baseItem(1, {
     state: 'done',
@@ -3434,6 +3852,8 @@ describe('review progress, protocol reminders and resume context', () => {
     run: OrcaRun;
     clock: number;
     sleeps: number;
+    /** Every wait the harness asked for, in order: a poll and a retry both land here. */
+    sleepMs: number[];
     sends: { terminal: string; text: string }[];
     launches: string[][];
     reviewerFile: string;
@@ -3443,6 +3863,8 @@ describe('review progress, protocol reminders and resume context', () => {
     reminderSends: () => { terminal: string; text: string }[];
     reviewer: (text: string, stopReason?: string) => void;
     worker: (text: string, stopReason?: string) => void;
+    /** A reviewer turn pi ended abnormally, with the provider error it recorded. */
+    reviewerError: (errorMessage: string, stopReason?: string) => void;
     /** A line that is not a turn at all (the advisor summary pi writes as `custom_message`). */
     custom: () => void;
     /** An assistant entry with thinking only: a draft, never activity. */
@@ -3457,6 +3879,8 @@ describe('review progress, protocol reminders and resume context', () => {
   function piFake(options: {
     onSend?: (terminal: string, text: string, fake: PiFake) => void;
     onSleep?: (n: number, fake: PiFake) => void;
+    /** Runs right after the reviewer launch, so a test can script the first turn of that session. */
+    afterLaunch?: (fake: PiFake) => void;
     /** Terminal screen the harness falls back to when no session file is found. */
     screen?: (n: number, terminal: string, fake: PiFake) => string[];
     failReads?: number;
@@ -3493,6 +3917,7 @@ describe('review progress, protocol reminders and resume context', () => {
     const fake: PiFake = {
       clock: 0,
       sleeps: 0,
+      sleepMs: [],
       sends: [],
       launches: [],
       reviewerFile,
@@ -3501,6 +3926,10 @@ describe('review progress, protocol reminders and resume context', () => {
       reminderSends: () => fake.sends.filter((send) => send.text.includes('thiếu khối mail')),
       reviewer: (text, stopReason = 'stop') => appendAssistant(reviewerFile, text, stopReason),
       worker: (text, stopReason = 'stop') => appendAssistant(mainFile, text, stopReason),
+      reviewerError: (errorMessage, stopReason = 'error') => appendLine(reviewerFile, {
+        type: 'message',
+        message: { role: 'assistant', stopReason, errorMessage, content: [] },
+      }),
       custom: () => appendLine(reviewerFile, {
         type: 'custom_message', customType: 'summary', content: 'advisor summary',
       }),
@@ -3531,6 +3960,7 @@ describe('review progress, protocol reminders and resume context', () => {
         }
         // pi records the delivered prompt as the user turn of the new session.
         appendLine(reviewerFile, { type: 'message', message: { role: 'user', content: [{ type: 'text', text: prompt }] } });
+        options.afterLaunch?.(fake);
         return JSON.stringify({
           ok: true,
           result: {
@@ -3578,6 +4008,7 @@ describe('review progress, protocol reminders and resume context', () => {
       reviewSleep: (ms) => {
         fake.clock += ms;
         fake.sleeps += 1;
+        fake.sleepMs.push(ms);
         options.onSleep?.(fake.sleeps, fake);
       },
       reviewPollMs: options.pollMs ?? 10,
@@ -3596,6 +4027,36 @@ describe('review progress, protocol reminders and resume context', () => {
     const item = loadTodos(home).items[0];
     expect(item.review?.state).toBe('blocked');
     expect(item.review?.error).toContain('no review mail block');
+  });
+
+  it('retries a retryable upstream failure three times, then blocks with the real error', () => {
+    const fake = piFake({ afterLaunch: (self) => self.reviewerError('502 {"retryable":true}') });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => reviewWithClock(fake)).toThrow(/stopReason "error"/);
+    // A doubling backoff, and the poll interval is not a retry: three waits, then the fourth poll.
+    expect(fake.sleepMs.filter((ms) => ms !== 10)).toEqual([1000, 2000, 4000]);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.error).toContain('502 {"retryable":true}');
+  });
+
+  it('caps a provider retry_after of ten minutes at two minutes', () => {
+    const fake = piFake({ afterLaunch: (self) => self.reviewerError('503 {"retryable":true,"retry_after":600}') });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => reviewWithClock(fake)).toThrow(/stopReason "error"/);
+    expect(fake.sleepMs.filter((ms) => ms !== 10)).toEqual([120_000, 120_000, 120_000]);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.error).toContain('503');
+  });
+
+  it('blocks at once on a failure a retry cannot fix', () => {
+    const fake = piFake({ afterLaunch: (self) => self.reviewerError('ENOENT: no such file or directory, open src/x.ts') });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => reviewWithClock(fake)).toThrow(/ENOENT/);
+    expect(fake.sleepMs).toEqual([]);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.error).toContain('ENOENT: no such file or directory');
   });
 
   it('renews the wait while the reviewer keeps writing message entries', () => {

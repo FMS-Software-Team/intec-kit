@@ -8,7 +8,7 @@ import { expandHome } from './paths.js';
 import { acquireFileLock } from './flock.js';
 import { clearRun, patchReviewerRun, resetWorkerRun, writeReviewerRun } from './dashboard/runs.js';
 import {
-  piTurnAfter, readPiSessionMail,
+  piTurnAfter, readPiSessionMail, upstreamFailure,
   type PiSessionMessage,
 } from './pi-session.js';
 import {
@@ -98,9 +98,20 @@ export interface TodoReview {
   messages: TodoMail[];
   /** Why the review stopped at `blocked`; one short line. */
   error?: string;
+  /**
+   * Set by `todo send` on a blocked review: the follow-up answers its findings, so the queue may
+   * open the next attempt once the worker is done. Cleared when that attempt is claimed.
+   */
+  reopen?: boolean;
   /** Handles of the two sessions, so a later round types into the right terminal. */
   mainTerminal?: string;
   reviewerTerminal?: string;
+  /**
+   * Every reviewer terminal this todo has opened, oldest first. A reviewer opens a terminal of the
+   * same agent in the same worktree, so all of them must be excluded from the worker's candidates.
+   * Older records only carry `reviewerTerminal`; that reads as a list of one.
+   */
+  reviewerTerminals?: string[];
   /** Pid of the detached `intec todo review` child that owns this attempt. */
   pid?: number;
   /** When this attempt was claimed (or started by hand). */
@@ -283,6 +294,12 @@ export const REVIEW_HARD_CAP_MS = 7_200_000;
 export const REVIEW_MIN_HARD_CAP_MS = 600_000;
 /** Consecutive read hiccups (a rotating file, a busy CLI) a turn tolerates before it blocks. */
 export const REVIEW_READ_RETRIES = 3;
+/** An upstream provider failure (502/429/socket reset) is worth this many waits in one round. */
+export const REVIEW_UPSTREAM_RETRIES = 3;
+/** No provider delay makes a review wait longer than this, whatever `retry_after` says. */
+export const REVIEW_UPSTREAM_RETRY_CAP_MS = 120_000;
+/** First backoff when the provider names no `retry_after`; it doubles per retry. */
+const REVIEW_UPSTREAM_RETRY_BASE_MS = 1_000;
 /** Reminders sent when a pi turn ends without the mail block; then the review blocks at once. */
 export const REVIEW_PROTOCOL_REMINDERS = 2;
 /** Characters of an earlier attempt's mail quoted into a resumed review prompt. */
@@ -624,8 +641,14 @@ function parseReview(raw: unknown, where: string): TodoReview {
   }
   const messages = (o.messages ?? []).map((entry: unknown, i: number) => parseMail(entry, `${where}.messages[${i}]`));
   const error = optionalString(o.error);
+  const reopen = o.reopen === true;
   const mainTerminal = optionalString(o.mainTerminal);
   const reviewerTerminal = optionalString(o.reviewerTerminal);
+  // The single handle is the older form of the same fact, so both read as one list.
+  const reviewerTerminals = [...new Set([
+    ...optionalStringList(o.reviewerTerminals, `${where}.reviewerTerminals`),
+    ...(reviewerTerminal ? [reviewerTerminal] : []),
+  ])];
   const pid = o.pid === undefined ? undefined : optionalCount(o.pid, `${where}.pid`);
   const startedAt = optionalString(o.startedAt);
   const logPath = optionalString(o.logPath);
@@ -635,8 +658,10 @@ function parseReview(raw: unknown, where: string): TodoReview {
     attempt: attempt ?? 0,
     messages,
     ...(error ? { error } : {}),
+    ...(reopen ? { reopen: true } : {}),
     ...(mainTerminal ? { mainTerminal } : {}),
     ...(reviewerTerminal ? { reviewerTerminal } : {}),
+    ...(reviewerTerminals.length ? { reviewerTerminals } : {}),
     ...(pid === undefined ? {} : { pid }),
     ...(startedAt ? { startedAt } : {}),
     ...(logPath ? { logPath } : {}),
@@ -886,8 +911,10 @@ function serializeReview(review: TodoReview): Record<string, unknown> {
       ...(mail.blocking === undefined ? {} : { blocking: mail.blocking }),
     })),
     ...(review.error ? { error: review.error } : {}),
+    ...(review.reopen ? { reopen: true } : {}),
     ...(review.mainTerminal ? { mainTerminal: review.mainTerminal } : {}),
     ...(review.reviewerTerminal ? { reviewerTerminal: review.reviewerTerminal } : {}),
+    ...(review.reviewerTerminals?.length ? { reviewerTerminals: review.reviewerTerminals } : {}),
     ...(review.pid === undefined ? {} : { pid: review.pid }),
     ...(review.startedAt ? { startedAt: review.startedAt } : {}),
     ...(review.logPath ? { logPath: review.logPath } : {}),
@@ -970,17 +997,23 @@ function withLock<T>(home: string, mutate: () => T, log?: (line: string) => void
 }
 
 /**
- * A notify record runs after the message already left, so it waits a moment for a busy queue
- * instead of dropping what it learned. Only contention retries; every other error is real.
+ * A notify record or a review conclusion runs after the news already exists, so it waits a moment
+ * for a busy queue instead of dropping what it learned. Only contention retries; every other error
+ * is real. The first retry is logged once, so a slow recording explains itself.
  */
 function withLockRetry<T>(home: string, mutate: () => T, log?: (line: string) => void): T {
   const deadline = Date.now() + NOTIFY_LOCK_RETRY_MS;
+  let waiting = false;
   for (;;) {
     try {
       return withLock(home, mutate, log);
     } catch (e) {
       const busy = e instanceof Error && e.message.startsWith('another ');
       if (!busy || Date.now() >= deadline) throw e;
+      if (!waiting) {
+        waiting = true;
+        log?.(`queue lock busy; retrying for up to ${Math.round(NOTIFY_LOCK_RETRY_MS / 1000)}s`);
+      }
       sleepSync(NOTIFY_LOCK_RETRY_INTERVAL_MS);
     }
   }
@@ -2075,7 +2108,9 @@ export function reviewsToStart(queue: TodoQueue): number[] {
     if (!item.worktreePath) continue;
     if (item.state !== 'done') continue;
     if (!resolveReview(item, queue).enabled) continue;
-    if (item.review) continue;
+    // A blocked review is terminal for its attempt; only `todo send` may reopen it, because the
+    // follow-up is what the reviewer asked for. Everything else waits for that decision.
+    if (item.review && !item.review.reopen) continue;
     out.push(item.id);
   }
   return out;
@@ -2093,19 +2128,38 @@ export interface ReviewSpawnResult {
 }
 
 /** Test seam: starts the detached child that runs one review attempt. */
-export type ReviewSpawn = (job: ReviewJob & { home: string }) => ReviewSpawnResult;
+export type ReviewSpawn = (
+  job: ReviewJob & { home: string },
+  extra?: { reviewTimeoutMs?: number },
+) => ReviewSpawnResult;
+
+/**
+ * The argv of one detached review child. Exported so a test can prove the child is told which
+ * attempt to own and which ceiling to use, without spawning a real process.
+ */
+export function reviewChildArgs(
+  cli: string,
+  job: ReviewJob & { home: string },
+  extra: { reviewTimeoutMs?: number } = {},
+): string[] {
+  const args = [cli, 'todo', 'review', String(job.id), '--attempt', String(job.attempt), '--wait'];
+  // `--wait` is what keeps the child from claiming and spawning yet another child: the detached
+  // process is the one that runs the conversation, with the review log as its stdout/stderr.
+  // A one-run ceiling belongs to the run, so it travels to the child that actually reviews.
+  if (extra.reviewTimeoutMs) args.push('--review-timeout', String(Math.round(extra.reviewTimeoutMs / 1000)));
+  // The queue is per-machine, so a service for another home must name it explicitly.
+  if (path.resolve(job.home) !== path.resolve(os.homedir())) args.push('--home', job.home);
+  return args;
+}
 
 /** Starts `intec todo review <id> --attempt <n>` detached, with its output in the review log. */
-function defaultSpawnReview(job: ReviewJob & { home: string }): ReviewSpawnResult {
+function defaultSpawnReview(job: ReviewJob & { home: string }, extra: { reviewTimeoutMs?: number } = {}): ReviewSpawnResult {
   fs.mkdirSync(path.dirname(job.logPath), { recursive: true });
   const fd = fs.openSync(job.logPath, 'a');
   try {
     const cli = process.argv[1];
     if (!cli) throw new Error('cannot locate the intec CLI to start a review child');
-    const args = [cli, 'todo', 'review', String(job.id), '--attempt', String(job.attempt)];
-    // The queue is per-machine, so a service for another home must name it explicitly.
-    if (path.resolve(job.home) !== path.resolve(os.homedir())) args.push('--home', job.home);
-    const child = spawn(process.execPath, args, {
+    const child = spawn(process.execPath, reviewChildArgs(cli, job, extra), {
       cwd: process.cwd(),
       detached: true,
       stdio: ['ignore', fd, fd],
@@ -2149,7 +2203,7 @@ function claimReviews(home: string, now: number, log: (line: string) => void): R
 /** Blocks a claim whose child never started; the next pass reports it exactly once. */
 function blockReviewJob(home: string, job: ReviewJob, reason: string, log: (line: string) => void): void {
   const message = shorten(reason, REVIEW_ERROR_MAX);
-  patchReview(home, job.id, { state: 'blocked', error: message, attempt: job.attempt, pid: null });
+  patchReviewRetry(home, job.id, { state: 'blocked', error: message, attempt: job.attempt, pid: null }, log);
   log(`todo #${job.id}: review blocked — ${message}`);
 }
 
@@ -3135,11 +3189,16 @@ function ownAgentTerminals(item: TodoItem, cmd: string, run: OrcaRun): string[] 
 
 /**
  * Terminals the review already claimed. A reviewer opens a terminal of the same agent in the same
- * worktree, so it must never be mistaken for the worker, whether or not the review was reused.
+ * worktree, so every handle it ever used must never be mistaken for the worker, whether or not the
+ * review was reused; a record written before the list existed names only one.
  */
 function reviewerHandles(item: TodoItem): string[] {
-  const handle = item.review?.reviewerTerminal;
-  return typeof handle === 'string' && handle ? [handle] : [];
+  const review = item.review;
+  if (!review) return [];
+  return [...new Set([
+    ...(review.reviewerTerminals ?? []),
+    ...(review.reviewerTerminal ? [review.reviewerTerminal] : []),
+  ].filter((handle): handle is string => typeof handle === 'string' && handle.length > 0))];
 }
 
 /** The live, writable terminal of the todo's agent in its main worktree. */
@@ -3283,6 +3342,15 @@ function recordSend(item: TodoItem, text: string, via: 'terminal' | 'launch', no
 }
 
 /**
+ * Records that a follow-up answers a blocked review, so the next pass may open a new attempt. The
+ * attempt, mail and log stay: they are the history the next reviewer resumes from.
+ */
+function reopenBlockedReview(item: TodoItem): void {
+  if (item.review?.state !== 'blocked') return;
+  item.review.reopen = true;
+}
+
+/**
  * Hands one more request to a finished worker: types it into the agent's own terminal when it
  * still runs, otherwise starts a fresh agent in the existing worktree. The todo returns to
  * `running`, so the queue, the dashboard, `todo wait` and `todo ask` watch it like any other run.
@@ -3321,6 +3389,7 @@ export function sendTodo(home: string, id: number, request: string, options: Run
     if (own.length === 1) {
       typeInto(item, own[0], text, cmd, run, 'the request');
       recordSend(item, text, 'terminal', now);
+      reopenBlockedReview(item);
       // The old conclusion is not this turn's answer: a stale `done`/report would read as finished
       // on the very next status tick, before the worker has done anything at all.
       resetWorkerRun(home, item.id, now);
@@ -3348,6 +3417,7 @@ export function sendTodo(home: string, id: number, request: string, options: Run
     item.orcaSessionId = launched.orcaSessionId;
     item.operationId = launched.operationId;
     recordSend(item, text, 'launch', now);
+    reopenBlockedReview(item);
     // A fresh session starts its own record; the concluded one must not be shown against it.
     clearRun(home, item.id);
     saveTodos(home, queue);
@@ -3873,6 +3943,8 @@ function awaitReviewMail(
   let screenSeen: string | null = null;
   let reminders = 0;
   let failures = 0;
+  /** Upstream provider failures already waited out in this round. */
+  let upstreamRetries = 0;
   const idleError = (): Error => new Error(
     `${who} of todo #${item.id} sent no review mail block with nonce ${turn.nonce} and showed no activity within`
     + ` ${Math.round(idleMs / 1000)}s (terminal ${target.terminal ?? 'none'}, round ${round})`,
@@ -3954,8 +4026,20 @@ function awaitReviewMail(
       if (turnState && turnState.role === 'assistant') {
         const reason = turnState.stopReason;
         if (reason === 'aborted' || reason === 'error' || reason === 'length') {
+          const failure = upstreamFailure(turnState.errorMessage);
+          // A provider hiccup (502/429/socket reset) is not a wrong answer: wait it out, up to the
+          // cap, so a review does not end at the first transient failure of one upstream.
+          if (failure?.retryable && upstreamRetries < REVIEW_UPSTREAM_RETRIES) {
+            upstreamRetries += 1;
+            // The wait belongs to the provider, not to the turn's own idle budget: extend the idle
+            // deadline so the retry is not read as an idle party, and keep the hard cap as it is.
+            turn.sleep(upstreamRetryDelayMs(failure.retryAfterSeconds, upstreamRetries));
+            idleDeadline = turn.now() + idleMs;
+            continue;
+          }
+          const detail = turnState.errorMessage ? `: ${shorten(turnState.errorMessage, REVIEW_ERROR_MAX)}` : '';
           throw new Error(
-            `${who} of todo #${item.id} ended its turn with stopReason "${reason}" before answering`
+            `${who} of todo #${item.id} ended its turn with stopReason "${reason}" before answering${detail}`
             + ` (nonce ${turn.nonce}, round ${round})`,
           );
         }
@@ -3999,6 +4083,17 @@ function awaitReviewMail(
   }
 }
 
+/**
+ * How long one upstream retry waits: the provider's own `retry_after` when it names one, else a
+ * doubling backoff. Neither may run past the two-minute cap, so a stuck provider cannot park a
+ * review for ten minutes inside one round.
+ */
+function upstreamRetryDelayMs(retryAfterSeconds: number | null, retry: number): number {
+  const requested = retryAfterSeconds === null ? 0 : retryAfterSeconds * 1000;
+  const backoff = REVIEW_UPSTREAM_RETRY_BASE_MS * 2 ** Math.max(0, retry - 1);
+  return Math.min(Math.max(requested, backoff), REVIEW_UPSTREAM_RETRY_CAP_MS);
+}
+
 function liveHandles(item: TodoItem, cmd: string, run: OrcaRun): string[] {
   return liveTerminals(item, cmd, run)
     .map((row) => (typeof row.handle === 'string' ? row.handle : null))
@@ -4018,6 +4113,29 @@ function partyTerminal(item: TodoItem, exclude: string | null, cmd: string, run:
     : `todo #${item.id}: ${count} terminals could be the ${role}; close the extra ones, then review again`);
 }
 
+/**
+ * Best-effort close of the reviewer terminals an earlier attempt left behind: one worktree holding
+ * several reviewers makes the worker itself ambiguous, and a closed one never answers again.
+ */
+function closeReviewerTerminals(
+  item: TodoItem,
+  handles: readonly string[],
+  cmd: string,
+  run: OrcaRun,
+  log: (line: string) => void,
+): void {
+  for (const handle of handles) {
+    try {
+      const out = run(cmd, ['terminal', 'close', '--terminal', handle, '--json']);
+      const parsed = out.trim() ? asRecord(JSON.parse(out), 'orca terminal close output') : {};
+      if (parsed.ok === false) throw new Error(errorMessageOf(parsed));
+    } catch (e) {
+      // A terminal that is already gone is fine; the exclusion list still keeps it out of the way.
+      log(`todo #${item.id}: không đóng được terminal reviewer ${handle} (attempt trước): ${errorText(e)}`);
+    }
+  }
+}
+
 export interface ReviewPatch {
   state?: ReviewState;
   round?: number;
@@ -4026,6 +4144,8 @@ export interface ReviewPatch {
   error?: string | null;
   mainTerminal?: string;
   reviewerTerminal?: string;
+  /** The full list of reviewer terminals, replacing whatever the record had. */
+  reviewerTerminals?: string[];
   reviewerSessionId?: string | null;
   pid?: number | null;
   startedAt?: string | null;
@@ -4057,42 +4177,58 @@ function isTerminalReview(review: Pick<TodoReview, 'state'>): boolean {
   return review.state === 'agreed' || review.state === 'blocked';
 }
 
+/** The patch itself, applied while the caller already holds the queue lock. */
+function applyReviewPatch(home: string, id: number, patch: ReviewPatch): TodoReview {
+  const queue = loadTodos(home);
+  const item = requireTodo(queue, id);
+  const review: TodoReview = item.review ?? blankReview();
+  const sameAttempt = patch.attempt === undefined || patch.attempt === review.attempt;
+  // A terminal attempt must never reopen as `running`; moving between terminal states
+  // (`blocked` → `agreed` after a manual re-run) is a real conclusion, not a downgrade.
+  const downgrade = sameAttempt && isTerminalReview(review) && patch.state === 'running';
+  if (patch.state && !downgrade) review.state = patch.state;
+  if (patch.round !== undefined) review.round = patch.round;
+  if (patch.attempt !== undefined) review.attempt = patch.attempt;
+  if (patch.error !== undefined) {
+    if (patch.error) review.error = patch.error;
+    else delete review.error;
+  }
+  if (patch.mainTerminal) review.mainTerminal = patch.mainTerminal;
+  if (patch.reviewerTerminal) review.reviewerTerminal = patch.reviewerTerminal;
+  if (patch.reviewerTerminals) {
+    const handles = [...new Set(patch.reviewerTerminals.filter(Boolean))];
+    if (handles.length) review.reviewerTerminals = handles;
+    else delete review.reviewerTerminals;
+  }
+  if (patch.reviewerSessionId !== undefined) {
+    if (patch.reviewerSessionId) item.reviewOrcaSessionId = patch.reviewerSessionId;
+    else delete item.reviewOrcaSessionId;
+  }
+  if (patch.pid !== undefined) {
+    if (patch.pid === null) delete review.pid;
+    else review.pid = patch.pid;
+  }
+  if (patch.startedAt !== undefined) {
+    if (patch.startedAt === null) delete review.startedAt;
+    else review.startedAt = patch.startedAt;
+  }
+  if (patch.logPath) review.logPath = patch.logPath;
+  item.review = review;
+  saveTodos(home, queue);
+  return review;
+}
+
 /** One short lock per queue change, never around an Orca call. */
 function patchReview(home: string, id: number, patch: ReviewPatch): TodoReview {
-  return withLock(home, () => {
-    const queue = loadTodos(home);
-    const item = requireTodo(queue, id);
-    const review: TodoReview = item.review ?? blankReview();
-    const sameAttempt = patch.attempt === undefined || patch.attempt === review.attempt;
-    // A terminal attempt must never reopen as `running`; moving between terminal states
-    // (`blocked` → `agreed` after a manual re-run) is a real conclusion, not a downgrade.
-    const downgrade = sameAttempt && isTerminalReview(review) && patch.state === 'running';
-    if (patch.state && !downgrade) review.state = patch.state;
-    if (patch.round !== undefined) review.round = patch.round;
-    if (patch.attempt !== undefined) review.attempt = patch.attempt;
-    if (patch.error !== undefined) {
-      if (patch.error) review.error = patch.error;
-      else delete review.error;
-    }
-    if (patch.mainTerminal) review.mainTerminal = patch.mainTerminal;
-    if (patch.reviewerTerminal) review.reviewerTerminal = patch.reviewerTerminal;
-    if (patch.reviewerSessionId !== undefined) {
-      if (patch.reviewerSessionId) item.reviewOrcaSessionId = patch.reviewerSessionId;
-      else delete item.reviewOrcaSessionId;
-    }
-    if (patch.pid !== undefined) {
-      if (patch.pid === null) delete review.pid;
-      else review.pid = patch.pid;
-    }
-    if (patch.startedAt !== undefined) {
-      if (patch.startedAt === null) delete review.startedAt;
-      else review.startedAt = patch.startedAt;
-    }
-    if (patch.logPath) review.logPath = patch.logPath;
-    item.review = review;
-    saveTodos(home, queue);
-    return review;
-  });
+  return withLock(home, () => applyReviewPatch(home, id, patch));
+}
+
+/**
+ * A conclusion (`agreed`, `blocked`) is the only record of how an attempt ended, so a queue lock
+ * another command holds for a moment must not lose it: wait briefly, then give up loudly.
+ */
+function patchReviewRetry(home: string, id: number, patch: ReviewPatch, log?: (line: string) => void): TodoReview {
+  return withLockRetry(home, () => applyReviewPatch(home, id, patch), log);
 }
 
 /**
@@ -4124,13 +4260,18 @@ function appendReviewMail(
   });
 }
 
-/** Records the stop reason and still throws, so `todo run` can move on to the next item. */
-function failReview(home: string, id: number, raw: unknown, log: (line: string) => void, attempt?: number): never {
+/**
+ * Records the stop reason and still throws, so `todo run` can move on to the next item. The real
+ * failure is kept even when the queue is momentarily busy: a lock that wins only costs one line.
+ */
+export function failReview(home: string, id: number, raw: unknown, log: (line: string) => void, attempt?: number): never {
   const message = shorten(errorText(raw), REVIEW_ERROR_MAX);
   try {
-    patchReview(home, id, { state: 'blocked', error: message, attempt });
+    patchReviewRetry(home, id, { state: 'blocked', error: message, attempt }, log);
   } catch (e) {
-    log(`todo #${id}: could not record the review failure: ${errorText(e)}`);
+    // The retry window ran out and another command still holds the queue. Say that on its own
+    // line; the error below is still the failure that ended the review, never the lock.
+    log(`todo #${id}: could not record the review conclusion after retrying the queue lock: ${errorText(e)}`);
   }
   log(`todo #${id}: review blocked — ${message}`);
   throw new Error(`todo #${id}: review blocked — ${message}`);
@@ -4217,9 +4358,10 @@ function claimReviewAttempt(
     const review: TodoReview = previous ?? blankReview();
     // A reviewer stranded by a blocked (or agreed) attempt is never reused: the new attempt gets a
     // clean session instead of typing into a terminal nobody listens to. Its handle is kept so it
-    // can still be excluded from the worker's terminal candidates. A `running` attempt was
-    // interrupted, not concluded, so its open conversation may be continued.
-    const reuse = previous === undefined || !isTerminalReview(previous);
+    // can still be excluded from the worker's terminal candidates. Only a `running` attempt was
+    // interrupted rather than concluded, so only its open conversation may be continued; a `queued`
+    // claim still has no conversation of its own.
+    const reuse = previous?.state === 'running';
     review.attempt = attempt;
     review.round = 0;
     review.startedAt = new Date(now).toISOString();
@@ -4325,7 +4467,7 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
     try {
       if (!claimed.item.worktreePath) throw new Error('no worktree to review; the worker never created one');
       if (!config.model) throw new Error(missingModelError(claimed.item.projects[0], REVIEW_MODEL_KEYS));
-      return runReview(home, claimed.item, config, turn, cmd, run, now, claimed.attempt, claimed.reuse);
+      return runReview(home, claimed.item, config, turn, cmd, run, now, claimed.attempt, claimed.reuse, log);
     } catch (e) {
       failReview(home, id, e, log, claimed.attempt);
     }
@@ -4334,6 +4476,91 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
     // `agreed` and `blocked` both report immediately; a failed send stays queued for the next pass.
     flushReviewNotifications(home, id, options, log);
   }
+}
+
+/** Result of opening one review attempt as a detached child. */
+export interface StartedReview {
+  item: TodoItem;
+  attempt: number;
+  /** Pid of the detached child; null when it could not start (the attempt is then blocked). */
+  pid: number | null;
+  logPath: string;
+}
+
+/**
+ * Opens one review attempt as a detached child, exactly as a queue pass does, so closing the
+ * terminal that asked for the review no longer kills it. The attempt is claimed under the queue
+ * lock before the spawn, so the queue shows `queued` with the pid while the child owns it. A child
+ * that cannot start ends that attempt at `blocked` with the real reason, never at `queued`.
+ */
+export function startReviewAttempt(home: string, id: number, options: ReviewOptions = {}): StartedReview {
+  const log = options.log ?? (() => {});
+  const spawnReview = options.spawnReview ?? defaultSpawnReview;
+  const now = (options.now ?? Date.now)();
+  // Fail in front of the person who asked: a todo that cannot be reviewed never reaches a spawn.
+  const before = requireTodo(loadTodos(home), id);
+  const registry = registryFor(home, log).registry;
+  assertReviewable(before, verifyConfigOf(registry, before));
+  if (!normalizeOptional(before.worktreePath)) {
+    throw new Error(`todo #${id} has no worktree to review; the worker never created one`);
+  }
+  if (!resolveReview(before, loadTodos(home), registry).model) {
+    throw new Error(missingModelError(before.projects[0], REVIEW_MODEL_KEYS));
+  }
+  const claim = withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id);
+    const previous = item.review;
+    if (previous && (previous.state === 'queued' || previous.state === 'running')) {
+      // Re-claiming the same attempt is how a lost child is replaced; a different one would race it.
+      if (options.attempt !== previous.attempt) {
+        throw new Error(`todo #${id}: review attempt ${previous.attempt} đang ${previous.state}; chờ nó kết luận rồi review lại`);
+      }
+    }
+    const attempt = options.attempt ?? (previous?.attempt ?? 0) + 1;
+    const logPath = reviewLogPath(home, id, attempt);
+    const review: TodoReview = previous ?? blankReview();
+    // The mail stays as history for the reviewer prompt; round/pid belong to this attempt alone.
+    review.state = 'queued';
+    review.round = 0;
+    review.attempt = attempt;
+    review.startedAt = new Date(now).toISOString();
+    review.logPath = logPath;
+    delete review.pid;
+    delete review.error;
+    delete review.reopen;
+    item.review = review;
+    saveTodos(home, queue);
+    return { attempt, logPath };
+  }, log);
+
+  const job = { id, attempt: claim.attempt, logPath: claim.logPath, home };
+  let pid: number | null = null;
+  let reason = 'không spawn được tiến trình review';
+  try {
+    const spawned = spawnReview(job, {
+      ...(options.reviewTimeoutMs === undefined ? {} : { reviewTimeoutMs: options.reviewTimeoutMs }),
+    });
+    pid = spawned.pid;
+    if (!pid && spawned.error) reason = spawned.error;
+  } catch (e) {
+    reason = errorText(e);
+  }
+  if (!pid) {
+    blockReviewJob(home, job, reason, log);
+    flushReviewNotifications(home, id, options, log);
+    return { item: requireTodo(loadTodos(home), id), attempt: claim.attempt, pid: null, logPath: claim.logPath };
+  }
+  // Record the pid only while this attempt still owns the review, as a queue pass does.
+  withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = queue.items.find((entry) => entry.id === id);
+    if (!item?.review || item.review.attempt !== claim.attempt) return;
+    item.review.pid = pid;
+    saveTodos(home, queue);
+  }, log);
+  log(`todo #${id}: review attempt ${claim.attempt} chạy nền (pid ${pid}, log ${claim.logPath})`);
+  return { item: requireTodo(loadTodos(home), id), attempt: claim.attempt, pid, logPath: claim.logPath };
 }
 
 /**
@@ -4366,15 +4593,20 @@ function runReview(
   now: () => number,
   attempt: number,
   reuseAllowed: boolean,
+  log: (line: string) => void,
 ): TodoItem {
   const at = (): string => new Date(now()).toISOString();
   const previous = item.review;
   const handles = liveHandles(item, cmd, run);
   const storedReviewer = previous?.reviewerTerminal ?? null;
+  const storedReviewers = reviewerHandles(item);
   const storedSession = item.reviewOrcaSessionId ?? null;
   // A reviewer still open in the worktree keeps its conversation; pi launches return no session id,
   // so the terminal handle alone decides whether the old reviewer is still there.
   const reuse = reuseAllowed && Boolean(storedReviewer && handles.includes(storedReviewer));
+  // A fresh attempt must not leave the previous reviewer open: it is a second terminal of the same
+  // agent in this worktree, which is exactly what makes the worker look ambiguous.
+  if (!reuse) closeReviewerTerminals(item, storedReviewers, cmd, run, log);
   // The reviewer's terminal never counts as a candidate for the worker, reused or not.
   const mainTerminal = partyTerminal(item, storedReviewer, cmd, run, 'worker (main)');
   patchReview(home, item.id, { state: 'running', round: 1, error: null, mainTerminal, attempt });
@@ -4394,6 +4626,8 @@ function runReview(
     noteTyped(reviewer, prompt);
     patchReview(home, item.id, {
       reviewerTerminal: launched.agentHandle ?? undefined,
+      // Every attempt's reviewer stays listed, so none of them can pass as the worker later.
+      reviewerTerminals: [...new Set([...storedReviewers, ...(launched.agentHandle ? [launched.agentHandle] : [])])],
       reviewerSessionId: launched.orcaSessionId,
       attempt,
     });
@@ -4436,7 +4670,8 @@ function runReview(
         answered = ack.kind === 'answer';
       }
       if (answered) {
-        patchReview(home, item.id, { state: 'agreed', round, error: null, attempt });
+        // The conclusion is the only record of how this attempt ended, so a busy queue waits.
+        patchReviewRetry(home, item.id, { state: 'agreed', round, error: null, attempt }, log);
         return requireTodo(loadTodos(home), item.id);
       }
       continue;
