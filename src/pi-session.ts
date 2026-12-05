@@ -132,6 +132,11 @@ export interface PiSessionMessage {
   /** Text parts joined; '' for a tool result or a thinking-only turn. */
   text: string;
   stopReason: string | null;
+  /**
+   * Why pi ended the turn abnormally, as the provider wrote it: `502 {"retryable":true,...}`,
+   * `read ECONNRESET`, `AggregateError (ETIMEDOUT)`. Null when the turn ended normally.
+   */
+  errorMessage: string | null;
   /** Entry id pi wrote, when the line carries one; part of the progress fingerprint. */
   id: string | null;
   /** Entry timestamp (or the message body's), normalised to a string; also part of the fingerprint. */
@@ -158,6 +163,26 @@ function timestampOf(value: unknown): string | null {
   if (typeof value === 'string' && value) return value;
   if (typeof value === 'number' && Number.isFinite(value)) return String(value);
   return null;
+}
+
+/**
+ * The provider error of a turn. pi writes a string; an object is flattened instead of dropped, so a
+ * shaped payload still explains itself. Anything else reads as "no error recorded".
+ */
+function errorTextOf(value: unknown): string | null {
+  if (typeof value === 'string') return value.trim() || null;
+  if (!value || typeof value !== 'object') return null;
+  const shaped = value as Record<string, unknown>;
+  const text = typeof shaped.message === 'string' ? shaped.message : '';
+  const code = typeof shaped.code === 'string' ? shaped.code : '';
+  const status = typeof shaped.status === 'number' ? String(shaped.status) : '';
+  const joined = [status, code, text].filter(Boolean).join(' ').trim();
+  if (joined) return joined;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -191,6 +216,7 @@ export function piSessionMessages(file: string, options: PiSessionOptions = {}):
       role,
       text: textOf(body.content),
       stopReason: typeof body.stopReason === 'string' ? body.stopReason : null,
+      errorMessage: errorTextOf(body.errorMessage),
       id: typeof record.id === 'string' && record.id ? record.id : null,
       timestamp: timestampOf(record.timestamp) ?? timestampOf(body.timestamp),
     });
@@ -292,6 +318,8 @@ export interface PiTurnState {
   role: string;
   /** `stopReason` of that entry when it is an assistant turn; null otherwise. */
   stopReason: string | null;
+  /** Provider error of that entry, when pi ended the turn abnormally. */
+  errorMessage: string | null;
   /** Assistant text written after the prompt, joined. */
   text: string;
 }
@@ -318,6 +346,7 @@ export function piTurnAfter(messages: PiSessionMessage[], anchor: string): PiTur
   return {
     role: last.role,
     stopReason: last.role === 'assistant' ? last.stopReason : null,
+    errorMessage: last.role === 'assistant' ? last.errorMessage : null,
     text: after
       .filter((message) => message.role === 'assistant' && message.text)
       .map((message) => message.text)
@@ -328,6 +357,65 @@ export function piTurnAfter(messages: PiSessionMessage[], anchor: string): PiTur
 export interface PiSessionRead extends PiSessionSnapshot {
   /** Absolute path of the session file the text came from. */
   file: string;
+}
+
+/** What one provider error line says about retrying it, parsed defensively. */
+export interface UpstreamFailure {
+  /** The provider (or the status/socket text) says the same request may work again. */
+  retryable: boolean;
+  /** Provider-requested delay in seconds, when the line carries a usable one. */
+  retryAfterSeconds: number | null;
+  /** HTTP status named by the line, when there is one. */
+  status: number | null;
+}
+
+/**
+ * Failures a short wait can plausibly fix: a reset/timed-out socket, an overloaded provider, a rate
+ * limit. Anything else (a missing file, a rejected prompt) stays a real failure.
+ */
+const RETRYABLE_UPSTREAM = /ECONNRESET|ETIMEDOUT|EPIPE|ECONNREFUSED|socket hang up|rate limit|\b(?:429|500|502|503|504)\b/i;
+
+/** The JSON payload carried after the status code, or null when the line is not JSON. */
+function errorPayload(text: string): Record<string, unknown> | null {
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  try {
+    const parsed: unknown = JSON.parse(text.slice(start, end + 1));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+/** `retry_after` may be a number or a numeric string; anything else is not a hint. */
+function retryAfterOf(value: unknown): number | null {
+  const seconds = typeof value === 'string' ? Number(value.trim()) : value;
+  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? seconds : null;
+}
+
+/** A leading `502`, `HTTP 504` or a bare 5xx/429 token in the line. */
+function statusOf(text: string): number | null {
+  const match = /(?:^|\s)([45]\d{2})\b/.exec(text);
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * Reads one provider error line (`502 {"retryable":true,"retry_after":60}`, `read ECONNRESET`,
+ * `AggregateError (ETIMEDOUT)`). A line that is not JSON is still classified by its text, and a
+ * malformed payload never throws: a review must stay able to report the failure it saw.
+ */
+export function upstreamFailure(errorMessage: string | null | undefined): UpstreamFailure | null {
+  const text = typeof errorMessage === 'string' ? errorMessage.trim() : '';
+  if (!text) return null;
+  const payload = errorPayload(text);
+  const status = typeof payload?.status === 'number' ? payload.status : statusOf(text);
+  return {
+    retryable: payload?.retryable === true || RETRYABLE_UPSTREAM.test(text),
+    retryAfterSeconds: retryAfterOf(payload?.retry_after),
+    status,
+  };
 }
 
 /** How one party's session file is recognised among the sessions of the same worktree. */

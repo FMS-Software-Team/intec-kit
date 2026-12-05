@@ -3486,6 +3486,8 @@ describe('review progress, protocol reminders and resume context', () => {
     run: OrcaRun;
     clock: number;
     sleeps: number;
+    /** Every wait the harness asked for, in order: a poll and a retry both land here. */
+    sleepMs: number[];
     sends: { terminal: string; text: string }[];
     launches: string[][];
     reviewerFile: string;
@@ -3495,6 +3497,8 @@ describe('review progress, protocol reminders and resume context', () => {
     reminderSends: () => { terminal: string; text: string }[];
     reviewer: (text: string, stopReason?: string) => void;
     worker: (text: string, stopReason?: string) => void;
+    /** A reviewer turn pi ended abnormally, with the provider error it recorded. */
+    reviewerError: (errorMessage: string, stopReason?: string) => void;
     /** A line that is not a turn at all (the advisor summary pi writes as `custom_message`). */
     custom: () => void;
     /** An assistant entry with thinking only: a draft, never activity. */
@@ -3509,6 +3513,8 @@ describe('review progress, protocol reminders and resume context', () => {
   function piFake(options: {
     onSend?: (terminal: string, text: string, fake: PiFake) => void;
     onSleep?: (n: number, fake: PiFake) => void;
+    /** Runs right after the reviewer launch, so a test can script the first turn of that session. */
+    afterLaunch?: (fake: PiFake) => void;
     /** Terminal screen the harness falls back to when no session file is found. */
     screen?: (n: number, terminal: string, fake: PiFake) => string[];
     failReads?: number;
@@ -3545,6 +3551,7 @@ describe('review progress, protocol reminders and resume context', () => {
     const fake: PiFake = {
       clock: 0,
       sleeps: 0,
+      sleepMs: [],
       sends: [],
       launches: [],
       reviewerFile,
@@ -3553,6 +3560,10 @@ describe('review progress, protocol reminders and resume context', () => {
       reminderSends: () => fake.sends.filter((send) => send.text.includes('thiếu khối mail')),
       reviewer: (text, stopReason = 'stop') => appendAssistant(reviewerFile, text, stopReason),
       worker: (text, stopReason = 'stop') => appendAssistant(mainFile, text, stopReason),
+      reviewerError: (errorMessage, stopReason = 'error') => appendLine(reviewerFile, {
+        type: 'message',
+        message: { role: 'assistant', stopReason, errorMessage, content: [] },
+      }),
       custom: () => appendLine(reviewerFile, {
         type: 'custom_message', customType: 'summary', content: 'advisor summary',
       }),
@@ -3583,6 +3594,7 @@ describe('review progress, protocol reminders and resume context', () => {
         }
         // pi records the delivered prompt as the user turn of the new session.
         appendLine(reviewerFile, { type: 'message', message: { role: 'user', content: [{ type: 'text', text: prompt }] } });
+        options.afterLaunch?.(fake);
         return JSON.stringify({
           ok: true,
           result: {
@@ -3630,6 +3642,7 @@ describe('review progress, protocol reminders and resume context', () => {
       reviewSleep: (ms) => {
         fake.clock += ms;
         fake.sleeps += 1;
+        fake.sleepMs.push(ms);
         options.onSleep?.(fake.sleeps, fake);
       },
       reviewPollMs: options.pollMs ?? 10,
@@ -3648,6 +3661,36 @@ describe('review progress, protocol reminders and resume context', () => {
     const item = loadTodos(home).items[0];
     expect(item.review?.state).toBe('blocked');
     expect(item.review?.error).toContain('no review mail block');
+  });
+
+  it('retries a retryable upstream failure three times, then blocks with the real error', () => {
+    const fake = piFake({ afterLaunch: (self) => self.reviewerError('502 {"retryable":true}') });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => reviewWithClock(fake)).toThrow(/stopReason "error"/);
+    // A doubling backoff, and the poll interval is not a retry: three waits, then the fourth poll.
+    expect(fake.sleepMs.filter((ms) => ms !== 10)).toEqual([1000, 2000, 4000]);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.error).toContain('502 {"retryable":true}');
+  });
+
+  it('caps a provider retry_after of ten minutes at two minutes', () => {
+    const fake = piFake({ afterLaunch: (self) => self.reviewerError('503 {"retryable":true,"retry_after":600}') });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => reviewWithClock(fake)).toThrow(/stopReason "error"/);
+    expect(fake.sleepMs.filter((ms) => ms !== 10)).toEqual([120_000, 120_000, 120_000]);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.error).toContain('503');
+  });
+
+  it('blocks at once on a failure a retry cannot fix', () => {
+    const fake = piFake({ afterLaunch: (self) => self.reviewerError('ENOENT: no such file or directory, open src/x.ts') });
+    seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
+    expect(() => reviewWithClock(fake)).toThrow(/ENOENT/);
+    expect(fake.sleepMs).toEqual([]);
+    const item = loadTodos(home).items[0];
+    expect(item.review?.state).toBe('blocked');
+    expect(item.review?.error).toContain('ENOENT: no such file or directory');
   });
 
   it('renews the wait while the reviewer keeps writing message entries', () => {

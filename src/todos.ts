@@ -8,7 +8,7 @@ import { expandHome } from './paths.js';
 import { acquireFileLock } from './flock.js';
 import { clearRun, patchReviewerRun, resetWorkerRun, writeReviewerRun } from './dashboard/runs.js';
 import {
-  piTurnAfter, readPiSessionMail,
+  piTurnAfter, readPiSessionMail, upstreamFailure,
   type PiSessionMessage,
 } from './pi-session.js';
 import {
@@ -283,6 +283,12 @@ export const REVIEW_HARD_CAP_MS = 7_200_000;
 export const REVIEW_MIN_HARD_CAP_MS = 600_000;
 /** Consecutive read hiccups (a rotating file, a busy CLI) a turn tolerates before it blocks. */
 export const REVIEW_READ_RETRIES = 3;
+/** An upstream provider failure (502/429/socket reset) is worth this many waits in one round. */
+export const REVIEW_UPSTREAM_RETRIES = 3;
+/** No provider delay makes a review wait longer than this, whatever `retry_after` says. */
+export const REVIEW_UPSTREAM_RETRY_CAP_MS = 120_000;
+/** First backoff when the provider names no `retry_after`; it doubles per retry. */
+const REVIEW_UPSTREAM_RETRY_BASE_MS = 1_000;
 /** Reminders sent when a pi turn ends without the mail block; then the review blocks at once. */
 export const REVIEW_PROTOCOL_REMINDERS = 2;
 /** Characters of an earlier attempt's mail quoted into a resumed review prompt. */
@@ -3879,6 +3885,8 @@ function awaitReviewMail(
   let screenSeen: string | null = null;
   let reminders = 0;
   let failures = 0;
+  /** Upstream provider failures already waited out in this round. */
+  let upstreamRetries = 0;
   const idleError = (): Error => new Error(
     `${who} of todo #${item.id} sent no review mail block with nonce ${turn.nonce} and showed no activity within`
     + ` ${Math.round(idleMs / 1000)}s (terminal ${target.terminal ?? 'none'}, round ${round})`,
@@ -3960,8 +3968,20 @@ function awaitReviewMail(
       if (turnState && turnState.role === 'assistant') {
         const reason = turnState.stopReason;
         if (reason === 'aborted' || reason === 'error' || reason === 'length') {
+          const failure = upstreamFailure(turnState.errorMessage);
+          // A provider hiccup (502/429/socket reset) is not a wrong answer: wait it out, up to the
+          // cap, so a review does not end at the first transient failure of one upstream.
+          if (failure?.retryable && upstreamRetries < REVIEW_UPSTREAM_RETRIES) {
+            upstreamRetries += 1;
+            // The wait belongs to the provider, not to the turn's own idle budget: extend the idle
+            // deadline so the retry is not read as an idle party, and keep the hard cap as it is.
+            turn.sleep(upstreamRetryDelayMs(failure.retryAfterSeconds, upstreamRetries));
+            idleDeadline = turn.now() + idleMs;
+            continue;
+          }
+          const detail = turnState.errorMessage ? `: ${shorten(turnState.errorMessage, REVIEW_ERROR_MAX)}` : '';
           throw new Error(
-            `${who} of todo #${item.id} ended its turn with stopReason "${reason}" before answering`
+            `${who} of todo #${item.id} ended its turn with stopReason "${reason}" before answering${detail}`
             + ` (nonce ${turn.nonce}, round ${round})`,
           );
         }
@@ -4003,6 +4023,17 @@ function awaitReviewMail(
     if (expired) throw expired;
     turn.sleep(turn.pollMs);
   }
+}
+
+/**
+ * How long one upstream retry waits: the provider's own `retry_after` when it names one, else a
+ * doubling backoff. Neither may run past the two-minute cap, so a stuck provider cannot park a
+ * review for ten minutes inside one round.
+ */
+function upstreamRetryDelayMs(retryAfterSeconds: number | null, retry: number): number {
+  const requested = retryAfterSeconds === null ? 0 : retryAfterSeconds * 1000;
+  const backoff = REVIEW_UPSTREAM_RETRY_BASE_MS * 2 ** Math.max(0, retry - 1);
+  return Math.min(Math.max(requested, backoff), REVIEW_UPSTREAM_RETRY_CAP_MS);
 }
 
 function liveHandles(item: TodoItem, cmd: string, run: OrcaRun): string[] {
