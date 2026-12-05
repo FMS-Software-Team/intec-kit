@@ -62,7 +62,7 @@ export function Dialog({ open, onClose, title, description, children, side = 'ce
         }
       }}
       className={cn(
-        'fixed inset-0 m-0 h-full max-h-none w-full max-w-none bg-transparent',
+        'fixed inset-0 m-0 max-h-none w-full max-w-none bg-transparent',
         side === 'right' ? 'ml-auto' : '',
       )}
       onClick={(event) => {

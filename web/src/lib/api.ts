@@ -54,28 +54,64 @@ export const api = {
   refreshModels: () => request<ModelCache>('/api/models/refresh', { method: 'POST', body: '{}' }),
 };
 
-/** One long-lived EventSource per tab; the browser reconnects on its own after `retry`. */
+/**
+ * One long-lived EventSource per tab. The caller owns the lifecycle so a resumed PWA can
+ * reopen it without ever leaving two streams behind.
+ */
+export interface EventStream {
+  /** True while the EventSource is OPEN. */
+  isOpen(): boolean;
+  /** Drop the current connection and open exactly one fresh one. */
+  reconnect(): void;
+  close(): void;
+}
+
 export function openEvents(
   onSnapshot: (snapshot: Snapshot) => void,
   onStatus: (connected: boolean) => void,
-): () => void {
+  onError?: () => void,
+): EventStream {
   const url = new URL('/api/events', window.location.origin);
   let source: EventSource | null = null;
-  try {
-    source = new EventSource(url, { withCredentials: true });
-  } catch {
-    onStatus(false);
-    return () => {};
-  }
-  source.onopen = () => onStatus(true);
-  source.onerror = () => onStatus(false);
-  source.onmessage = (event) => {
+
+  const close = (): void => {
+    if (!source) return;
+    source.onopen = null;
+    source.onerror = null;
+    source.onmessage = null;
+    source.close();
+    source = null;
+  };
+
+  const connect = (): void => {
+    close();
+    let next: EventSource;
     try {
-      onSnapshot(JSON.parse(event.data) as Snapshot);
-      onStatus(true);
+      next = new EventSource(url, { withCredentials: true });
     } catch {
       onStatus(false);
+      return;
     }
+    source = next;
+    next.onopen = () => onStatus(true);
+    next.onerror = () => {
+      onStatus(false);
+      onError?.();
+    };
+    next.onmessage = (event) => {
+      try {
+        onSnapshot(JSON.parse(event.data) as Snapshot);
+        onStatus(true);
+      } catch {
+        onStatus(false);
+      }
+    };
   };
-  return () => source?.close();
+
+  connect();
+  return {
+    isOpen: () => source?.readyState === EventSource.OPEN,
+    reconnect: connect,
+    close,
+  };
 }

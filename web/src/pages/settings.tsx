@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  AlertTriangle, CheckCircle2, Loader2, Minus, Plus, RefreshCw, RotateCcw, Save, ShieldCheck,
+  AlertTriangle, CheckCircle2, Download, Loader2, Minus, Plus, RefreshCw, RotateCcw, Save, ShieldCheck,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { usePwaInstall } from '../lib/pwa';
 import type { ModelCache, Snapshot } from '../lib/types';
 import { relative } from '../lib/format';
 import { Badge } from '../components/ui/badge';
@@ -590,6 +591,59 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
           </div>
         </div>
       </section>
+
+      <InstallSection />
     </div>
+  );
+}
+
+/**
+ * The banner is dismissible, so the settings page keeps a permanent way to install or, on
+ * iOS where no prompt exists, the instructions for the share sheet.
+ */
+function InstallSection() {
+  const { platform, standalone, dismissed, promptInstall } = usePwaInstall();
+  return (
+    <section className="space-y-4">
+      <SectionHead title="Cài ứng dụng" />
+      <div className="space-y-3 rounded-lg border border-line bg-panel p-4">
+        <p className="text-xs text-ink-dim">
+          {standalone
+            ? 'intec web đang chạy như ứng dụng đã cài. Mở từ màn hình chính để dùng toàn màn hình.'
+            : 'Cài intec web lên màn hình chính để mở toàn màn hình và giữ kết nối realtime khi quay lại app.'}
+        </p>
+
+        {standalone ? <Badge tone="accent">Đã cài</Badge> : null}
+
+        {!standalone && platform === 'chromium' ? (
+          <Button variant="primary" size="md" onClick={() => void promptInstall()}>
+            <Download size={14} /> Cài ứng dụng
+          </Button>
+        ) : null}
+
+        {!standalone && platform === 'ios' ? (
+          <p className="text-xs text-ink-dim">
+            Trên iPhone: mở Safari, chạm <span className="font-medium text-ink">Chia sẻ</span> rồi chọn{' '}
+            <span className="font-medium text-ink">Thêm vào Màn hình chính</span>.
+          </p>
+        ) : null}
+
+        {!standalone && platform === 'none' ? (
+          <p className="text-xs text-ink-dim">
+            Trình duyệt này chưa mời cài. Dùng Chrome, Edge hoặc Safari trên HTTPS, hoặc mở từ localhost.
+          </p>
+        ) : null}
+
+        {!standalone && dismissed ? (
+          <p className="text-[11px] text-ink-faint">
+            Bạn đã đóng gợi ý cài ứng dụng. Mục này vẫn giữ cách cài lại bất cứ lúc nào.
+          </p>
+        ) : null}
+
+        <p className="text-[11px] text-ink-faint">
+          PWA chỉ hoạt động trên HTTPS hoặc localhost; mở qua địa chỉ HTTP trong mạng LAN sẽ không cài được.
+        </p>
+      </div>
+    </section>
   );
 }
