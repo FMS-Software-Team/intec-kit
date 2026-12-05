@@ -1,15 +1,17 @@
 import { Download, Share, X } from 'lucide-react';
 import { Button } from './ui/button';
 import { usePwaInstall } from '../lib/pwa';
+import { shouldShowInstallBanner } from '../lib/install-banner';
 
 /**
  * One row, 44px tall, under the header. It disappears for good once installed or dismissed,
  * and the settings page keeps a way back in either case.
  */
 export function PwaInstallBanner() {
-  const { platform, promptInstall, dismiss } = usePwaInstall();
-  if (platform === 'none') return null;
-  const ios = platform === 'ios';
+  const state = usePwaInstall();
+  if (!shouldShowInstallBanner(state)) return null;
+  const { promptInstall, dismiss } = state;
+  const ios = state.platform === 'ios';
   return (
     <section
       aria-label="Cài ứng dụng"
