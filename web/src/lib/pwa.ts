@@ -60,10 +60,11 @@ const listeners = new Set<(state: InstallState) => void>();
 
 function current(): InstallState {
   const standalone = isStandalone();
-  const ios = !standalone && isIosSafari();
-  const chromium = !standalone && promptEvent !== null;
+  // A finished install leaves nothing to offer, even before the window reloads.
+  const ios = !standalone && !installed && isIosSafari();
+  const chromium = !standalone && !installed && promptEvent !== null;
   let platform: InstallPlatform = 'none';
-  if (!standalone) {
+  if (!standalone && !installed) {
     if (ios) platform = 'ios';
     else if (chromium) platform = 'chromium';
   }
