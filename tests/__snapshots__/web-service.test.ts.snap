@@ -90,6 +90,7 @@ Environment=INTEC_WEB_MODE=service
 ExecStart=/usr/bin/node /opt/intec-kit/dist/cli.js web --port 4317 --host 127.0.0.1 --home <home>
 Restart=on-failure
 RestartSec=5
+KillMode=process
 StandardOutput=append:<home>/.local/state/intec/web.log
 StandardError=append:<home>/.local/state/intec/web.log
 
