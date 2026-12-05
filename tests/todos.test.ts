@@ -14,7 +14,7 @@ import {
   runQueue, saveTodos, unblockTodo, resolveNotifyMaxAttempts,
   resolveRunner, resolveReviewer, maxParallelReviews, reviewLogPath, warnLegacyModelFields,
   type ReviewSpawn,
-  findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE,
+  findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE, failReview,
   updateQueueSettings, waitForTodos, SEND_GRACE_MS, parseMailBlocks, buildReviewPrompt, resolveReview, resolveTurnTimeoutSeconds, reviewTodo, todoShowLines,
   REVIEW_HISTORY_BUDGET,
   type AgentRow, type ReviewConfig, type TodoDefaults, type TodoItem, type TodoMail, type TodoQueue,
@@ -3011,6 +3011,58 @@ describe('review lifecycle', () => {
     // retry budget starts again from 1 (the immediate blocked notification already used it).
     expect(item.notifyGaveUp).toBeUndefined();
     expect(item.notifyAttempts).toBe(1);
+  });
+});
+
+describe('review failure recording', () => {
+  const queueLock = (): string => path.join(home, '.config', 'intec', 'todos.lock');
+  const writeLock = (content: string): void => {
+    fs.mkdirSync(path.dirname(queueLock()), { recursive: true });
+    fs.writeFileSync(queueLock(), content);
+  };
+  const blocked = (overrides: Partial<TodoItem> = {}): TodoItem => baseItem(1, {
+    state: 'done',
+    worktreePath: worktreeFor('job-1'),
+    review: { state: 'running', round: 1, attempt: 1, messages: [] },
+    ...overrides,
+  });
+
+  it('keeps the real failure when the queue lock is busy for a moment', () => {
+    seed([blocked()]);
+    let child: { unref: () => void } | null = null;
+    try {
+      // Another command holds the queue for a few hundred ms; only a short retry sees it go.
+      writeLock(`${process.pid}\n`);
+      child = spawn(process.execPath, ['-e',
+        `setTimeout(() => require('node:fs').rmSync(${JSON.stringify(queueLock())}, { force: true }), 300)`,
+      ], { stdio: 'ignore' });
+      expect(() => failReview(home, 1, new Error('upstream 502 {\"retryable\":true}'), (line) => logs.push(line), 1))
+        .toThrow(/review blocked — upstream 502/);
+    } finally {
+      child?.unref();
+    }
+    const review = loadTodos(home).items[0].review;
+    expect(review?.state).toBe('blocked');
+    expect(review?.error).toBe('upstream 502 {"retryable":true}');
+    expect(review?.attempt).toBe(1);
+    // Proof the write waited instead of giving up on the first busy lock.
+    expect(logs.some((line) => line.includes('queue lock busy'))).toBe(true);
+    expect(logs.some((line) => line.includes('could not record the review'))).toBe(false);
+  });
+
+  it('logs the busy lock on its own line instead of replacing the real failure', () => {
+    seed([blocked()]);
+    writeLock(`${process.pid}\n`);
+    expect(() => failReview(home, 1, new Error('reviewer ended with stopReason error'), (line) => logs.push(line), 1))
+      .toThrow(/review blocked — reviewer ended with stopReason error/);
+    const review = loadTodos(home).items[0].review;
+    // Nothing was recorded, and the queue still tells which failure ended the review.
+    expect(review?.state).toBe('running');
+    expect(review?.error).toBeUndefined();
+    const lockLine = logs.find((line) => line.includes('could not record the review conclusion'));
+    expect(lockLine).toBeDefined();
+    expect(lockLine).toContain('another intec todo command holds');
+    expect(logs).toContain('todo #1: review blocked — reviewer ended with stopReason error');
   });
 });
 

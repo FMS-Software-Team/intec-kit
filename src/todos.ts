@@ -970,17 +970,23 @@ function withLock<T>(home: string, mutate: () => T, log?: (line: string) => void
 }
 
 /**
- * A notify record runs after the message already left, so it waits a moment for a busy queue
- * instead of dropping what it learned. Only contention retries; every other error is real.
+ * A notify record or a review conclusion runs after the news already exists, so it waits a moment
+ * for a busy queue instead of dropping what it learned. Only contention retries; every other error
+ * is real. The first retry is logged once, so a slow recording explains itself.
  */
 function withLockRetry<T>(home: string, mutate: () => T, log?: (line: string) => void): T {
   const deadline = Date.now() + NOTIFY_LOCK_RETRY_MS;
+  let waiting = false;
   for (;;) {
     try {
       return withLock(home, mutate, log);
     } catch (e) {
       const busy = e instanceof Error && e.message.startsWith('another ');
       if (!busy || Date.now() >= deadline) throw e;
+      if (!waiting) {
+        waiting = true;
+        log?.(`queue lock busy; retrying for up to ${Math.round(NOTIFY_LOCK_RETRY_MS / 1000)}s`);
+      }
       sleepSync(NOTIFY_LOCK_RETRY_INTERVAL_MS);
     }
   }
@@ -2149,7 +2155,7 @@ function claimReviews(home: string, now: number, log: (line: string) => void): R
 /** Blocks a claim whose child never started; the next pass reports it exactly once. */
 function blockReviewJob(home: string, job: ReviewJob, reason: string, log: (line: string) => void): void {
   const message = shorten(reason, REVIEW_ERROR_MAX);
-  patchReview(home, job.id, { state: 'blocked', error: message, attempt: job.attempt, pid: null });
+  patchReviewRetry(home, job.id, { state: 'blocked', error: message, attempt: job.attempt, pid: null }, log);
   log(`todo #${job.id}: review blocked — ${message}`);
 }
 
@@ -4057,42 +4063,53 @@ function isTerminalReview(review: Pick<TodoReview, 'state'>): boolean {
   return review.state === 'agreed' || review.state === 'blocked';
 }
 
+/** The patch itself, applied while the caller already holds the queue lock. */
+function applyReviewPatch(home: string, id: number, patch: ReviewPatch): TodoReview {
+  const queue = loadTodos(home);
+  const item = requireTodo(queue, id);
+  const review: TodoReview = item.review ?? blankReview();
+  const sameAttempt = patch.attempt === undefined || patch.attempt === review.attempt;
+  // A terminal attempt must never reopen as `running`; moving between terminal states
+  // (`blocked` → `agreed` after a manual re-run) is a real conclusion, not a downgrade.
+  const downgrade = sameAttempt && isTerminalReview(review) && patch.state === 'running';
+  if (patch.state && !downgrade) review.state = patch.state;
+  if (patch.round !== undefined) review.round = patch.round;
+  if (patch.attempt !== undefined) review.attempt = patch.attempt;
+  if (patch.error !== undefined) {
+    if (patch.error) review.error = patch.error;
+    else delete review.error;
+  }
+  if (patch.mainTerminal) review.mainTerminal = patch.mainTerminal;
+  if (patch.reviewerTerminal) review.reviewerTerminal = patch.reviewerTerminal;
+  if (patch.reviewerSessionId !== undefined) {
+    if (patch.reviewerSessionId) item.reviewOrcaSessionId = patch.reviewerSessionId;
+    else delete item.reviewOrcaSessionId;
+  }
+  if (patch.pid !== undefined) {
+    if (patch.pid === null) delete review.pid;
+    else review.pid = patch.pid;
+  }
+  if (patch.startedAt !== undefined) {
+    if (patch.startedAt === null) delete review.startedAt;
+    else review.startedAt = patch.startedAt;
+  }
+  if (patch.logPath) review.logPath = patch.logPath;
+  item.review = review;
+  saveTodos(home, queue);
+  return review;
+}
+
 /** One short lock per queue change, never around an Orca call. */
 function patchReview(home: string, id: number, patch: ReviewPatch): TodoReview {
-  return withLock(home, () => {
-    const queue = loadTodos(home);
-    const item = requireTodo(queue, id);
-    const review: TodoReview = item.review ?? blankReview();
-    const sameAttempt = patch.attempt === undefined || patch.attempt === review.attempt;
-    // A terminal attempt must never reopen as `running`; moving between terminal states
-    // (`blocked` → `agreed` after a manual re-run) is a real conclusion, not a downgrade.
-    const downgrade = sameAttempt && isTerminalReview(review) && patch.state === 'running';
-    if (patch.state && !downgrade) review.state = patch.state;
-    if (patch.round !== undefined) review.round = patch.round;
-    if (patch.attempt !== undefined) review.attempt = patch.attempt;
-    if (patch.error !== undefined) {
-      if (patch.error) review.error = patch.error;
-      else delete review.error;
-    }
-    if (patch.mainTerminal) review.mainTerminal = patch.mainTerminal;
-    if (patch.reviewerTerminal) review.reviewerTerminal = patch.reviewerTerminal;
-    if (patch.reviewerSessionId !== undefined) {
-      if (patch.reviewerSessionId) item.reviewOrcaSessionId = patch.reviewerSessionId;
-      else delete item.reviewOrcaSessionId;
-    }
-    if (patch.pid !== undefined) {
-      if (patch.pid === null) delete review.pid;
-      else review.pid = patch.pid;
-    }
-    if (patch.startedAt !== undefined) {
-      if (patch.startedAt === null) delete review.startedAt;
-      else review.startedAt = patch.startedAt;
-    }
-    if (patch.logPath) review.logPath = patch.logPath;
-    item.review = review;
-    saveTodos(home, queue);
-    return review;
-  });
+  return withLock(home, () => applyReviewPatch(home, id, patch));
+}
+
+/**
+ * A conclusion (`agreed`, `blocked`) is the only record of how an attempt ended, so a queue lock
+ * another command holds for a moment must not lose it: wait briefly, then give up loudly.
+ */
+function patchReviewRetry(home: string, id: number, patch: ReviewPatch, log?: (line: string) => void): TodoReview {
+  return withLockRetry(home, () => applyReviewPatch(home, id, patch), log);
 }
 
 /**
@@ -4124,13 +4141,18 @@ function appendReviewMail(
   });
 }
 
-/** Records the stop reason and still throws, so `todo run` can move on to the next item. */
-function failReview(home: string, id: number, raw: unknown, log: (line: string) => void, attempt?: number): never {
+/**
+ * Records the stop reason and still throws, so `todo run` can move on to the next item. The real
+ * failure is kept even when the queue is momentarily busy: a lock that wins only costs one line.
+ */
+export function failReview(home: string, id: number, raw: unknown, log: (line: string) => void, attempt?: number): never {
   const message = shorten(errorText(raw), REVIEW_ERROR_MAX);
   try {
-    patchReview(home, id, { state: 'blocked', error: message, attempt });
+    patchReviewRetry(home, id, { state: 'blocked', error: message, attempt }, log);
   } catch (e) {
-    log(`todo #${id}: could not record the review failure: ${errorText(e)}`);
+    // The retry window ran out and another command still holds the queue. Say that on its own
+    // line; the error below is still the failure that ended the review, never the lock.
+    log(`todo #${id}: could not record the review conclusion after retrying the queue lock: ${errorText(e)}`);
   }
   log(`todo #${id}: review blocked — ${message}`);
   throw new Error(`todo #${id}: review blocked — ${message}`);
@@ -4325,7 +4347,7 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
     try {
       if (!claimed.item.worktreePath) throw new Error('no worktree to review; the worker never created one');
       if (!config.model) throw new Error(missingModelError(claimed.item.projects[0], REVIEW_MODEL_KEYS));
-      return runReview(home, claimed.item, config, turn, cmd, run, now, claimed.attempt, claimed.reuse);
+      return runReview(home, claimed.item, config, turn, cmd, run, now, claimed.attempt, claimed.reuse, log);
     } catch (e) {
       failReview(home, id, e, log, claimed.attempt);
     }
@@ -4366,6 +4388,7 @@ function runReview(
   now: () => number,
   attempt: number,
   reuseAllowed: boolean,
+  log: (line: string) => void,
 ): TodoItem {
   const at = (): string => new Date(now()).toISOString();
   const previous = item.review;
@@ -4436,7 +4459,8 @@ function runReview(
         answered = ack.kind === 'answer';
       }
       if (answered) {
-        patchReview(home, item.id, { state: 'agreed', round, error: null, attempt });
+        // The conclusion is the only record of how this attempt ended, so a busy queue waits.
+        patchReviewRetry(home, item.id, { state: 'agreed', round, error: null, attempt }, log);
         return requireTodo(loadTodos(home), item.id);
       }
       continue;
