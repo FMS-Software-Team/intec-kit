@@ -2076,12 +2076,34 @@ describe('review start detached', () => {
   it('tells the child which id, attempt, ceiling and home to use', () => {
     const args = reviewChildArgs('/cli.js', { id: 3, attempt: 2, logPath: '/log', home }, { reviewTimeoutMs: 90_000 });
     expect(args).toEqual([
-      '/cli.js', 'todo', 'review', '3', '--attempt', '2', '--review-timeout', '90', '--home', home,
+      '/cli.js', 'todo', 'review', '3', '--attempt', '2', '--wait', '--review-timeout', '90', '--home', home,
     ]);
     // No ceiling means no flag at all: the child resolves it from the queue as usual.
     expect(reviewChildArgs('/cli.js', { id: 3, attempt: 1, logPath: '/log', home })).toEqual([
-      '/cli.js', 'todo', 'review', '3', '--attempt', '1', '--home', home,
+      '/cli.js', 'todo', 'review', '3', '--attempt', '1', '--wait', '--home', home,
     ]);
+  });
+
+  it('runs the child argv in place instead of spawning another child', () => {
+    seedReview([done()]);
+    const args = reviewChildArgs('/cli.js', { id: 1, attempt: 1, logPath: reviewLogPath(home, 1, 1), home });
+    // The child is this same CLI: without `--wait` it would claim and spawn again, forever.
+    expect(args).toContain('--wait');
+    const parsed = parseArgs(args.slice(1));
+    expect(parsed.cmd).toBe('todo');
+    // No Orca in this fixture: a foreground review fails fast instead of starting a process.
+    process.env.ORCA_CLI_COMMAND = 'orca-missing-for-test';
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      expect(() => todoCommand(home, parsed.flags, parsed.positional)).toThrow(/review blocked/);
+    } finally {
+      console.log = original;
+    }
+    const review = loadTodos(home).items[0].review;
+    expect(review?.state).toBe('blocked');
+    expect(review?.pid).toBeUndefined();
   });
 
   it('refuses before spawning when the todo cannot be reviewed', () => {
@@ -2670,6 +2692,40 @@ describe('review conversation', () => {
     expect(logs.join('\n')).toContain('không đóng được terminal reviewer term-old');
     expect(item.review?.state).toBe('agreed');
     expect(item.review?.reviewerTerminal).toBe('term-rev');
+  });
+
+  it('opens a fresh reviewer for the attempt a detached review claimed', () => {
+    const orca = reviewOrca({
+      extraTerminals: ['term-old'],
+      replies: { 'term-rev': [verdict(true)], 'term-main': [answer()] },
+    });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      review: { state: 'blocked', round: 2, attempt: 2, messages: [], reviewerTerminal: 'term-old' },
+    })]);
+    // What the CLI does before it spawns the child: a queued claim that keeps the old history.
+    const started = startReviewAttempt(home, 1, {
+      log: (line) => logs.push(line),
+      spawnReview: () => ({ pid: 4242 }),
+    });
+    expect(started.attempt).toBe(3);
+    let clock = 0;
+    const item = reviewTodo(home, 1, {
+      run: orca.run,
+      cmd: 'orca-ide',
+      attempt: 3,
+      reviewSleep: (ms) => { clock += ms; },
+      reviewPollMs: 10,
+      reviewTimeoutMs: 1_000,
+      now: () => clock,
+      log: (line) => logs.push(line),
+    });
+    // A `queued` claim has no conversation of its own, so the blocked reviewer is closed, not reused.
+    expect(orca.closes).toEqual(['term-old']);
+    expect(orca.launches).toHaveLength(1);
+    expect(orca.sends.some((args) => args[args.indexOf('--terminal') + 1] === 'term-old')).toBe(false);
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.mainTerminal).toBe('term-main');
   });
 
   it('reads a review that names only one reviewer terminal as a list of one', () => {

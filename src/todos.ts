@@ -2142,7 +2142,9 @@ export function reviewChildArgs(
   job: ReviewJob & { home: string },
   extra: { reviewTimeoutMs?: number } = {},
 ): string[] {
-  const args = [cli, 'todo', 'review', String(job.id), '--attempt', String(job.attempt)];
+  const args = [cli, 'todo', 'review', String(job.id), '--attempt', String(job.attempt), '--wait'];
+  // `--wait` is what keeps the child from claiming and spawning yet another child: the detached
+  // process is the one that runs the conversation, with the review log as its stdout/stderr.
   // A one-run ceiling belongs to the run, so it travels to the child that actually reviews.
   if (extra.reviewTimeoutMs) args.push('--review-timeout', String(Math.round(extra.reviewTimeoutMs / 1000)));
   // The queue is per-machine, so a service for another home must name it explicitly.
@@ -4356,9 +4358,10 @@ function claimReviewAttempt(
     const review: TodoReview = previous ?? blankReview();
     // A reviewer stranded by a blocked (or agreed) attempt is never reused: the new attempt gets a
     // clean session instead of typing into a terminal nobody listens to. Its handle is kept so it
-    // can still be excluded from the worker's terminal candidates. A `running` attempt was
-    // interrupted, not concluded, so its open conversation may be continued.
-    const reuse = previous === undefined || !isTerminalReview(previous);
+    // can still be excluded from the worker's terminal candidates. Only a `running` attempt was
+    // interrupted rather than concluded, so only its open conversation may be continued; a `queued`
+    // claim still has no conversation of its own.
+    const reuse = previous?.state === 'running';
     review.attempt = attempt;
     review.round = 0;
     review.startedAt = new Date(now).toISOString();
