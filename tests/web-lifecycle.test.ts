@@ -233,3 +233,55 @@ describe('helpers', () => {
     expect(HEALTH_PATH).toBe('/healthz');
   });
 });
+
+describe('public hosts in the state file', () => {
+  it('round-trips and stays absent when no authority was given', () => {
+    const state = seedState({ publicHosts: ['intec.example.com'] });
+    expect(readWebState(home)).toEqual(state);
+    const plain = seedState({ pid: 999_999_998 });
+    expect(readWebState(home)).not.toHaveProperty('publicHosts');
+    expect(plain.pid).toBe(999_999_998);
+  });
+});
+
+describe.skipIf(!built)('detached start with --public-host', () => {
+  it('carries the authority into the child and keeps it across a restart', async () => {
+    setPassword(home, 'lifecycle-password');
+    const port = await freePort();
+    const started = await startDetached({
+      home,
+      port,
+      host: '127.0.0.1',
+      cli: CLI,
+      publicHosts: ['intec.example.com'],
+    });
+    // The only way the child can know this is the argv `startDetached` built.
+    expect(started.state.publicHosts).toEqual(['intec.example.com']);
+    expect(readWebState(home)?.publicHosts).toEqual(['intec.example.com']);
+
+    // `restart` names no authority, so it must reuse the one recorded before the stop cleared it.
+    const otherPort = await freePort();
+    const restart = spawn(process.execPath, [CLI, 'web', 'restart', '--port', String(otherPort), '--home', home], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    children.push(restart);
+    let stderr = '';
+    restart.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf-8');
+    });
+    const code = await new Promise<number | null>((resolve) => {
+      restart.on('exit', (value) => resolve(value));
+    });
+    expect(stderr).toBe('');
+    expect(code).toBe(0);
+    const after = readWebState(home);
+    expect(after?.publicHosts).toEqual(['intec.example.com']);
+    expect(after?.port).toBe(otherPort);
+    // The restarted server still accepts that public host and nothing else.
+    const reply = await fetch(`http://127.0.0.1:${otherPort}/login`, {
+      headers: { host: 'intec.example.com' },
+    });
+    expect(reply.status).toBe(200);
+    await stopDetached({ home });
+  }, 90_000);
+});

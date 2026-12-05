@@ -25,6 +25,8 @@ export interface WebState {
   controlKey: string;
   startedAt: string;
   logPath: string;
+  /** Authorities a tunnel forwards for; absent when the server is loopback-only. */
+  publicHosts?: string[];
 }
 
 export const HEALTH_PATH = '/healthz';
@@ -57,6 +59,9 @@ export function readWebState(home: string): WebState | null {
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf-8')) as Partial<WebState>;
     if (typeof raw.pid !== 'number' || typeof raw.port !== 'number' || typeof raw.host !== 'string') return null;
+    const publicHosts = Array.isArray(raw.publicHosts)
+      ? raw.publicHosts.filter((value): value is string => typeof value === 'string' && value.trim() !== '')
+      : [];
     return {
       version: 1,
       pid: raw.pid,
@@ -66,6 +71,7 @@ export function readWebState(home: string): WebState | null {
       controlKey: typeof raw.controlKey === 'string' ? raw.controlKey : '',
       startedAt: typeof raw.startedAt === 'string' ? raw.startedAt : '',
       logPath: typeof raw.logPath === 'string' ? raw.logPath : webLogPath(home),
+      ...(publicHosts.length > 0 ? { publicHosts } : {}),
     };
   } catch {
     return null;
@@ -227,6 +233,8 @@ export interface StartOptions {
   home: string;
   port: number;
   host: string;
+  /** Public authorities carried into the child so a detached start keeps the same allowlist. */
+  publicHosts?: string[];
   cli?: string;
   node?: string;
   timeoutMs?: number;
@@ -277,6 +285,7 @@ export async function startDetached(options: StartOptions): Promise<StartResult>
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   const fd = fs.openSync(logFile, 'a', 0o600);
   const args = [options.cli ?? defaultCliPath(), 'web', '--port', String(options.port), '--host', options.host];
+  for (const authority of options.publicHosts ?? []) args.push('--public-host', authority);
   if (path.resolve(options.home) !== path.resolve(os.homedir())) args.push('--home', options.home);
   let child: ReturnType<typeof spawn>;
   try {

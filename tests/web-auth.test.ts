@@ -141,3 +141,20 @@ describe('login rate limiter', () => {
     expect(limiter.allow('127.0.0.1')).toBe(true);
   });
 });
+
+describe('secure cookie flag', () => {
+  it('adds ; Secure only when the login happened over https', () => {
+    const token = issueSession('secret');
+    const plain = sessionCookie(token);
+    expect(plain).not.toContain('Secure');
+
+    const secure = sessionCookie(token, SESSION_TTL_MS, { secure: true });
+    expect(secure).toContain('; Secure');
+    expect(secure).toContain('HttpOnly');
+    expect(secure).toContain('SameSite=Strict');
+    expect(secure).toContain(`Max-Age=${SESSION_TTL_MS / 1000}`);
+    expect(secure.startsWith(`${SESSION_COOKIE}=${token};`)).toBe(true);
+
+    expect(sessionCookie(token, SESSION_TTL_MS, { secure: false })).not.toContain('Secure');
+  });
+});

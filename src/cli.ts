@@ -95,6 +95,7 @@ options:
   --project <name>=<path>   setup: register a project (repeatable)
   --port <n>            web: listen port (default 4317; the command refuses to pick another)
   --host <addr>         web: bind address (default 127.0.0.1; 0.0.0.0 opens the LAN)
+  --public-host <authority>  web: public host behind a tunnel (repeatable; e.g. intec.example.com)
   --password-stdin      web passwd: read the password from stdin instead of the TTY
   --lines <n>           web logs: how many trailing lines (default 50)
   --follow              web logs: keep printing appended lines
@@ -117,7 +118,7 @@ async function main(): Promise<void> {
   }
   // The dashboard is per-machine like `project`/`todo`; it only needs its built frontend.
   if (cmd === 'web') {
-    await commands.web(home, flags, positional);
+    await commands.web(home, flags, positional, repeated);
     return;
   }
   const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

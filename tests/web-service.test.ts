@@ -281,3 +281,84 @@ describe('service status', () => {
     }
   });
 });
+
+describe('public hosts in the service file', () => {
+  it('renders one --public-host pair per authority, in order, for all three managers', () => {
+    const withHosts = serviceContext({
+      home,
+      node: '/usr/bin/node',
+      cli: '/opt/intec-kit/dist/cli.js',
+      port: 4317,
+      host: '127.0.0.1',
+      publicHosts: ['intec.example.com', 'intec.example.com:8443'],
+      user: 'BOX\\vif',
+    });
+    const args = 'web --port 4317 --host 127.0.0.1 --public-host intec.example.com --public-host intec.example.com:8443';
+    expect(renderSystemdUnit(withHosts)).toContain(`ExecStart=/usr/bin/node /opt/intec-kit/dist/cli.js ${args}`);
+    expect(renderWindowsTask(withHosts)).toContain(args);
+    const plist = renderLaunchAgent(withHosts);
+    const first = plist.indexOf('<string>intec.example.com</string>');
+    const second = plist.indexOf('<string>intec.example.com:8443</string>');
+    expect(first).toBeGreaterThan(-1);
+    expect(second).toBeGreaterThan(first);
+    expect(plist.match(/<string>--public-host<\/string>/g)).toHaveLength(2);
+  });
+
+  it('adds nothing to the rendered files when no authority was given', () => {
+    // The snapshot fixtures prove the bytes; this pins that nothing renders from an empty field.
+    expect(ctx.publicHosts).toBeUndefined();
+    expect(renderSystemdUnit(ctx)).not.toContain('--public-host');
+    expect(renderLaunchAgent(ctx)).not.toContain('--public-host');
+    expect(renderWindowsTask(ctx)).not.toContain('--public-host');
+  });
+
+  it('refuses a bad authority before rendering or writing anything', async () => {
+    const { web } = await import('../src/commands.js');
+    await expect(web(home, { 'dry-run': true, 'public-host': 'https://x.example' }, ['service', 'install'], {
+      'public-host': ['https://x.example'],
+    })).rejects.toThrow(/không hợp lệ/);
+    expect(fs.existsSync(serviceArtifactPath(home, 'linux'))).toBe(false);
+  });
+
+  it('writes the canonical authority into the unit a dry run prints', async () => {
+    const { web } = await import('../src/commands.js');
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((line: string) => {
+      lines.push(String(line));
+    });
+    try {
+      await web(home, { 'dry-run': true, 'public-host': 'INTEC.example.com.:443' }, ['service', 'install'], {
+        'public-host': ['INTEC.example.com.:443'],
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    const output = lines.join('\n');
+    expect(output).toContain('--public-host intec.example.com');
+    expect(output).not.toContain('--public-host INTEC');
+    expect(fs.existsSync(serviceArtifactPath(home, 'linux'))).toBe(false);
+  });
+});
+
+describe('public host with an installed service', () => {
+  it('refuses start and restart instead of dropping the flag', async () => {
+    const { web } = await import('../src/commands.js');
+    // Any existing unit file is enough: the guard runs before the manager is asked anything.
+    const unit = serviceArtifactPath(home, 'linux');
+    fs.mkdirSync(path.dirname(unit), { recursive: true });
+    fs.writeFileSync(unit, '[Service]\n');
+    const flags = { 'public-host': 'intec.example.com' };
+    const repeated = { 'public-host': ['intec.example.com'] };
+    await expect(web(home, flags, ['start'], repeated)).rejects.toThrow(/service install/);
+    await expect(web(home, flags, ['restart'], repeated)).rejects.toThrow(/service install/);
+    // The unit file is untouched and nothing was started.
+    expect(fs.readFileSync(unit, 'utf-8')).toBe('[Service]\n');
+  });
+
+  it('keeps the stored hosts when restart names none, and replaces them when it does', async () => {
+    const { resolveRestartPublicHosts } = await import('../src/commands.js');
+    expect(resolveRestartPublicHosts([], ['intec.example.com'])).toEqual(['intec.example.com']);
+    expect(resolveRestartPublicHosts(['new.example'], ['intec.example.com'])).toEqual(['new.example']);
+    expect(resolveRestartPublicHosts([], undefined)).toEqual([]);
+  });
+});

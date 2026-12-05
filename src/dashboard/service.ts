@@ -18,6 +18,8 @@ export interface ServiceContext {
   cli: string;
   port: number;
   host: string;
+  /** Public authorities a tunnel forwards for; rendered into the unit so they survive a restart. */
+  publicHosts?: string[];
   logPath: string;
   /** Absolute Orca CLI, pinned because a service PATH often lacks ~/.local/bin. */
   orca?: string | null;
@@ -68,6 +70,7 @@ export function serviceContext(options: {
   port: number;
   host: string;
   user?: string;
+  publicHosts?: string[];
   orca?: string | null;
 }): ServiceContext {
   return {
@@ -76,6 +79,7 @@ export function serviceContext(options: {
     cli: options.cli,
     port: options.port,
     host: options.host,
+    publicHosts: options.publicHosts,
     logPath: webLogPath(options.home),
     orca: options.orca ?? null,
     user: options.user ?? windowsUser(),
@@ -123,6 +127,7 @@ function xmlEscape(value: string): string {
 
 function webArgs(ctx: ServiceContext): string[] {
   const args = ['web', '--port', String(ctx.port), '--host', ctx.host];
+  for (const authority of ctx.publicHosts ?? []) args.push('--public-host', authority);
   if (path.resolve(ctx.home) !== path.resolve(os.homedir())) args.push('--home', ctx.home);
   return args;
 }

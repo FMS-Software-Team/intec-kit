@@ -3,13 +3,17 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import YAML from 'yaml';
 import {
-  allowedAuthorities, authorize, hostAllowed, hostAllowedIn, loopbackAuthorities, originAllowed,
+  allowedAuthorities, authorize, hostAllowed, hostAllowedFor, hostAllowedIn, loopbackAuthorities, originAllowed,
   originAllowedIn, portOwner, safeJsonParse, startWebServer, DEFAULT_HOST, DEFAULT_PORT,
   type WebServerHandle,
 } from '../src/dashboard/server.js';
+import {
+  assertPublicHosts, canonicalPublicAuthority, normalizePublicHosts, publicHostAllowedIn,
+} from '../src/dashboard/authority.js';
 import { SESSION_COOKIE, issueSession, setPassword } from '../src/dashboard/auth.js';
 import { CONTROL_HEADER, CONTROL_SHUTDOWN_PATH, readWebState } from '../src/dashboard/daemon.js';
 import { sameControlKey } from '../src/dashboard/server.js';
@@ -171,11 +175,22 @@ function cookieHeader(handle: WebServerHandle): string {
   return cookie;
 }
 
+
+
+function get(handle: WebServerHandle, pathname: string, init: RequestInit & { host?: string } = {}): Promise<Response> {
+  const { host, ...rest } = init;
+  const headers = new Headers(rest.headers);
+  if (host) headers.set('host', host);
+  const cookie = sessionCookies.get(handle);
+  if (cookie) headers.set('cookie', cookie);
+  return fetch(`http://127.0.0.1:${handle.port}${pathname}`, { ...rest, headers, redirect: rest.redirect ?? 'manual' });
+}
+
 /** `fetch` refuses to set Host, so host-checking tests speak HTTP directly. */
 function raw(
   handle: WebServerHandle,
   options: { method?: string; pathname: string; host?: string; headers?: Record<string, string>; body?: string },
-): Promise<{ status: number; body: string }> {
+): Promise<{ status: number; body: string; headers: http.IncomingHttpHeaders }> {
   return new Promise((resolve, reject) => {
     const req = http.request({
       host: '127.0.0.1',
@@ -189,21 +204,16 @@ function raw(
     }, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (chunk: Buffer) => chunks.push(chunk));
-      res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf-8') }));
+      res.on('end', () => resolve({
+        status: res.statusCode ?? 0,
+        body: Buffer.concat(chunks).toString('utf-8'),
+        headers: res.headers,
+      }));
     });
     req.on('error', reject);
     if (options.body) req.write(options.body);
     req.end();
   });
-}
-
-function get(handle: WebServerHandle, pathname: string, init: RequestInit & { host?: string } = {}): Promise<Response> {
-  const { host, ...rest } = init;
-  const headers = new Headers(rest.headers);
-  if (host) headers.set('host', host);
-  const cookie = sessionCookies.get(handle);
-  if (cookie) headers.set('cookie', cookie);
-  return fetch(`http://127.0.0.1:${handle.port}${pathname}`, { ...rest, headers, redirect: rest.redirect ?? 'manual' });
 }
 
 describe('security checks', () => {
@@ -1238,5 +1248,394 @@ describe('project registry behind the web UI', () => {
     expect(() => addProjectFromPath({ path: repoDir }, {
       home, run: fakeOrca([], list), git: () => `${repoDir}\n`,
     })).toThrow(/already registered/);
+  });
+});
+const PUBLIC_HOST = 'intec.example.com';
+
+function publicSet(...hosts: string[]): Set<string> {
+  return new Set(normalizePublicHosts(hosts));
+}
+
+/** Reads SSE chunks until the predicate matches or the budget runs out. */
+async function readUntil(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  predicate: (text: string) => boolean,
+  timeoutMs: number,
+): Promise<string> {
+  const decoder = new TextDecoder();
+  const deadline = Date.now() + timeoutMs;
+  let text = '';
+  while (Date.now() < deadline) {
+    const chunk = await Promise.race([
+      reader.read(),
+      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), Math.max(1, deadline - Date.now()))),
+    ]);
+    if (chunk === 'timeout') break;
+    if (chunk.done) break;
+    text += decoder.decode(chunk.value);
+    if (predicate(text)) break;
+  }
+  return text;
+}
+
+/** True when the server closed the stream before the budget ran out. */
+function endsWithin(reader: ReadableStreamDefaultReader<Uint8Array>, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), timeoutMs);
+    const pump = (): void => {
+      reader.read().then((chunk) => {
+        if (chunk.done) {
+          clearTimeout(timer);
+          resolve(true);
+          return;
+        }
+        pump();
+      }).catch(() => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    };
+    pump();
+  });
+}
+
+/** The built frontend is produced by Vite; the PWA files live in `public/` and are copied as is. */
+function seedPwaAssets(): void {
+  const source = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'web', 'public');
+  fs.cpSync(source, webRoot, { recursive: true });
+}
+
+describe('public host allowlist', () => {
+  it('canonicalizes both sides: bare host, :443, uppercase and one trailing dot', () => {
+    expect(canonicalPublicAuthority('INTEC.Example.com')).toBe(PUBLIC_HOST);
+    expect(canonicalPublicAuthority('intec.example.com.')).toBe(PUBLIC_HOST);
+    expect(canonicalPublicAuthority('intec.example.com.:443')).toBe(PUBLIC_HOST);
+    expect(canonicalPublicAuthority('intec.example.com:443')).toBe(PUBLIC_HOST);
+    expect(canonicalPublicAuthority('intec.example.com:8443')).toBe('intec.example.com:8443');
+    expect(canonicalPublicAuthority('intec.example.com.:8443')).toBe('intec.example.com:8443');
+    expect(canonicalPublicAuthority('intec.example.com:0')).toBeNull();
+    expect(canonicalPublicAuthority('intec.example.com:65536')).toBeNull();
+
+    const bare = publicSet(PUBLIC_HOST);
+    expect(publicHostAllowedIn(bare, PUBLIC_HOST)).toBe(true);
+    expect(publicHostAllowedIn(bare, `${PUBLIC_HOST}:443`)).toBe(true);
+    expect(publicHostAllowedIn(bare, `${PUBLIC_HOST}.`)).toBe(true);
+    expect(publicHostAllowedIn(bare, `${PUBLIC_HOST}:8443`)).toBe(false);
+    expect(publicHostAllowedIn(publicSet(`${PUBLIC_HOST}:8443`), `${PUBLIC_HOST}:8443`)).toBe(true);
+    expect(publicHostAllowedIn(publicSet(`${PUBLIC_HOST}:8443`), PUBLIC_HOST)).toBe(false);
+  });
+
+  it('keeps `:443` and the bare host as one entry and dedupes repeats in order', () => {
+    expect(normalizePublicHosts(['INTEC.example.com:443', 'intec.example.com', 'intec.example.com.:443']))
+      .toEqual([PUBLIC_HOST]);
+    expect(normalizePublicHosts(['b.example', 'a.example', 'b.example:443'])).toEqual(['b.example', 'a.example']);
+  });
+
+  it('does not accept any public host when the flag is absent', () => {
+    const local = allowedAuthorities({ host: DEFAULT_HOST, port: PORT, addresses: [] });
+    expect(hostAllowedFor(local, new Set(), PUBLIC_HOST)).toBe(false);
+    expect(hostAllowedFor(local, new Set(), `${PUBLIC_HOST}:443`)).toBe(false);
+    expect(hostAllowedFor(local, new Set(), `127.0.0.1:${PORT}`)).toBe(true);
+    // The loopback allowlist itself is unchanged.
+    expect(hostAllowedIn(local, `127.0.0.1:${PORT}`)).toBe(true);
+    expect(hostAllowedIn(local, PUBLIC_HOST)).toBe(false);
+  });
+
+  it('accepts an https Origin only for a public host and http only for a local one', () => {
+    const local = allowedAuthorities({ host: DEFAULT_HOST, port: PORT, addresses: [] });
+    const publicAllowed = publicSet(PUBLIC_HOST);
+    expect(originAllowedIn(local, `https://${PUBLIC_HOST}`, publicAllowed)).toBe(true);
+    expect(originAllowedIn(local, `https://${PUBLIC_HOST}:443`, publicAllowed)).toBe(true);
+    expect(originAllowedIn(local, `http://${PUBLIC_HOST}`, publicAllowed)).toBe(false);
+    expect(originAllowedIn(local, `http://127.0.0.1:${PORT}`, publicAllowed)).toBe(true);
+    expect(originAllowedIn(local, `https://127.0.0.1:${PORT}`, publicAllowed)).toBe(false);
+    expect(originAllowedIn(local, `https://${PUBLIC_HOST}/path`, publicAllowed)).toBe(false);
+    expect(originAllowedIn(local, `https://${PUBLIC_HOST}:8443`, publicAllowed)).toBe(false);
+    // The legacy two-argument call still refuses https entirely.
+    expect(originAllowedIn(local, `https://${PUBLIC_HOST}`)).toBe(false);
+    expect(originAllowedIn(local, `http://${PUBLIC_HOST}`)).toBe(false);
+  });
+
+  it('rejects every malformed value at the CLI edge with one readable line', () => {
+    const bad = [
+      '', '   ', 'https://intec.example.com', 'http://intec.example.com', 'intec.example.com/x',
+      'intec.example.com?x=1', 'intec.example.com#x', 'user@intec.example.com', '*.example.com',
+      'intec example.com', 'intec\texample.com', 'intec\nexample.com', '"intec.example.com"',
+      "intec.example.com'", 'intec.example.com\\x', 'intec.example.com$', 'intec.example.com%41',
+      'intec.example.com:0', 'intec.example.com:65536', 'intec.example.com:abc', 'intec.example.com:',
+      '[::1]:443', 'intec..example.com', '-intec.example.com', 'intec-.example.com', 'intec_example.com',
+      `${'a'.repeat(64)}.example.com`,
+    ];
+    for (const value of bad) {
+      const attempt = (): string[] => assertPublicHosts([value]);
+      expect(attempt, JSON.stringify(value)).toThrow(/không hợp lệ/);
+      try {
+        attempt();
+      } catch (e) {
+        // One line, names the offending value, and never uses an em-dash.
+        expect((e as Error).message).not.toContain('\n');
+        expect((e as Error).message).not.toContain('—');
+      }
+    }
+    expect(assertPublicHosts(['127.0.0.1:8443', 'intec.example.com.']))
+      .toEqual(['127.0.0.1:8443', PUBLIC_HOST]);
+  });
+
+  it('stops `intec web start` before a process or a state file exists', async () => {
+    const { web } = await import('../src/commands.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'intec-web-badhost-'));
+    try {
+      await expect(web(dir, { 'public-host': 'https://x.example' }, ['start'], { 'public-host': ['https://x.example'] }))
+        .rejects.toThrow(/không hợp lệ/);
+      expect(fs.existsSync(path.join(dir, '.local', 'state', 'intec', 'web.json'))).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('public host over HTTP', () => {
+  it('serves /login for the declared host, including :443 and a trailing dot', async () => {
+    const handle = await start({ publicHosts: [PUBLIC_HOST] });
+    for (const host of [PUBLIC_HOST, `${PUBLIC_HOST}:443`, `${PUBLIC_HOST}.`]) {
+      const res = await raw(handle, { pathname: '/login', host });
+      expect(res.status, host).toBe(200);
+      expect(res.body).toContain('/manifest.webmanifest');
+    }
+    expect((await raw(handle, { pathname: '/login', host: 'evil.example' })).status).toBe(403);
+    const foreignPost = await raw(handle, {
+      method: 'POST',
+      pathname: '/login',
+      host: 'evil.example',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ password: PASSWORD }).toString(),
+    });
+    expect(foreignPost.status).toBe(403);
+    expect(foreignPost.headers['set-cookie']).toBeUndefined();
+  });
+
+  it('matches a non-default port only when it was declared', async () => {
+    const handle = await start({ publicHosts: [`${PUBLIC_HOST}:8443`] });
+    expect((await raw(handle, { pathname: '/login', host: `${PUBLIC_HOST}:8443` })).status).toBe(200);
+    expect((await raw(handle, { pathname: '/login', host: PUBLIC_HOST })).status).toBe(403);
+  });
+
+  it('sets a Secure cookie on a public login and a plain one on loopback', async () => {
+    const handle = await start({ publicHosts: [PUBLIC_HOST] });
+    const ok = await raw(handle, {
+      method: 'POST',
+      pathname: '/login',
+      host: PUBLIC_HOST,
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ password: PASSWORD }).toString(),
+    });
+    expect(ok.status).toBe(303);
+    const cookie = String(ok.headers['set-cookie']);
+    expect(cookie).toMatch(/HttpOnly/);
+    expect(cookie).toMatch(/SameSite=Strict/);
+    expect(cookie).toMatch(/; Secure/);
+
+    const loopback = await fetch(`http://127.0.0.1:${handle.port}/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ password: PASSWORD }).toString(),
+      redirect: 'manual',
+    });
+    expect(loopback.status).toBe(303);
+    expect(String(loopback.headers.get('set-cookie'))).not.toContain('Secure');
+  });
+
+  it('rejects an http Origin on a public host and an https Origin on loopback', async () => {
+    const handle = await start({ publicHosts: [PUBLIC_HOST] });
+    const login = (host: string | undefined, origin: string) => raw(handle, {
+      method: 'POST',
+      pathname: '/login',
+      host,
+      headers: { origin, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ password: PASSWORD }).toString(),
+    });
+    expect((await login(PUBLIC_HOST, `http://${PUBLIC_HOST}`)).status).toBe(403);
+    expect((await login(PUBLIC_HOST, `https://${PUBLIC_HOST}`)).status).toBe(303);
+    expect((await login(undefined, `https://127.0.0.1:${handle.port}`)).status).toBe(403);
+    expect((await login(undefined, `http://127.0.0.1:${handle.port}`)).status).toBe(303);
+  });
+
+  it('keeps /healthz and the control endpoint loopback only', async () => {
+    const handle = await start({ publicHosts: [PUBLIC_HOST] });
+    expect((await raw(handle, { pathname: '/healthz', host: PUBLIC_HOST })).status).toBe(403);
+    for (const header of ['x-forwarded-for', 'cf-connecting-ip', 'forwarded']) {
+      const res = await raw(handle, { pathname: '/healthz', headers: { [header]: 'for=203.0.113.9' } });
+      expect(res.status, header).toBe(403);
+      expect(res.body).toBe('forbidden');
+      expect(res.body).not.toContain(String(process.pid));
+    }
+
+    const state = readWebState(home)!;
+    const viaPublic = await raw(handle, {
+      method: 'POST',
+      pathname: CONTROL_SHUTDOWN_PATH,
+      host: PUBLIC_HOST,
+      headers: { [CONTROL_HEADER]: state.controlKey },
+    });
+    expect(viaPublic.status).toBe(403);
+    const viaProxy = await raw(handle, {
+      method: 'POST',
+      pathname: CONTROL_SHUTDOWN_PATH,
+      headers: { [CONTROL_HEADER]: state.controlKey, 'x-forwarded-for': '203.0.113.9' },
+    });
+    expect(viaProxy.status).toBe(403);
+    // Both refusals left the process running and answering on loopback.
+    expect((await raw(handle, { pathname: '/healthz' })).status).toBe(200);
+  });
+});
+
+describe('live stream', () => {
+  it('closes an open stream as soon as the password changes', async () => {
+    const handle = await start({ sseHeartbeatMs: 25, pollMs: 60_000 });
+    const cookie = cookieHeader(handle);
+    const controller = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${handle.port}/api/events`, {
+      headers: { cookie },
+      signal: controller.signal,
+    });
+    expect(res.status).toBe(200);
+    const reader = res.body!.getReader();
+    await reader.read();
+
+    setPassword(home, 'a-brand-new-password');
+    const ended = await endsWithin(reader, 4000);
+    controller.abort();
+    expect(ended).toBe(true);
+    const after = await fetch(`http://127.0.0.1:${handle.port}/api/state`, { headers: { cookie } });
+    expect(after.status).toBe(401);
+  });
+
+  it('writes a keepalive comment so a tunnel does not cut the stream', async () => {
+    const handle = await start({ sseHeartbeatMs: 25, pollMs: 60_000 });
+    const controller = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${handle.port}/api/events`, {
+      headers: { cookie: cookieHeader(handle) },
+      signal: controller.signal,
+    });
+    const reader = res.body!.getReader();
+    const text = await readUntil(reader, (chunk) => chunk.includes(': keepalive'), 4000);
+    controller.abort();
+    expect(text).toContain(': keepalive');
+  });
+});
+
+describe('PWA assets and headers', () => {
+  it('serves the manifest with the whole install contract', async () => {
+    seedPwaAssets();
+    const handle = await start();
+    const res = await fetch(`http://127.0.0.1:${handle.port}/manifest.webmanifest`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('application/manifest+json; charset=utf-8');
+    expect(res.headers.get('cache-control')).toBe('no-cache');
+    const manifest = await res.json() as any;
+    expect(manifest).toMatchObject({
+      id: '/',
+      scope: '/',
+      start_url: '/',
+      display: 'standalone',
+      lang: 'vi',
+      name: 'intec web',
+      short_name: 'intec web',
+      background_color: '#101218',
+      theme_color: '#101218',
+    });
+    expect(typeof manifest.description).toBe('string');
+    expect(manifest.icons.map((icon: any) => `${icon.sizes}:${icon.purpose}`))
+      .toEqual(['192x192:any', '512x512:any', '512x512:maskable']);
+    for (const icon of manifest.icons) expect(icon.type).toBe('image/png');
+  });
+
+  it('serves the worker uncached with its scope header and the icons for a day', async () => {
+    seedPwaAssets();
+    const handle = await start();
+    const sw = await fetch(`http://127.0.0.1:${handle.port}/sw.js`);
+    expect(sw.status).toBe(200);
+    expect(sw.headers.get('content-type')).toContain('text/javascript');
+    expect(sw.headers.get('cache-control')).toBe('no-store');
+    expect(sw.headers.get('service-worker-allowed')).toBe('/');
+    expect(await sw.text()).toContain('intec-web-');
+
+    const offline = await fetch(`http://127.0.0.1:${handle.port}/offline.html`);
+    expect(offline.status).toBe(200);
+    expect(offline.headers.get('cache-control')).toBe('no-cache');
+    expect(await offline.text()).toContain('Thử kết nối lại');
+
+    for (const pathname of ['/icons/icon-192.png', '/icons/icon-512-maskable.png', '/apple-touch-icon.png', '/favicon.svg']) {
+      const res = await fetch(`http://127.0.0.1:${handle.port}${pathname}`);
+      expect(res.status, pathname).toBe(200);
+      expect(res.headers.get('cache-control')).toBe('public, max-age=86400');
+    }
+  });
+
+  it('never answers a missing file with the single page shell', async () => {
+    seedPwaAssets();
+    const handle = await start();
+    for (const pathname of ['/icons/missing.png', '/foo.png', '/manifest.webmanifest.bak']) {
+      const res = await get(handle, pathname);
+      expect(res.status, pathname).toBe(404);
+      expect(res.headers.get('content-type')).toContain('text/plain');
+      expect(await res.text()).not.toContain('<title>');
+    }
+    // A public path is a 404 even without a session, never a redirect or the shell.
+    const anonymous = await fetch(`http://127.0.0.1:${handle.port}/icons/missing.png`, { redirect: 'manual' });
+    expect(anonymous.status).toBe(404);
+    expect(await anonymous.text()).not.toContain('<title>');
+    // A page route without an extension is still the SPA once the session is valid.
+    const app = await get(handle, '/todos/42');
+    expect(app.status).toBe(200);
+    expect(await app.text()).toContain('dashboard');
+  });
+
+  it('adds CSP, framing, nosniff and noindex to the app shell', async () => {
+    seedPwaAssets();
+    const handle = await start();
+    const res = await get(handle, '/');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const csp = res.headers.get('content-security-policy') ?? '';
+    expect(csp).toContain("default-src 'self'");
+    expect(csp).toContain("script-src 'self'");
+    expect(csp).toContain("manifest-src 'self'");
+    expect(csp).toContain("worker-src 'self'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(res.headers.get('x-frame-options')).toBe('DENY');
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(res.headers.get('referrer-policy')).toBe('no-referrer');
+    expect(res.headers.get('x-robots-tag')).toBe('noindex');
+
+    const asset = await fetch(`http://127.0.0.1:${handle.port}/assets/app.js`);
+    expect(asset.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    expect(asset.headers.get('x-content-type-options')).toBe('nosniff');
+  });
+
+  it('gives /login its own CSP with the manifest and icons but no script', async () => {
+    const handle = await start();
+    const page = await fetch(`http://127.0.0.1:${handle.port}/login`);
+    expect(page.status).toBe(200);
+    const csp = page.headers.get('content-security-policy') ?? '';
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("manifest-src 'self'");
+    expect(csp).toContain("img-src 'self'");
+    expect(csp).not.toContain('script-src');
+    expect(page.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(page.headers.get('referrer-policy')).toBe('no-referrer');
+
+    const html = await page.text();
+    expect(html).toContain('viewport-fit=cover');
+    expect(html).toContain('apple-mobile-web-app-capable');
+    expect(html).toContain('mobile-web-app-capable');
+    expect(html).toContain('black-translucent');
+    expect(html).toContain('rel="manifest"');
+    expect(html).toContain('sizes="180x180"');
+    expect(html).toContain('theme-color');
+    expect(html).toContain('font-size:16px');
+    expect(html).toContain('safe-area-inset-top');
+    expect(html).toContain('intec web · Đăng nhập');
+    expect(html).not.toContain('—');
   });
 });

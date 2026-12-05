@@ -30,6 +30,7 @@ import {
   qaContainers, reapLine, suspectedOrphanStacks, verifyOutDir, type StackContainer,
 } from './verify.js';
 import { DEFAULT_HOST, DEFAULT_PORT, modeFromEnv, startWebServer, type Log, type WebServerHandle } from './dashboard/server.js';
+import { assertPublicHosts } from './dashboard/authority.js';
 import { loadAuth, promptNewPassword, setPassword, webConfigPath } from './dashboard/auth.js';
 import {
   START_TIMEOUT_MS, STOP_TIMEOUT_MS, clearWebState, daemonStatus, displayHost, fetchHealth, followLog,
@@ -1030,6 +1031,7 @@ commands:
 options:
   --port <n>        cổng (mặc định 4317; không tự đổi khi bận)
   --host <addr>     địa chỉ bind (mặc định 127.0.0.1; 0.0.0.0 để mở LAN)
+  --public-host <authority>  tên miền công khai đứng sau tunnel/proxy (v.d. intec.example.com; lặp lại được)
   --password-stdin  passwd: đọc mật khẩu từ stdin thay vì TTY
   --lines <n>       logs: số dòng cuối (mặc định 50)
   --follow          logs: theo dõi tiếp sau khi in
@@ -1050,6 +1052,30 @@ function webHost(flags: Record<string, string | boolean>): string {
   return raw === '' ? DEFAULT_HOST : raw;
 }
 
+/** Every `--public-host` value, in order and canonicalized; a bad one stops the command here. */
+function webPublicHosts(flags: Record<string, string | boolean>, repeated: Record<string, string[]>): string[] {
+  const raw = repeated['public-host']
+    ?? (typeof flags['public-host'] === 'string' ? [flags['public-host']] : []);
+  return assertPublicHosts(raw);
+}
+
+/** `restart` keeps the hosts it already had when the new call names none. */
+export function resolveRestartPublicHosts(requested: string[], previous: string[] | undefined): string[] {
+  return requested.length > 0 ? requested : previous ?? [];
+}
+
+/**
+ * The installed unit already carries the allowlist, so a flag that would change it has to go
+ * through `service install` instead of being silently dropped.
+ */
+export function refusePublicHostChange(command: string, installed: boolean, publicHosts: string[]): void {
+  if (!installed || publicHosts.length === 0) return;
+  const flags = publicHosts.map((host) => `--public-host ${host}`).join(' ');
+  throw new Error(
+    `service đã cài nên danh sách public host nằm trong file service: chạy \`intec web service install ${flags}\` để ghi danh sách mới, rồi \`intec web restart\` (không dùng ${command} --public-host)`,
+  );
+}
+
 function cliEntryPath(): string {
   return path.join(path.dirname(fileURLToPath(import.meta.url)), 'cli.js');
 }
@@ -1060,9 +1086,14 @@ function warnCleartext(host: string): void {
   console.warn(`cảnh báo: ${host} không phải loopback — dashboard chạy HTTP không mã hoá, người trong mạng có thể đọc traffic và trang đăng nhập. Chỉ dùng khi mạng tin cậy.`);
 }
 
-function printWebBanner(home: string, state: { port: number; host: string }, mode: string): void {
+function printWebBanner(
+  home: string,
+  state: { port: number; host: string; publicHosts?: string[] },
+  mode: string,
+): void {
   console.log(`intec web — ${home}`);
   console.log(`  listening on http://${displayHost(state.host)}:${state.port}/ (${mode})`);
+  for (const host of state.publicHosts ?? []) console.log(`  công khai: https://${host}/`);
   console.log('  mật khẩu: đã đặt (`intec web passwd` để đổi, thu hồi mọi phiên cũ)');
   warnCleartext(state.host);
 }
@@ -1078,7 +1109,7 @@ function wireStopSignals(server: WebServerHandle): void {
 }
 
 /** The foreground mode every launcher (terminal, detached child, service unit) ends up in. */
-async function webForeground(home: string, port: number, host: string): Promise<void> {
+async function webForeground(home: string, port: number, host: string, publicHosts: string[] = []): Promise<void> {
   if (!loadAuth(home)) {
     throw new Error('intec web cần mật khẩu kể cả trên loopback; chạy `intec web passwd` trước');
   }
@@ -1090,7 +1121,7 @@ async function webForeground(home: string, port: number, host: string): Promise<
   });
   try {
     const server = await startWebServer({
-      home, port, host, webRoot, mode: modeFromEnv(), log: (line) => console.log(line), todoRunner: {},
+      home, port, host, webRoot, mode: modeFromEnv(), log: (line) => console.log(line), todoRunner: {}, publicHosts,
     });
     printWebBanner(home, server.state, server.state.mode);
     if (serviceInstalled(home)) {
@@ -1105,9 +1136,9 @@ async function webForeground(home: string, port: number, host: string): Promise<
   }
 }
 
-function serviceContextFor(home: string, port: number, host: string) {
+function serviceContextFor(home: string, port: number, host: string, publicHosts: string[] = []) {
   // The service environment often lacks ~/.local/bin, so pin the Orca CLI when we can find it.
-  return serviceContext({ home, cli: cliEntryPath(), port, host, orca: resolveOrcaExecutable() });
+  return serviceContext({ home, cli: cliEntryPath(), port, host, publicHosts, orca: resolveOrcaExecutable() });
 }
 
 function printServicePlan(plan: ServicePlan, dryRun: boolean, removed = false): void {
@@ -1123,17 +1154,6 @@ function printServicePlan(plan: ServicePlan, dryRun: boolean, removed = false): 
 }
 
 /** Installed service becomes the only way to start or stop the server. */
-async function startViaService(home: string, port: number, host: string, log: Log): Promise<void> {
-  const plan = servicePlan(serviceContextFor(home, port, host));
-  runServiceCommand(plan.start[0]);
-  const waited = await waitForState(home, START_TIMEOUT_MS, port, host);
-  if (!waited.healthy) {
-    throw new Error(`service đã start nhưng /healthz chưa trả 200 sau ${START_TIMEOUT_MS}ms; xem \`intec web logs\`${plan.platform === 'linux' ? ' hoặc journalctl --user -u intec-web' : ''}`);
-  }
-  const where = waited.state ? `${displayHost(waited.state.host)}:${waited.state.port}` : `${displayHost(host)}:${port}`;
-  log(`intec web đã chạy qua ${plan.kind}: ${waited.state ? `pid ${waited.state.pid} — ` : ''}http://${where}/`);
-}
-
 interface ServiceWait {
   /** Set when the health reply came from the recorded pid. */
   state: WebState | null;
@@ -1159,13 +1179,29 @@ function stopViaService(home: string, port: number, host: string, log: Log): voi
   log(`đã gửi lệnh stop tới ${plan.kind}`);
 }
 
-async function webStart(home: string, port: number, host: string, log: Log): Promise<void> {
+async function webStart(
+  home: string,
+  port: number,
+  host: string,
+  log: Log,
+  publicHosts: string[] = [],
+): Promise<void> {
   if (serviceInstalled(home)) {
-    await startViaService(home, port, host, log);
+    refusePublicHostChange('intec web start', true, publicHosts);
+    const plan = servicePlan(serviceContextFor(home, port, host));
+    runServiceCommand(plan.start[0]);
+    const waited = await waitForState(home, START_TIMEOUT_MS, port, host);
+    if (!waited.healthy) {
+      throw new Error(`service đã start nhưng /healthz chưa trả 200 sau ${START_TIMEOUT_MS}ms; xem \`intec web logs\`${plan.platform === 'linux' ? ' hoặc journalctl --user -u intec-web' : ''}`);
+    }
+    const where = waited.state ? `${displayHost(waited.state.host)}:${waited.state.port}` : `${displayHost(host)}:${port}`;
+    log(`intec web đã chạy qua ${plan.kind}: ${waited.state ? `pid ${waited.state.pid} — ` : ''}http://${where}/`);
+    for (const authority of waited.state?.publicHosts ?? []) log(`  công khai: https://${authority}/`);
     return;
   }
-  const result = await startDetached({ home, port, host, log });
+  const result = await startDetached({ home, port, host, publicHosts, log });
   log(`intec web đã chạy nền: pid ${result.state.pid} — ${result.url}`);
+  for (const authority of result.state.publicHosts ?? []) log(`  công khai: https://${authority}/`);
   log(`  log: ${result.state.logPath}`);
   log('  dừng: intec web stop');
   warnCleartext(result.state.host);
@@ -1209,6 +1245,7 @@ async function webStatus(home: string, port: number, host: string): Promise<void
   }
   console.log(`intec web: ${daemon.detail}`);
   console.log(`  pid ${daemon.state.pid}, http://${displayHost(daemon.state.host)}:${daemon.state.port}/ (${daemon.state.mode})`);
+  for (const authority of daemon.state.publicHosts ?? []) console.log(`  công khai: https://${authority}/`);
   console.log(`  log: ${daemon.state.logPath}`);
 }
 
@@ -1233,9 +1270,15 @@ async function webPasswd(home: string, flags: Record<string, string | boolean>):
   console.log('mọi phiên đăng nhập cũ đã bị thu hồi; server đang chạy áp dụng ngay');
 }
 
-async function webService(home: string, flags: Record<string, string | boolean>, action: string | undefined): Promise<void> {
+async function webService(
+  home: string,
+  flags: Record<string, string | boolean>,
+  action: string | undefined,
+  repeated: Record<string, string[]> = {},
+): Promise<void> {
   const port = webPort(flags);
   const host = webHost(flags);
+  const publicHosts = webPublicHosts(flags, repeated);
   const dryRun = flags['dry-run'] === true;
   const log: Log = (line) => console.log(line);
   if (action === 'install') {
@@ -1243,7 +1286,7 @@ async function webService(home: string, flags: Record<string, string | boolean>,
     if (!dryRun && !loadAuth(home)) {
       throw new Error('chưa đặt mật khẩu; chạy `intec web passwd` trước khi cài service');
     }
-    const result = installService({ context: serviceContextFor(home, port, host), dryRun, log });
+    const result = installService({ context: serviceContextFor(home, port, host, publicHosts), dryRun, log });
     printServicePlan(result.plan, dryRun);
     if (!dryRun) {
       console.log(`đã ghi ${result.artifacts.map((artifact) => artifact.path).join(', ')}`);
@@ -1253,7 +1296,7 @@ async function webService(home: string, flags: Record<string, string | boolean>,
     return;
   }
   if (action === 'uninstall') {
-    const result = uninstallService({ context: serviceContextFor(home, port, host), dryRun, log });
+    const result = uninstallService({ context: serviceContextFor(home, port, host, publicHosts), dryRun, log });
     printServicePlan(result.plan, dryRun, true);
     if (!dryRun) {
       console.log(result.existed ? 'đã gỡ service và xoá file cấu hình' : 'service chưa được cài');
@@ -1261,9 +1304,10 @@ async function webService(home: string, flags: Record<string, string | boolean>,
     return;
   }
   if (action === 'status') {
-    const status = serviceStatus({ context: serviceContextFor(home, port, host) });
+    const status = serviceStatus({ context: serviceContextFor(home, port, host, publicHosts) });
     console.log(`${status.plan.kind} (${status.plan.label}): ${status.detail}`);
     console.log(status.installed ? `  file: ${status.plan.artifacts.map((artifact) => artifact.path).join(', ')}` : '  (chưa cài)');
+    for (const authority of publicHosts) console.log(`  công khai: https://${authority}/`);
     for (const line of status.plan.limitations) console.log(`  lưu ý: ${line}`);
     return;
   }
@@ -1274,15 +1318,21 @@ async function webService(home: string, flags: Record<string, string | boolean>,
  * `intec web` in the foreground, plus the per-machine lifecycle commands around it.
  * Every command works from any directory and only touches `--home`.
  */
-export async function web(home: string, flags: Record<string, string | boolean>, positional: string[] = []): Promise<void> {
+export async function web(
+  home: string,
+  flags: Record<string, string | boolean>,
+  positional: string[] = [],
+  repeated: Record<string, string[]> = {},
+): Promise<void> {
   const [sub, action] = positional;
   const log: Log = (line) => console.log(line);
+  const publicHosts = webPublicHosts(flags, repeated);
   switch (sub) {
     case undefined:
-      await webForeground(home, webPort(flags), webHost(flags));
+      await webForeground(home, webPort(flags), webHost(flags), publicHosts);
       return;
     case 'start':
-      await webStart(home, webPort(flags), webHost(flags), log);
+      await webStart(home, webPort(flags), webHost(flags), log, publicHosts);
       return;
     case 'stop':
       await webStop(home, webPort(flags), webHost(flags), log);
@@ -1290,10 +1340,14 @@ export async function web(home: string, flags: Record<string, string | boolean>,
     case 'status':
       await webStatus(home, webPort(flags), webHost(flags));
       return;
-    case 'restart':
+    case 'restart': {
+      refusePublicHostChange('intec web restart', serviceInstalled(home), publicHosts);
+      // Read before the stop clears the state file, so a flagless restart keeps the allowlist.
+      const previous = readWebState(home)?.publicHosts;
       await webStop(home, webPort(flags), webHost(flags), log);
-      await webStart(home, webPort(flags), webHost(flags), log);
+      await webStart(home, webPort(flags), webHost(flags), log, resolveRestartPublicHosts(publicHosts, previous));
       return;
+    }
     case 'logs':
       webLogs(home, flags);
       return;
@@ -1301,7 +1355,7 @@ export async function web(home: string, flags: Record<string, string | boolean>,
       await webPasswd(home, flags);
       return;
     case 'service':
-      await webService(home, flags, action);
+      await webService(home, flags, action, repeated);
       return;
     default:
       throw new Error(WEB_USAGE);
