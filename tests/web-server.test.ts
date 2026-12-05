@@ -7,10 +7,11 @@ import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import YAML from 'yaml';
 import {
-  allowedAuthorities, authorize, hostAllowed, hostAllowedFor, hostAllowedIn, loopbackAuthorities, originAllowed,
-  originAllowedIn, portOwner, safeJsonParse, startWebServer, DEFAULT_HOST, DEFAULT_PORT,
-  type WebServerHandle,
+  allowedAuthorities, attachStream, authorize, hostAllowed, hostAllowedFor, hostAllowedIn, loopbackAuthorities,
+  originAllowed, originAllowedIn, portOwner, safeJsonParse, startWebServer, DEFAULT_HOST, DEFAULT_PORT,
+  type StreamWiring, type WebServerHandle,
 } from '../src/dashboard/server.js';
+import { SseClient } from '../src/dashboard/sse.js';
 import {
   assertPublicHosts, canonicalPublicAuthority, normalizePublicHosts, publicHostAllowedIn,
 } from '../src/dashboard/authority.js';
@@ -1592,6 +1593,71 @@ describe('live stream', () => {
     expect(frame.todos).toEqual(state.todos);
     expect(new Date(frame.generatedAt).toISOString()).toBe(frame.generatedAt);
     await stream.close();
+  });
+});
+
+describe('stream wiring', () => {
+  /** A response whose `write` always reports a full buffer, like a socket nobody reads. */
+  function response(accepts: boolean): http.ServerResponse & { ended: boolean; chunks: string[] } {
+    const res = new EventEmitter() as unknown as http.ServerResponse & { ended: boolean; chunks: string[] };
+    res.chunks = [];
+    res.ended = false;
+    res.writeHead = (() => res) as unknown as http.ServerResponse['writeHead'];
+    res.write = ((chunk: string) => {
+      res.chunks.push(chunk);
+      return accepts;
+    }) as unknown as http.ServerResponse['write'];
+    res.end = (() => {
+      res.ended = true;
+      return res;
+    }) as unknown as http.ServerResponse['end'];
+    return res;
+  }
+
+  function wiring(res: http.ServerResponse, clients: Set<SseClient>, hooks: { stops: () => void; logs: string[] }): StreamWiring {
+    return {
+      req: new EventEmitter() as unknown as http.IncomingMessage,
+      res,
+      session: 'session-token',
+      clients,
+      startPolling: () => {},
+      stopPolling: () => hooks.stops(),
+      log: (line) => hooks.logs.push(line),
+      openingFrame: () => ({ key: '{}', text: 'data: {}\n\n' }),
+    };
+  }
+
+  it('drops a stuck client, forgets it and stops polling when nobody is left', () => {
+    const clients = new Set<SseClient>();
+    const logs: string[] = [];
+    let stops = 0;
+    const client = attachStream(wiring(response(false), clients, { stops: () => { stops += 1; }, logs }));
+    expect(clients.size).toBe(1);
+    expect(stops).toBe(0);
+
+    // Three broadcast ticks against a socket that always reports backpressure.
+    for (let tick = 1; tick <= 3; tick += 1) client.send(`data: ${tick}\n\n`);
+
+    expect(client.isClosed).toBe(true);
+    expect(clients.size).toBe(0);
+    expect(stops).toBe(1);
+    expect(logs).toEqual(['sse: ngắt client đọc chậm — bộ đệm SSE vượt ngưỡng']);
+  });
+
+  it('keeps polling while another client is still listening', () => {
+    const clients = new Set<SseClient>();
+    const logs: string[] = [];
+    let stops = 0;
+    const healthy = attachStream(wiring(response(true), clients, { stops: () => { stops += 1; }, logs }));
+    const stuck = attachStream(wiring(response(false), clients, { stops: () => { stops += 1; }, logs }));
+    expect(clients.size).toBe(2);
+
+    for (let tick = 1; tick <= 3; tick += 1) stuck.send(`data: ${tick}\n\n`);
+
+    expect(stuck.isClosed).toBe(true);
+    expect(clients.size).toBe(1);
+    expect(clients.has(healthy)).toBe(true);
+    expect(stops).toBe(0);
   });
 });
 

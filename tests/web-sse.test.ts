@@ -83,8 +83,28 @@ describe('SseClient backpressure', () => {
     expect(fake.drops).toEqual([]);
   });
 
-  it('drops a client that stays blocked for more than two coalesced frames', () => {
+  it('does not count a blocked stretch after a clean drain as a third coalesced frame', () => {
     const fake = fakeSink({ accepting: false });
+    const sse = client(fake);
+    sse.send('data: 1\n\n');
+    sse.send('data: 2\n\n');
+    fake.drain();
+    expect(fake.writes).toEqual(['data: 1\n\n', 'data: 2\n\n']);
+    expect(sse.isBlocked).toBe(false);
+
+    // The same amount of coalescing again: only the blocked stretch that just ended should count.
+    fake.setAccepting(false);
+    sse.send('data: 3\n\n');
+    expect(sse.isBlocked).toBe(true);
+    sse.send('data: 4\n\n');
+    sse.send('data: 5\n\n');
+    expect(sse.isClosed).toBe(false);
+    fake.drain();
+    expect(fake.writes).toEqual(['data: 1\n\n', 'data: 2\n\n', 'data: 3\n\n', 'data: 5\n\n']);
+    expect(fake.drops).toEqual([]);
+  });
+
+  it('drops a client that stays blocked for more than two coalesced frames', () => {    const fake = fakeSink({ accepting: false });
     const sse = client(fake);
     for (let tick = 1; tick <= 100; tick += 1) sse.send(`data: tick-${tick}\n\n`);
     // One write handed to the socket, then the client was cut off instead of queueing 100 frames.

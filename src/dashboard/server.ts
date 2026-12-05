@@ -53,6 +53,60 @@ export { describePortInUse, portOwner };
 
 export type Log = (line: string) => void;
 
+export interface StreamWiring {
+  req: http.IncomingMessage;
+  res: http.ServerResponse;
+  /** Session token the stream was opened with; re-checked before every broadcast. */
+  session: string;
+  clients: Set<SseClient>;
+  startPolling: () => void;
+  stopPolling: () => void;
+  log: Log;
+  /** Text of the frame a fresh stream opens with, plus the change key it represents. */
+  openingFrame: () => { key: string; text: string };
+  /** Called once the opening frame was written; lets the caller record it as delivered. */
+  onOpened?: (key: string, client: SseClient) => void;
+}
+
+/**
+ * The `/api/events` wiring: register a client, send its opening frame, and make the drop hook the
+ * one place that removes the client and stops the timers when nobody is left. Exported so this
+ * release path — the one that frees the memory of a stuck socket — can be tested without a socket.
+ */
+export function attachStream(wiring: StreamWiring): SseClient {
+  const { req, res, clients, log } = wiring;
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store',
+    connection: 'keep-alive',
+  });
+  res.write('retry: 2000\n\n');
+  let client: SseClient | null = null;
+  client = new SseClient(responseSink(res), {
+    session: wiring.session,
+    onDrop: (reason) => {
+      // A quiet drop would look like a browser bug; say why the stream ended.
+      if (reason === 'slow') log('sse: ngắt client đọc chậm — bộ đệm SSE vượt ngưỡng');
+      if (client) clients.delete(client);
+      if (clients.size === 0) wiring.stopPolling();
+    },
+  });
+  const opened = client;
+  clients.add(opened);
+  wiring.startPolling();
+  // A write error is the socket dying, not a reason to crash the process.
+  res.on('error', () => opened.close('error'));
+  try {
+    const frame = wiring.openingFrame();
+    opened.send(frame.text);
+    wiring.onOpened?.(frame.key, opened);
+  } catch (e) {
+    log(`snapshot failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  req.on('close', () => opened.close('closed'));
+  return opened;
+}
+
 function withPort(address: string, port: number): string {
   const clean = address.replace(/^\[|\]$/g, '').replace(/%.*$/, '');
   return clean.includes(':') ? `[${clean}]:${port}` : `${clean}:${port}`;
@@ -846,38 +900,25 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
 
   /** The stream route: one session-bound client, the initial frame, and cleanup on close. */
   function openEventsStream(req: http.IncomingMessage, res: http.ServerResponse): void {
-    res.writeHead(200, {
-      'content-type': 'text/event-stream; charset=utf-8',
-      'cache-control': 'no-store',
-      connection: 'keep-alive',
-    });
-    res.write('retry: 2000\n\n');
-    let client: SseClient | null = null;
-    client = new SseClient(responseSink(res), {
+    attachStream({
+      req,
+      res,
       session: parseCookies(req.headers.cookie)[SESSION_COOKIE] ?? '',
-      onDrop: (reason) => {
-        // A quiet drop would look like a browser bug; say why the stream ended.
-        if (reason === 'slow') log('sse: ngắt client đọc chậm — bộ đệm SSE vượt ngưỡng');
-        if (client) clients.delete(client);
-        if (clients.size === 0) stopPolling();
+      clients,
+      startPolling,
+      stopPolling,
+      log,
+      openingFrame: () => {
+        const frame = snapshotFrame(snapshot());
+        return { key: frame.key, text: `data: ${frame.payload}\n\n` };
       },
-    });
-    const opened = client;
-    clients.add(opened);
-    startPolling();
-    // A write error is the socket dying, not a reason to crash the process.
-    res.on('error', () => opened.close('error'));
-    try {
-      const frame = snapshotFrame(snapshot());
-      opened.send(`data: ${frame.payload}\n\n`);
       // With nobody else listening this frame is the point every client has been told about, so
       // the first tick can stay quiet instead of resending the same snapshot. With other clients
       // open, the key must not move: they may still be owed a change this frame already carries.
-      if (clients.size === 1) lastSerialized = frame.key;
-    } catch (e) {
-      log(`snapshot failed: ${e instanceof Error ? e.message : String(e)}`);
-    }
-    req.on('close', () => opened.close('closed'));
+      onOpened: (key) => {
+        if (clients.size === 1) lastSerialized = key;
+      },
+    });
   }
 
   async function handlePostTodos(id: number, action: string, res: http.ServerResponse): Promise<void> {
