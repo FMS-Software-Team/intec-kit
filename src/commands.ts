@@ -39,7 +39,7 @@ import {
 } from './dashboard/daemon.js';
 import {
   installService, runServiceCommand, serviceContext, serviceInstalled, servicePlan, serviceStatus,
-  uninstallService, type ServicePlan,
+  uninstallService, type CommandRunner, type ServicePlan,
 } from './dashboard/service.js';
 import { acquireFileLock } from './flock.js';
 import { loadModels } from './dashboard/models.js';
@@ -1173,9 +1173,9 @@ async function waitForState(home: string, timeoutMs: number, port: number, host:
   }
 }
 
-function stopViaService(home: string, port: number, host: string, log: Log): void {
+function stopViaService(home: string, port: number, host: string, log: Log, runService?: CommandRunner): void {
   const plan = servicePlan(serviceContextFor(home, port, host));
-  for (const command of plan.stop) runServiceCommand(command);
+  for (const command of plan.stop) runServiceCommand(command, runService);
   log(`đã gửi lệnh stop tới ${plan.kind}`);
 }
 
@@ -1185,11 +1185,13 @@ async function webStart(
   host: string,
   log: Log,
   publicHosts: string[] = [],
+  runService?: CommandRunner,
 ): Promise<void> {
   if (serviceInstalled(home)) {
-    refusePublicHostChange('intec web start', true, publicHosts);
+    // The installed unit already carries the authority list; `web()` refuses a CLI flag before
+    // this point, so a restart never stops the service and then refuses to start it again.
     const plan = servicePlan(serviceContextFor(home, port, host));
-    runServiceCommand(plan.start[0]);
+    runServiceCommand(plan.start[0], runService);
     const waited = await waitForState(home, START_TIMEOUT_MS, port, host);
     if (!waited.healthy) {
       throw new Error(`service đã start nhưng /healthz chưa trả 200 sau ${START_TIMEOUT_MS}ms; xem \`intec web logs\`${plan.platform === 'linux' ? ' hoặc journalctl --user -u intec-web' : ''}`);
@@ -1207,9 +1209,15 @@ async function webStart(
   warnCleartext(result.state.host);
 }
 
-async function webStop(home: string, port: number, host: string, log: Log): Promise<void> {
+async function webStop(
+  home: string,
+  port: number,
+  host: string,
+  log: Log,
+  runService?: CommandRunner,
+): Promise<void> {
   if (serviceInstalled(home)) {
-    stopViaService(home, port, host, log);
+    stopViaService(home, port, host, log, runService);
     const state = readWebState(home);
     if (state) {
       const stopped = await waitForStopped(state, STOP_TIMEOUT_MS);
@@ -1314,6 +1322,11 @@ async function webService(
   throw new Error(WEB_USAGE);
 }
 
+/** Test seam: a test can watch the service manager calls without touching the machine. */
+export interface WebRunOptions {
+  runService?: CommandRunner;
+}
+
 /**
  * `intec web` in the foreground, plus the per-machine lifecycle commands around it.
  * Every command works from any directory and only touches `--home`.
@@ -1323,29 +1336,34 @@ export async function web(
   flags: Record<string, string | boolean>,
   positional: string[] = [],
   repeated: Record<string, string[]> = {},
+  runOptions: WebRunOptions = {},
 ): Promise<void> {
   const [sub, action] = positional;
   const log: Log = (line) => console.log(line);
   const publicHosts = webPublicHosts(flags, repeated);
+  const installed = serviceInstalled(home);
   switch (sub) {
     case undefined:
       await webForeground(home, webPort(flags), webHost(flags), publicHosts);
       return;
     case 'start':
-      await webStart(home, webPort(flags), webHost(flags), log, publicHosts);
+      refusePublicHostChange('intec web start', installed, publicHosts);
+      await webStart(home, webPort(flags), webHost(flags), log, publicHosts, runOptions.runService);
       return;
     case 'stop':
-      await webStop(home, webPort(flags), webHost(flags), log);
+      await webStop(home, webPort(flags), webHost(flags), log, runOptions.runService);
       return;
     case 'status':
       await webStatus(home, webPort(flags), webHost(flags));
       return;
     case 'restart': {
-      refusePublicHostChange('intec web restart', serviceInstalled(home), publicHosts);
-      // Read before the stop clears the state file, so a flagless restart keeps the allowlist.
-      const previous = readWebState(home)?.publicHosts;
-      await webStop(home, webPort(flags), webHost(flags), log);
-      await webStart(home, webPort(flags), webHost(flags), log, resolveRestartPublicHosts(publicHosts, previous));
+      // Refuse before stopping anything: a rejected flag must never leave the service down.
+      refusePublicHostChange('intec web restart', installed, publicHosts);
+      // An installed unit already carries its authorities; only a detached restart has to read
+      // them back from the state file, and it must do so before the stop clears that file.
+      const previous = installed ? [] : readWebState(home)?.publicHosts;
+      await webStop(home, webPort(flags), webHost(flags), log, runOptions.runService);
+      await webStart(home, webPort(flags), webHost(flags), log, resolveRestartPublicHosts(publicHosts, previous), runOptions.runService);
       return;
     }
     case 'logs':
