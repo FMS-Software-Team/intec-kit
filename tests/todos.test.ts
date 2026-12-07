@@ -17,7 +17,8 @@ import {
   findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE, failReview,
   updateQueueSettings, waitForTodos, SEND_GRACE_MS, parseMailBlocks, buildReviewPrompt, resolveReview, resolveTurnTimeoutSeconds, reviewTodo, todoShowLines,
   startReviewAttempt, reviewChildArgs,
-  REVIEW_HISTORY_BUDGET,
+  reviewLivenessProbe,
+  REVIEW_HISTORY_BUDGET, REVIEW_HARD_CAP_MS,
   type AgentRow, type ReviewConfig, type TodoDefaults, type TodoItem, type TodoMail, type TodoQueue,
 } from '../src/todos.js';
 import { todo as todoCommand } from '../src/commands.js';
@@ -1878,6 +1879,24 @@ describe('review config', () => {
     expect(reloaded.review?.messages).toEqual(queue.items[0].review?.messages);
   });
 
+  it('keeps the optional lastSeenAt mark and never requires it', () => {
+    seed([baseItem(1)]);
+    // A queue written before the mark existed still loads; nothing is invented for it.
+    expect(loadTodos(home).items[0].review).toBeUndefined();
+    const queue = loadTodos(home);
+    queue.items[0].review = {
+      state: 'running', round: 1, attempt: 2, messages: [],
+      lastSeenAt: '2026-12-07T10:00:05.000Z',
+    };
+    saveTodos(home, queue);
+    expect(loadTodos(home).items[0].review?.lastSeenAt).toBe('2026-12-07T10:00:05.000Z');
+    const written = YAML.parse(fs.readFileSync(todosPath(home), 'utf-8')) as {
+      items: { review: { state: string; lastSeenAt: string } }[];
+    };
+    expect(written.items[0].review.state).toBe('running');
+    expect(written.items[0].review.lastSeenAt).toBe('2026-12-07T10:00:05.000Z');
+  });
+
   it('loads a queue written before review existed and adds no empty review field', () => {
     fs.mkdirSync(path.dirname(todosPath(home)), { recursive: true });
     fs.writeFileSync(todosPath(home), YAML.stringify({
@@ -3593,6 +3612,23 @@ describe('review display', () => {
     }
   });
 
+  it('shows the last activity mark next to the review log', () => {
+    const item = baseItem(1, {
+      state: 'done',
+      review: {
+        state: 'running',
+        round: 1,
+        attempt: 2,
+        messages: [],
+        logPath: '/tmp/review-1-2.log',
+        lastSeenAt: '2026-12-07T10:00:05.000Z',
+      },
+    });
+    const lines = todoShowLines(item).join('\n');
+    expect(lines).toContain('log /tmp/review-1-2.log');
+    expect(lines).toContain('seen 10:00:05');
+  });
+
   it('shows a blocked review with its reason', () => {
     const item = withReview();
     item.review = { ...item.review!, state: 'blocked', error: 'review did not agree within 2 round(s)' };
@@ -4049,14 +4085,19 @@ describe('review progress, protocol reminders and resume context', () => {
     expect(item.review?.error).toContain('503');
   });
 
-  it('blocks at once on a failure a retry cannot fix', () => {
-    const fake = piFake({ afterLaunch: (self) => self.reviewerError('ENOENT: no such file or directory, open src/x.ts') });
+  it('reminds a failure a retry cannot fix, then blocks with the real error', () => {
+    const message = 'ENOENT: no such file or directory, open src/x.ts';
+    const fake = piFake();
     seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
-    expect(() => reviewWithClock(fake)).toThrow(/ENOENT/);
-    expect(fake.sleepMs).toEqual([]);
+    expect(() => reviewWithClock(fake, {
+      onSleep: (_n, state) => state.reviewerError(message),
+    })).toThrow(/ENOENT/);
+    // A failure a retry cannot fix is never waited out; it earns the protocol reminder instead.
+    expect(fake.sleepMs.filter((ms) => ms !== 10)).toEqual([]);
     const item = loadTodos(home).items[0];
     expect(item.review?.state).toBe('blocked');
     expect(item.review?.error).toContain('ENOENT: no such file or directory');
+    expect(item.review?.error).toContain('stopReason "error"');
   });
 
   it('renews the wait while the reviewer keeps writing message entries', () => {
@@ -4284,16 +4325,57 @@ describe('review progress, protocol reminders and resume context', () => {
     expect(item.review?.state).toBe('agreed');
   });
 
-  it('blocks at once on an abnormal stopReason, without reminding', () => {
+  it('reminds an abnormal stopReason twice, then blocks with the stop reason', () => {
     for (const reason of ['aborted', 'error', 'length']) {
       const fake = piFake();
       seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
       expect(() => reviewWithClock(fake, {
-        onSleep: (n, state) => { if (n === 1) state.reviewer('bỏ dở', reason); },
+        onSleep: (_n, state) => state.reviewerError(`guard chặn node_modules (${reason})`, reason),
       })).toThrow(new RegExp(`stopReason "${reason}"`));
-      expect(fake.reminderSends()).toEqual([]);
-      expect(loadTodos(home).items[0].review?.state).toBe('blocked');
+      const reminders = fake.sends.filter((send) => send.text.includes('kết thúc bất thường'));
+      expect(reminders).toHaveLength(2);
+      expect(reminders.every((send) => send.terminal === 'term-rev')).toBe(true);
+      // The reminder carries the live nonce and names the paths the pi guard refuses.
+      expect(reminders[0].text).toContain(fake.nonce());
+      expect(reminders[0].text).toContain('node_modules');
+      expect(reminders[0].text).toContain('<intec-mail nonce="<nonce>"');
+      const item = loadTodos(home).items[0];
+      expect(item.review?.state).toBe('blocked');
+      expect(item.review?.error).toContain(`stopReason "${reason}"`);
+      expect(item.review?.error).toContain('guard chặn node_modules');
     }
+  });
+
+  it('tells the reviewer which paths to stay out of before it starts', () => {
+    const prompt = buildReviewPrompt(
+      baseItem(1, { state: 'done', worktreePath: '/w/job-1' }),
+      { enabled: true, rounds: 2, agent: 'pi', model: 'litellm/m', effort: null },
+    );
+    expect(prompt).toContain('Chỉ đọc trong repo: src/, tests/, plans/ và docs/');
+    for (const dir of ['node_modules', 'dist', 'build', '.next', 'coverage']) expect(prompt).toContain(dir);
+    expect(prompt).toContain('git show');
+  });
+
+  it('attaches to a reviewer that is still open instead of launching a second one', () => {
+    const fake = piFake({
+      storedReviewer: true,
+      onSend: (terminal, text) => {
+        if (terminal === 'term-main' && text.includes('[review kết luận]')) fake.worker(answer());
+      },
+    });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      review: {
+        state: 'running', round: 1, attempt: 1, messages: [], reviewerTerminal: 'term-rev',
+        startedAt: '2026-12-07T09:00:00.000Z', logPath: reviewLogPath(home, 1, 1),
+      },
+    })]);
+    const item = reviewWithClock(fake, { onSleep: (n, state) => { if (n === 1) state.reviewer(verdict(true)); } });
+    // The record was still `running`, so its conversation is continued, never duplicated.
+    expect(fake.launches).toEqual([]);
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.attempt).toBe(2);
+    expect(item.review?.logPath).toBe(reviewLogPath(home, 1, 2));
   });
 
   it('resets the reminder counter for a new round', () => {
@@ -4569,6 +4651,196 @@ describe('review slots and stale claims', () => {
     );
     expect(blocked).toEqual([1]);
     expect(queue.items[0].review?.state).toBe('blocked');
+  });
+
+  /** A record whose lock the parent lost: exactly the shape that used to be blocked on sight. */
+  const orphanReview = (now: number): TodoItem['review'] => ({
+    state: 'running',
+    round: 1,
+    attempt: 2,
+    messages: [],
+    reviewerTerminal: 'term-rev',
+    startedAt: new Date(now - 60_000).toISOString(),
+  });
+  /** A probe with scripted answers, so no pass needs a real Orca or a real pi file. */
+  const probeOf = (terminals: string[] | null, activityAt: number | null) =>
+    (): { terminals: string[] | null; activityAt: number | null } => ({ terminals, activityAt });
+
+  it('keeps a running review with no pid while its reviewer terminal and transcript are alive', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    seed([baseItem(1, { state: 'done', worktreePath: wt(1), review: orphanReview(now) })], 2, defaults(1));
+    const queue = loadTodos(home);
+    // No lock file: the parent lost it, which used to be enough to block a live reviewer.
+    const blocked = reconcileReviewChildren(
+      queue, now, (line) => logs.push(line), () => false, home, probeOf(['term-main', 'term-rev'], now - 5_000),
+    );
+    expect(blocked).toEqual([]);
+    expect(queue.items[0].review?.state).toBe('running');
+    expect(queue.items[0].review?.lastSeenAt).toBe(new Date(now - 5_000).toISOString());
+    expect(queue.items[0].review?.error).toBeUndefined();
+  });
+
+  it('blocks the same record once the reviewer terminal is closed, freeing its slot', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    seed([
+      baseItem(1, { state: 'done', worktreePath: wt(1), review: orphanReview(now) }),
+      baseItem(2, { state: 'done', worktreePath: wt(2), branch: 'feat/job-2' }),
+    ], 2, defaults(1));
+    const queue = loadTodos(home);
+    const blocked = reconcileReviewChildren(
+      queue, now, (line) => logs.push(line), () => false, home, probeOf(['term-main'], now - 5_000),
+    );
+    expect(blocked).toEqual([1]);
+    expect(queue.items[0].review?.state).toBe('blocked');
+    expect(queue.items[0].review?.error).toContain('terminal reviewer đã đóng');
+    // The mark of a live claim is gone with it, so the next `todo show` cannot print a stale one.
+    expect(queue.items[0].review?.lastSeenAt).toBeUndefined();
+    // The freed slot goes to the todo that is really waiting for one.
+    expect(reviewsToStart(queue)).toEqual([2]);
+  });
+
+  it('takes the newest reviewer transcript, not the file an earlier attempt left behind', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    const dir = path.join(home, '.pi', 'agent', 'sessions', piSessionDirName(wt(1)));
+    fs.mkdirSync(dir, { recursive: true });
+    // Attempt 1's file is what `reviewChannel` still names: two attempts old, and quite stale.
+    const first = path.join(dir, 'attempt-1.jsonl');
+    const second = path.join(dir, 'attempt-2.jsonl');
+    fs.writeFileSync(first, `${JSON.stringify({
+      type: 'message',
+      message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'attempt 1 trả lời' }] },
+    })}\n`);
+    fs.writeFileSync(second, `${JSON.stringify({
+      type: 'message',
+      message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text: 'attempt 2 đang chạy' }] },
+    })}\n`);
+    fs.utimesSync(first, new Date(now - 2_000_000), new Date(now - 2_000_000));
+    fs.utimesSync(second, new Date(now - 5_000), new Date(now - 5_000));
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: wt(1),
+      review: { ...orphanReview(now), attempt: 2 },
+      reviewChannel: { via: 'jsonl', source: first },
+    })], 2, defaults(2));
+    const terminals: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term-rev', connected: true, writable: true }] } });
+      }
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+    const queue = loadTodos(home);
+    const blocked = reconcileReviewChildren(
+      queue, now, (line) => logs.push(line), () => false, home,
+      reviewLivenessProbe(home, 'orca-ide', terminals),
+    );
+    expect(blocked).toEqual([]);
+    expect(queue.items[0].review?.state).toBe('running');
+    expect(queue.items[0].review?.lastSeenAt).toBe(new Date(now - 5_000).toISOString());
+  });
+
+  it('blocks a running review whose transcript went quiet past its idle window', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    seed([baseItem(1, { state: 'done', worktreePath: wt(1), review: orphanReview(now) })], 2, defaults(2));
+    const queue = loadTodos(home);
+    const blocked = reconcileReviewChildren(
+      queue, now, (line) => logs.push(line), () => false, home,
+      // The queue allows 1800s per turn, so silence is judged on that window, never on 600s.
+      // 1900s is past it.
+      probeOf(['term-main', 'term-rev'], now - 1_900_000),
+    );
+    expect(blocked).toEqual([1]);
+    expect(queue.items[0].review?.error).toContain('transcript reviewer im lặng');
+  });
+
+  it('blocks a running review with no pid past the absolute ceiling, whatever it looks like', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: wt(1),
+      review: {
+        ...orphanReview(now),
+        startedAt: new Date(now - REVIEW_HARD_CAP_MS - 60_000).toISOString(),
+      },
+    })], 2, defaults(2));
+    const queue = loadTodos(home);
+    const blocked = reconcileReviewChildren(
+      queue, now, (line) => logs.push(line), () => false, home,
+      probeOf(['term-main', 'term-rev'], now - 5_000),
+    );
+    expect(blocked).toEqual([1]);
+    expect(queue.items[0].review?.error).toContain('đã quá trần 7200s');
+  });
+
+  it('reads the activity of the reviewer transcript through the default probe', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    seed([baseItem(1, { state: 'done', worktreePath: wt(1), review: orphanReview(now) })], 2, defaults(2));
+    const dir = path.join(home, '.pi', 'agent', 'sessions', piSessionDirName(wt(1)));
+    fs.mkdirSync(dir, { recursive: true });
+    const transcript = path.join(dir, 'term-rev.jsonl');
+    fs.writeFileSync(transcript, `${JSON.stringify({
+      type: 'message',
+      message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text: 'đang đọc diff' }] },
+    })}\n`);
+    fs.utimesSync(transcript, new Date(now - 5_000), new Date(now - 5_000));
+    const terminals: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term-rev', connected: true, writable: true }] } });
+      }
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+    const queue = loadTodos(home);
+    const blocked = reconcileReviewChildren(
+      queue, now, (line) => logs.push(line), () => false, home,
+      reviewLivenessProbe(home, 'orca-ide', terminals),
+    );
+    expect(blocked).toEqual([]);
+    expect(queue.items[0].review?.lastSeenAt).toBe(new Date(now - 5_000).toISOString());
+  });
+
+  it('writes the log path of the attempt it claims, not the first attempt', () => {
+    const noTerminals: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'repo' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }] } });
+      }
+      if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+      if (args[0] === 'terminal' && args[1] === 'list') return JSON.stringify({ ok: true, result: { terminals: [] } });
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: wt(1),
+      review: {
+        state: 'blocked', round: 2, attempt: 1, messages: [],
+        logPath: reviewLogPath(home, 1, 1), error: 'attempt 1 blocked',
+      },
+    })], 2, defaults(2));
+    expect(() => reviewTodo(home, 1, {
+      run: noTerminals, cmd: 'orca-ide', log: (line) => logs.push(line),
+    })).toThrow(/review blocked/);
+    const review = loadTodos(home).items[0].review;
+    expect(review?.attempt).toBe(2);
+    expect(review?.logPath).toBe(reviewLogPath(home, 1, 2));
+    expect(review?.logPath).not.toBe(reviewLogPath(home, 1, 1));
+  });
+
+  it('quotes the log of the current attempt when it blocks a lost review', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    const first = reviewLogPath(home, 1, 1);
+    const second = reviewLogPath(home, 1, 2);
+    fs.mkdirSync(path.dirname(second), { recursive: true });
+    fs.writeFileSync(first, 'attempt 1: child killed\n');
+    fs.writeFileSync(second, 'attempt 2: guard chặn node_modules\n');
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: wt(1),
+      review: { ...legacyReview(), attempt: 2, logPath: second, startedAt: new Date(now - 60_000).toISOString() },
+    })], 2, defaults(2));
+    const queue = loadTodos(home);
+    const blocked = reconcileReviewChildren(queue, now, (line) => logs.push(line), () => false, home);
+    expect(blocked).toEqual([1]);
+    const error = queue.items[0].review?.error ?? '';
+    expect(error).toContain('attempt 2: guard chặn node_modules');
+    expect(error).not.toContain('attempt 1');
   });
 });
 

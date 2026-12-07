@@ -8,7 +8,7 @@ import { expandHome } from './paths.js';
 import { acquireFileLock } from './flock.js';
 import { clearRun, patchReviewerRun, resetWorkerRun, writeReviewerRun } from './dashboard/runs.js';
 import {
-  piTurnAfter, readPiSessionMail, upstreamFailure,
+  piSessionDir, piSessionFiles, piTurnAfter, readPiSessionMail, upstreamFailure,
   type PiSessionMessage,
 } from './pi-session.js';
 import {
@@ -116,6 +116,11 @@ export interface TodoReview {
   pid?: number;
   /** When this attempt was claimed (or started by hand). */
   startedAt?: string;
+  /**
+   * Last time a pass saw the reviewer working (its terminal alive and its transcript still moving).
+   * A `running` record with no pid is kept alive by this mark instead of being blocked on sight.
+   */
+  lastSeenAt?: string;
   /** stdout/stderr of the detached child, so a crash explains itself. */
   logPath?: string;
 }
@@ -651,6 +656,7 @@ function parseReview(raw: unknown, where: string): TodoReview {
   ])];
   const pid = o.pid === undefined ? undefined : optionalCount(o.pid, `${where}.pid`);
   const startedAt = optionalString(o.startedAt);
+  const lastSeenAt = optionalString(o.lastSeenAt);
   const logPath = optionalString(o.logPath);
   return {
     state,
@@ -664,6 +670,7 @@ function parseReview(raw: unknown, where: string): TodoReview {
     ...(reviewerTerminals.length ? { reviewerTerminals } : {}),
     ...(pid === undefined ? {} : { pid }),
     ...(startedAt ? { startedAt } : {}),
+    ...(lastSeenAt ? { lastSeenAt } : {}),
     ...(logPath ? { logPath } : {}),
   };
 }
@@ -917,6 +924,7 @@ function serializeReview(review: TodoReview): Record<string, unknown> {
     ...(review.reviewerTerminals?.length ? { reviewerTerminals: review.reviewerTerminals } : {}),
     ...(review.pid === undefined ? {} : { pid: review.pid }),
     ...(review.startedAt ? { startedAt: review.startedAt } : {}),
+    ...(review.lastSeenAt ? { lastSeenAt: review.lastSeenAt } : {}),
     ...(review.logPath ? { logPath: review.logPath } : {}),
   };
 }
@@ -2276,9 +2284,100 @@ function reviewLockAlive(home: string, id: number, alive: (pid: number) => boole
 }
 
 /**
- * Why a claimed review can no longer finish, or null while it still has a live child. A `running`
- * record without a pid has no child to wait for: its review lock is the only proof of life, and a
- * manual `intec todo review` holds that lock for the whole run.
+ * Why a claimed review can no longer finish, and the activity mark a live one just proved. A
+ * `running` record without a pid has no child to wait for, so its review lock, its reviewer
+ * terminal and its transcript are what decide; the lock alone was too weak a proof.
+ */
+interface ReviewLoss {
+  reason: string | null;
+  /** When the reviewer was last seen working; only set while the review stays alive. */
+  lastSeenAt?: string;
+}
+
+/** What a probe of the machine can say about a `running` record that carries no pid. */
+export interface ReviewLiveness {
+  /** Live terminal handles in the todo's worktree; null when the list could not be read. */
+  terminals: string[] | null;
+  /** Newest write in the reviewer's transcript, in epoch ms; null when no transcript is known. */
+  activityAt: number | null;
+}
+
+/** A probe of one todo's worktree, injected so a pass stays testable without a real Orca. */
+export type ReviewLivenessProbe = (item: TodoItem) => ReviewLiveness;
+
+const REVIEW_LOST_NO_PROOF = 'review đang chạy nhưng không còn tiến trình giữ lock review'
+  + ' (bản ghi cũ hoặc child dừng trước khi ghi pid)';
+
+/** A terminal list is best effort: a failing Orca says nothing about the reviewer's life. */
+function quietTerminals(item: TodoItem, cmd: string, run: OrcaRun): string[] | null {
+  try {
+    return liveTerminals(item, cmd, run)
+      .map((row) => (typeof row.handle === 'string' ? row.handle : ''))
+      .filter(Boolean);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The newest write among the transcripts that could be the reviewer's: the file the last accepted
+ * reply came from, and the newest session of the worktree. Both are needed — a new attempt opens a
+ * new session before it has mailed once, while `reviewChannel` still names the previous attempt's
+ * file, and reading only that one would call a working reviewer silent.
+ */
+function reviewerActivityAt(home: string, item: TodoItem): number | null {
+  const known = item.reviewChannel?.via === 'jsonl' ? item.reviewChannel.source : null;
+  const dir = piSessionDir(home, item.worktreePath);
+  const candidates = [known, dir ? piSessionFiles(dir)[0] ?? null : null];
+  let activityAt: number | null = null;
+  for (const file of candidates) {
+    if (!file) continue;
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile()) continue;
+      if (activityAt === null || stat.mtimeMs > activityAt) activityAt = stat.mtimeMs;
+    } catch {
+      // A vanished file proves nothing; the other candidate may still answer.
+    }
+  }
+  return activityAt;
+}
+
+/** The default probe: Orca's live terminals plus the reviewer's transcript, both read-only. */
+export function reviewLivenessProbe(home: string, cmd: string, run: OrcaRun): ReviewLivenessProbe {
+  return (item) => ({ terminals: quietTerminals(item, cmd, run), activityAt: reviewerActivityAt(home, item) });
+}
+
+function reviewerLiveness(
+  item: TodoItem,
+  handles: readonly string[],
+  probe: ReviewLivenessProbe,
+  now: number,
+  silenceMs: number,
+): ReviewLoss {
+  const { terminals, activityAt } = probe(item);
+  const silentFor = activityAt === null ? null : now - activityAt;
+  if (silentFor !== null && silentFor > silenceMs) {
+    return {
+      reason: `transcript reviewer im lặng ${Math.round(silentFor / 1000)}s (quá ${Math.round(silenceMs / 1000)}s)`,
+    };
+  }
+  const live = handles.length === 0 || terminals === null
+    ? null
+    : handles.some((handle) => terminals.includes(handle));
+  if (live === false) {
+    const detail = activityAt === null ? ' và không có transcript hoạt động' : '';
+    return { reason: `terminal reviewer đã đóng (${handles.join(', ')})${detail}` };
+  }
+  // Nothing names a reviewer terminal and no transcript moved: there is no proof of life left.
+  if (live === null && activityAt === null) return { reason: REVIEW_LOST_NO_PROOF };
+  return { reason: null, lastSeenAt: new Date(activityAt ?? now).toISOString() };
+}
+
+/**
+ * Why a claimed review can no longer finish, with the activity mark a live one just proved. A
+ * `running` record without a pid has no child to wait for: its review lock, its reviewer terminal
+ * and its transcript are the proof of life, and a manual `intec todo review` holds that lock.
  */
 function reviewLossReason(
   home: string,
@@ -2286,28 +2385,42 @@ function reviewLossReason(
   review: TodoReview,
   now: number,
   alive: (pid: number) => boolean,
-): string | null {
+  options: { probe?: ReviewLivenessProbe; silenceMs: number; hardCapMs: number },
+): ReviewLoss {
   if (typeof review.pid === 'number') {
-    return alive(review.pid) ? null : `tiến trình review (pid ${review.pid}) đã dừng trước khi kết luận`;
+    return { reason: alive(review.pid) ? null : `tiến trình review (pid ${review.pid}) đã dừng trước khi kết luận` };
   }
   if (review.state === 'queued') {
     const startedAt = Date.parse(review.startedAt ?? '');
-    return !Number.isFinite(startedAt) || now - startedAt > REVIEW_QUEUED_TIMEOUT_MS
-      ? 'review đã xếp hàng nhưng không có tiến trình nào nhận'
-      : null;
+    return {
+      reason: !Number.isFinite(startedAt) || now - startedAt > REVIEW_QUEUED_TIMEOUT_MS
+        ? 'review đã xếp hàng nhưng không có tiến trình nào nhận'
+        : null,
+    };
   }
   // A record left by an older version (or a child that died before writing its pid) would hold a
   // review slot forever, so a lock nobody holds settles it as blocked.
-  if (item.state !== 'done') return null;
-  return reviewLockAlive(home, item.id, alive)
-    ? null
-    : 'review đang chạy nhưng không còn tiến trình giữ lock review (bản ghi cũ hoặc child dừng trước khi ghi pid)';
+  if (item.state !== 'done') return { reason: null };
+  if (reviewLockAlive(home, item.id, alive)) return { reason: null };
+  // The absolute ceiling: whatever the reviewer looks like, a claim this old must free its slot.
+  const startedAt = Date.parse(review.startedAt ?? '');
+  if (Number.isFinite(startedAt) && now - startedAt > options.hardCapMs) {
+    return {
+      reason: `review đang chạy không pid đã quá trần ${Math.round(options.hardCapMs / 1000)}s`
+        + ` kể từ ${review.startedAt}`,
+    };
+  }
+  // Without a probe nothing new can be checked, so the older verdict stays instead of a guess.
+  if (!options.probe) return { reason: REVIEW_LOST_NO_PROOF };
+  return reviewerLiveness(item, reviewerHandles(item), options.probe, now, options.silenceMs);
 }
 
 /**
  * A claimed review whose child died would stay `queued` forever, so every pass checks the pid:
  * a dead child, a queued claim that never got one, or a `running` record with no live lock ends at
- * `blocked` with its log tail, which frees its review slot for the next todo.
+ * `blocked` with its log tail, which frees its review slot for the next todo. A `running` record
+ * whose lock is gone is only blocked once nothing else proves the reviewer alive: `probe` is what
+ * turns a missing lock from a verdict into one clue among several.
  */
 export function reconcileReviewChildren(
   queue: TodoQueue,
@@ -2315,6 +2428,7 @@ export function reconcileReviewChildren(
   log: (line: string) => void,
   alive: (pid: number) => boolean = pidAlive,
   home: string = os.homedir(),
+  probe?: ReviewLivenessProbe,
 ): number[] {
   const blocked: number[] = [];
   for (const item of queue.items) {
@@ -2328,12 +2442,22 @@ export function reconcileReviewChildren(
       if (previous) log(`todo #${item.id}: review ${previous} → idle (todo đã ${item.state})`);
       continue;
     }
-    const reason = reviewLossReason(home, item, review, now, alive);
+    // Silence is judged on the turn's own idle window, never on a shorter one: a review allowed
+    // 1800s per turn must not be declared dead after 600s of one long build.
+    const timeoutMs = resolveReviewTimeoutMs(item, queue);
+    const loss = reviewLossReason(home, item, review, now, alive, {
+      probe,
+      silenceMs: Math.max(REVIEW_TURN_TIMEOUT_MS, timeoutMs),
+      hardCapMs: reviewHardCapMs(timeoutMs),
+    });
+    if (loss.lastSeenAt && loss.lastSeenAt !== review.lastSeenAt) review.lastSeenAt = loss.lastSeenAt;
+    const reason = loss.reason;
     if (!reason) continue;
     const tail = reviewLogTail(review.logPath);
     review.state = 'blocked';
     review.error = shorten(tail ? `${reason} — log: ${tail}` : reason, REVIEW_ERROR_MAX);
     delete review.pid;
+    delete review.lastSeenAt;
     blocked.push(item.id);
     log(`todo #${item.id}: review blocked — ${review.error}`);
   }
@@ -2405,7 +2529,11 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
       report, now, finish,
     );
     // A child that died leaves a `queued`/`running` claim behind; settle it before notifications.
-    const lost = reconcileReviewChildren(queue, now, log, options.pidAlive ?? pidAlive, home);
+    // A `running` record with no pid is judged on its reviewer too, so a live one keeps its slot.
+    const lost = reconcileReviewChildren(
+      queue, now, log, options.pidAlive ?? pidAlive, home,
+      reviewLivenessProbe(home, options.cmd ?? orcaCommand(), options.run ?? execOrca),
+    );
     for (const id of lost) if (!report.blocked.includes(id)) report.blocked.push(id);
     // A review that cannot start is blocked now, so its one report leaves in this same pass.
     const unstartable = blockUnstartableReviews(home, queue, now, log);
@@ -3479,6 +3607,10 @@ const REVIEW_ONLY_NOTE = [
   'Bạn là reviewer thứ hai trong CÙNG worktree với worker. Chế độ chỉ đọc:',
   '- KHÔNG sửa, tạo hay xoá file; KHÔNG commit, push, đổi branch, không cài dependency.',
   '- Được đọc code, đọc git log/diff, chạy build/test chỉ đọc nếu cần.',
+  '- Chỉ đọc trong repo: src/, tests/, plans/ và docs/; KHÔNG ls/cat/grep trong node_modules, dist,',
+  '  build, .next hay coverage — guard của pi chặn những đường dẫn đó và làm hỏng cả lượt.',
+  '- Cần API của một dependency thì dùng git diff / git show, hoặc đọc file trong src/,',
+  '  không mở node_modules.',
   '- Không hỏi lại người: nếu thiếu thông tin, ghi vào findings.',
 ].join('\n');
 
@@ -3900,6 +4032,25 @@ function protocolReminder(nonce: string): string {
   ].join('\n');
 }
 
+/**
+ * The reminder typed into a terminal whose pi turn ended abnormally (a guard hook refusing a path,
+ * a cancelled turn, a length cut). It names the live nonce and sends the reviewer past the guarded
+ * paths, while the block shape stays a placeholder so an echo is never parsed as an answer.
+ */
+function abnormalStopReminder(nonce: string, reason: string, errorMessage: string | null): string {
+  const detail = errorMessage ? `: ${shorten(errorMessage, 200)}` : '';
+  return [
+    `[intec] Lượt vừa rồi kết thúc bất thường (stopReason "${reason}"${detail}). Đây là lời nhắc làm tiếp, không phải kết luận.`,
+    `Nonce hợp lệ của lượt này là ${nonce}.`,
+    'Nếu guard của pi chặn một đường dẫn, bỏ qua đường dẫn đó: chỉ đọc src/, tests/, plans/, docs/;',
+    'không ls/cat/grep trong node_modules, dist, build, .next, coverage.',
+    'Cần API của dependency thì dùng git diff / git show, hoặc đọc file trong src/.',
+    'Trả lời lại ngay bằng đúng MỘT khối, thay <nonce> bằng nonce trên:',
+    `<intec-mail nonce="<nonce>" kind="findings|verdict|fix|answer">tóm tắt</intec-mail>`,
+    'verdict phải bắt đầu bằng pass hoặc fail. Không thêm khối thứ hai.',
+  ].join('\n');
+}
+
 /** Blocks not consumed by an earlier poll; a terminal read is a screen, so it has none. */
 function freshBlocks(target: ReviewTarget, read: MailRead, blocks: ParsedMail[]): ParsedMail[] {
   if (read.via === 'terminal') return blocks;
@@ -3920,8 +4071,10 @@ function freshBlocks(target: ReviewTarget, read: MailRead, blocks: ParsedMail[])
 /**
  * Polls one agent until it prints a mail block. The wait is an idle timeout: only activity of this
  * party renews it, up to the turn's hard cap. A `pi` turn that ends with `stopReason: "stop"` and
- * no mail block is reminded of the protocol twice; an abnormal stop blocks at once, so a wrong turn
- * never costs the whole idle window.
+ * no mail block is reminded of the protocol; an abnormal stop that names no retryable upstream
+ * failure is reminded once more before it blocks, so a guard hook or a cancelled turn never costs
+ * the whole review. Only a retryable provider failure waits on its own schedule, and its budget is
+ * separate from the reminders.
  */
 function awaitReviewMail(
   item: TodoItem,
@@ -4027,21 +4180,41 @@ function awaitReviewMail(
         const reason = turnState.stopReason;
         if (reason === 'aborted' || reason === 'error' || reason === 'length') {
           const failure = upstreamFailure(turnState.errorMessage);
+          const detail = turnState.errorMessage ? `: ${shorten(turnState.errorMessage, REVIEW_ERROR_MAX)}` : '';
+          const stopError = (suffix: string): Error => new Error(
+            `${who} of todo #${item.id} ended its turn with stopReason "${reason}" before answering${detail}`
+            + ` (nonce ${turn.nonce}, round ${round}${suffix})`,
+          );
           // A provider hiccup (502/429/socket reset) is not a wrong answer: wait it out, up to the
           // cap, so a review does not end at the first transient failure of one upstream.
-          if (failure?.retryable && upstreamRetries < REVIEW_UPSTREAM_RETRIES) {
-            upstreamRetries += 1;
-            // The wait belongs to the provider, not to the turn's own idle budget: extend the idle
-            // deadline so the retry is not read as an idle party, and keep the hard cap as it is.
-            turn.sleep(upstreamRetryDelayMs(failure.retryAfterSeconds, upstreamRetries));
-            idleDeadline = turn.now() + idleMs;
+          if (failure?.retryable) {
+            if (upstreamRetries < REVIEW_UPSTREAM_RETRIES) {
+              upstreamRetries += 1;
+              // The wait belongs to the provider, not to the turn's own idle budget: extend the idle
+              // deadline so the retry is not read as an idle party, and keep the hard cap as it is.
+              turn.sleep(upstreamRetryDelayMs(failure.retryAfterSeconds, upstreamRetries));
+              idleDeadline = turn.now() + idleMs;
+              continue;
+            }
+            throw stopError('');
+          }
+          // A guard hook, a cancelled turn or a length cut is not a wrong answer: remind it how to
+          // continue, on the same budget the missing-mail reminder uses, and only block after that.
+          if (reminders < REVIEW_PROTOCOL_REMINDERS && target.terminal) {
+            reminders += 1;
+            try {
+              typeInto(
+                item, target.terminal, abnormalStopReminder(turn.nonce, reason, turnState.errorMessage),
+                cmd, run, 'the restart reminder',
+              );
+            } catch {
+              throw new Error(`${who} of todo #${item.id} closed its terminal before answering (nonce ${turn.nonce}, round ${round})`);
+            }
+            idleDeadline = Math.min(turn.now() + idleMs, hardDeadline);
+            turn.sleep(turn.pollMs);
             continue;
           }
-          const detail = turnState.errorMessage ? `: ${shorten(turnState.errorMessage, REVIEW_ERROR_MAX)}` : '';
-          throw new Error(
-            `${who} of todo #${item.id} ended its turn with stopReason "${reason}" before answering${detail}`
-            + ` (nonce ${turn.nonce}, round ${round})`,
-          );
+          throw stopError(`, after ${reminders} reminder(s)`);
         }
         if (reason === 'stop' && !mailAfterPrompt(turnState.text, turn.nonce)) {
           // The file can be a poll behind the screen: read once more before deciding.
@@ -4149,6 +4322,8 @@ export interface ReviewPatch {
   reviewerSessionId?: string | null;
   pid?: number | null;
   startedAt?: string | null;
+  /** Empty string clears the last activity mark, like `error`. */
+  lastSeenAt?: string | null;
   logPath?: string;
 }
 
@@ -4212,6 +4387,10 @@ function applyReviewPatch(home: string, id: number, patch: ReviewPatch): TodoRev
     if (patch.startedAt === null) delete review.startedAt;
     else review.startedAt = patch.startedAt;
   }
+  if (patch.lastSeenAt !== undefined) {
+    if (patch.lastSeenAt === null) delete review.lastSeenAt;
+    else review.lastSeenAt = patch.lastSeenAt;
+  }
   if (patch.logPath) review.logPath = patch.logPath;
   item.review = review;
   saveTodos(home, queue);
@@ -4267,7 +4446,8 @@ function appendReviewMail(
 export function failReview(home: string, id: number, raw: unknown, log: (line: string) => void, attempt?: number): never {
   const message = shorten(errorText(raw), REVIEW_ERROR_MAX);
   try {
-    patchReviewRetry(home, id, { state: 'blocked', error: message, attempt }, log);
+    // A conclusion is not a live claim: the activity mark of the pass that saw it must go.
+    patchReviewRetry(home, id, { state: 'blocked', error: message, attempt, lastSeenAt: null }, log);
   } catch (e) {
     // The retry window ran out and another command still holds the queue. Say that on its own
     // line; the error below is still the failure that ended the review, never the lock.
@@ -4365,6 +4545,10 @@ function claimReviewAttempt(
     review.attempt = attempt;
     review.round = 0;
     review.startedAt = new Date(now).toISOString();
+    // Every attempt writes its own log, so a blocked attempt never quotes the first one's tail.
+    review.logPath = reviewLogPath(home, id, attempt);
+    // The previous attempt's activity says nothing about this one.
+    delete review.lastSeenAt;
     // A new attempt is running by definition, even when the previous attempt ended blocked/agreed.
     review.state = 'running';
     delete review.error;
@@ -4671,7 +4855,7 @@ function runReview(
       }
       if (answered) {
         // The conclusion is the only record of how this attempt ended, so a busy queue waits.
-        patchReviewRetry(home, item.id, { state: 'agreed', round, error: null, attempt }, log);
+        patchReviewRetry(home, item.id, { state: 'agreed', round, error: null, attempt, lastSeenAt: null }, log);
         return requireTodo(loadTodos(home), item.id);
       }
       continue;
@@ -4738,7 +4922,10 @@ export function todoShowLines(
   const who = ` · reviewer ${resolved.agent}${resolved.model ? `/${resolved.model}` : ''}`;
   const attempt = `attempt ${review.attempt}`;
   lines.push(`     └─ review  ${reviewStateLabel(review.state)}  (${attempt}, ${review.round} lượt${who})`);
-  if (review.logPath) lines.push(`        log ${review.logPath}${review.pid === undefined ? '' : `  ·  pid ${review.pid}`}`);
+  if (review.logPath) {
+    const seen = review.lastSeenAt ? `  ·  seen ${review.lastSeenAt.slice(11, 19)}` : '';
+    lines.push(`        log ${review.logPath}${review.pid === undefined ? '' : `  ·  pid ${review.pid}`}${seen}`);
+  }
   const timeout = resolveTurnTimeoutSeconds(item, queue);
   const channel = reviewReadChannel(item);
   if (channel) {
