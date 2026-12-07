@@ -3320,6 +3320,7 @@ export interface WaitResult {
 /**
  * Blocks until every id is done/approved, any id ends failed/cancelled/blocked, an agent
  * stops for a person (unless `ignoreInput`), or the timeout passes. It never dispatches: a `ready` todo still waits for `intec web` or `intec todo run`.
+ * A request still waiting for a slot is not done work yet, so it keeps the wait open.
  * An Orca error during a check is logged and the wait goes on.
  */
 export async function waitForTodos(home: string, ids: number[], options: WaitOptions = {}): Promise<WaitResult> {
@@ -3350,7 +3351,7 @@ export async function waitForTodos(home: string, ids: number[], options: WaitOpt
     if (!options.ignoreInput && items.some((i) => i.state === 'running' && i.needsInput)) {
       return { outcome: 'needs-input', items };
     }
-    if (items.every((i) => WAIT_SUCCESS_STATES.includes(i.state))) return { outcome: 'done', items };
+    if (items.every((i) => WAIT_SUCCESS_STATES.includes(i.state) && !i.pendingSend)) return { outcome: 'done', items };
     if (deadline !== null && now() >= deadline) return { outcome: 'timeout', items };
     await sleep(deadline === null ? interval : Math.min(interval, Math.max(0, deadline - now())));
   }
@@ -3653,15 +3654,18 @@ export function sendTodo(home: string, id: number, request: string, options: Sen
     const item = requireTodo(queue, id);
     assertSendable(item);
 
+    // One request may wait per todo, whether or not a slot is free right now: a waiting text must
+    // never be replaced silently by the next one that happens to arrive when a slot opened.
+    const waiting = item.pendingSend;
+    if (waiting && !options.replace) {
+      throw new Error(`todo #${id}: đã có request chờ slot từ ${waiting.at} (${shorten(waiting.text, 80)});`
+        + ` gửi lại với --replace để thay nó, hoặc chờ lượt todo run kế tiếp`);
+    }
+
     // Running an item again costs a slot like any other dispatch, so it passes the same gate.
     const capacity = capacityContext(home, options, log);
     const admission = admissionFor(capacity, queue, item);
     if (!admission.ok) {
-      const waiting = item.pendingSend;
-      if (waiting && !options.replace) {
-        throw new Error(`todo #${id}: đã có request chờ slot từ ${waiting.at} (${shorten(waiting.text, 80)});`
-          + ` gửi lại với --replace để thay nó, hoặc chờ lượt todo run kế tiếp`);
-      }
       // The text the caller just typed is kept on the todo; the item itself does not change state,
       // so the next pass can hand it over exactly like a fresh `send`.
       item.pendingSend = { at: new Date(now).toISOString(), text, via: 'launch', reason: admission.detail };
