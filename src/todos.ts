@@ -445,6 +445,11 @@ export interface ResolvedReview {
 /**
  * Review enablement and rounds stay on the queue (`--review` / `defaults.review`); the model side
  * reads `projects.yaml` first, then the queue defaults, then whatever the worker resolved.
+ *
+ * `defaults.review.enabled: false` is a master switch: turning review off for the queue turns it off
+ * for every todo, including one that still carries `reviewConfig.enabled: true` from before, because
+ * a person who switched it off expects nothing to be reviewed afterwards. A per-item `false` still
+ * wins over a queue `true`, so one todo can stay unreviewed while the queue reviews the rest.
  */
 export function resolveReview(
   item: TodoItem,
@@ -455,7 +460,7 @@ export function resolveReview(
   const shared = queue.defaults?.review ?? {};
   const effective = resolveReviewer(registry, item, queue);
   return {
-    enabled: own.enabled ?? shared.enabled ?? false,
+    enabled: shared.enabled === false ? false : own.enabled ?? shared.enabled ?? false,
     rounds: own.rounds ?? shared.rounds ?? REVIEW_DEFAULT_ROUNDS,
     agent: effective.agent,
     model: effective.model,
@@ -2392,17 +2397,26 @@ function reviewLogTail(logPath: string | undefined): string {
 }
 
 /**
+ * The pid named by a review lock file, or null when there is none to read. The lock file exists for
+ * the whole run, so it is the only proof that a `running` record with no pid still has a child.
+ */
+function reviewLockHolder(home: string, id: number): number | null {
+  try {
+    const pid = Number(fs.readFileSync(reviewLockPath(home, id), 'utf-8').trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Whether a live `intec todo review` still holds this todo's review lock. The lock file names the
  * holder pid and exists for the whole run, so it is the only proof that a `running` record with no
  * pid still has a child behind it.
  */
 function reviewLockAlive(home: string, id: number, alive: (pid: number) => boolean): boolean {
-  try {
-    const pid = Number(fs.readFileSync(reviewLockPath(home, id), 'utf-8').trim());
-    return Number.isInteger(pid) && pid > 0 && alive(pid);
-  } catch {
-    return false;
-  }
+  const pid = reviewLockHolder(home, id);
+  return pid !== null && alive(pid);
 }
 
 /**
@@ -2586,6 +2600,91 @@ export function reconcileReviewChildren(
   return blocked;
 }
 
+/** How a pass stops a review child, injectable so a test never signals a real process. */
+export interface ReviewChildControl {
+  /** Whether a pid still runs this todo's review child. */
+  matches?: (id: number, pid: number) => boolean;
+  /** Stops one review child. */
+  kill?: (pid: number) => void;
+}
+
+/**
+ * Pids are reused, so a recorded pid alone must not prove that a stranger's process is the review
+ * child about to be stopped: on Linux `/proc/<pid>/cmdline` has to name `todo review <id>`. A
+ * platform without `/proc` (macOS) has no such proof to read, so its recorded pid is trusted.
+ */
+function defaultReviewChildMatches(id: number, pid: number): boolean {
+  try {
+    const parts = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf-8').split('\0').filter(Boolean);
+    if (parts.length === 0) return false;
+    const index = parts.indexOf('review');
+    if (index <= 0) return false;
+    // `<node> …/cli.js todo review <id> …`
+    return parts[index - 1] === 'todo'
+      && parts[index + 1] === String(id)
+      && parts.some((part) => part.endsWith('cli.js'));
+  } catch {
+    return process.platform !== 'linux';
+  }
+}
+
+/**
+ * Stops the child of one review and clears its lock, so turning review off leaves nothing running
+ * that could still report an `agreed`/`blocked` line afterwards.
+ */
+function stopReviewChild(
+  home: string,
+  id: number,
+  review: TodoReview,
+  log: (line: string) => void,
+  control: ReviewChildControl = {},
+): void {
+  const matches = control.matches ?? defaultReviewChildMatches;
+  const kill = control.kill ?? ((pid: number) => process.kill(pid, 'SIGTERM'));
+  const candidates = new Set<number>();
+  if (typeof review.pid === 'number' && review.pid > 0) candidates.add(review.pid);
+  const holder = reviewLockHolder(home, id);
+  if (holder !== null) candidates.add(holder);
+  for (const pid of candidates) {
+    if (pid === process.pid) continue;
+    if (!matches(id, pid)) continue;
+    try {
+      kill(pid);
+      log(`todo #${id}: đã dừng review child pid ${pid} (review đã tắt)`);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== 'ESRCH') log(`todo #${id}: không dừng được review child pid ${pid}: ${errorText(e)}`);
+    }
+    if (reviewLockHolder(home, id) === pid) fs.rmSync(reviewLockPath(home, id), { force: true });
+  }
+}
+
+/**
+ * `defaults.review.enabled: false` means "stop reviewing". A review already queued or running for a
+ * `done` todo is closed here, inside the pass lock, so the todo reports `done` instead of waiting for
+ * a verdict nobody will produce, and the leftover attempt stops holding a review slot. The children
+ * are stopped first, so nothing can conclude the review after it was settled.
+ */
+export function settleDisabledReviews(
+  home: string,
+  queue: TodoQueue,
+  log: (line: string) => void,
+  control: ReviewChildControl = {},
+): number[] {
+  const settled: number[] = [];
+  for (const item of queue.items) {
+    const review = item.review;
+    if (!review || (review.state !== 'queued' && review.state !== 'running')) continue;
+    if (reviewEnabled(item, queue)) continue;
+    stopReviewChild(home, item.id, review, log, control);
+    const previous = settleOpenReview(item);
+    if (!previous) continue;
+    settled.push(item.id);
+    log(`todo #${item.id}: review ${previous} → idle (review đã tắt ở defaults.review.enabled)`);
+  }
+  return settled;
+}
+
 /**
  * A `done` todo with review enabled must end in `agreed` or `blocked`. When the review cannot even
  * start (no worktree, no model), it is marked `blocked` here — inside the pass lock, before
@@ -2657,6 +2756,9 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
       reviewLivenessProbe(home, options.cmd ?? orcaCommand(), options.run ?? execOrca),
     );
     for (const id of lost) if (!report.blocked.includes(id)) report.blocked.push(id);
+    // `defaults.review.enabled: false` is a master switch: a review left queued or running is closed
+    // before notifications, so its `done` news can leave and its review slot is freed.
+    settleDisabledReviews(home, queue, log);
     // A review that cannot start is blocked now, so its one report leaves in this same pass.
     const unstartable = blockUnstartableReviews(home, queue, now, log);
     for (const id of unstartable) if (!report.blocked.includes(id)) report.blocked.push(id);
@@ -2942,7 +3044,8 @@ function eventKey(item: TodoItem, kind: NotifyKind, question: string | null): st
 
 /** Review enablement stays on the queue, so notifications read the same source as the dispatcher. */
 function reviewEnabled(item: TodoItem, queue: Pick<TodoQueue, 'defaults'>): boolean {
-  return item.reviewConfig?.enabled ?? queue.defaults?.review?.enabled ?? false;
+  // One source of truth with the dispatcher: the queue master switch also silences `done` news.
+  return resolveReview(item, queue).enabled;
 }
 
 function doneLine(item: TodoItem): string {
@@ -4522,6 +4625,8 @@ function applyReviewPatch(home: string, id: number, patch: ReviewPatch): TodoRev
   // (`blocked` → `agreed` after a manual re-run) is a real conclusion, not a downgrade.
   const downgrade = sameAttempt && isTerminalReview(review) && patch.state === 'running';
   if (patch.state && !downgrade) review.state = patch.state;
+  // A concluded attempt has no live child left, so its pid would only name a stranger's process later.
+  if (patch.state === 'agreed' || patch.state === 'blocked') delete review.pid;
   if (patch.round !== undefined) review.round = patch.round;
   if (patch.attempt !== undefined) review.attempt = patch.attempt;
   if (patch.error !== undefined) {
@@ -4684,8 +4789,12 @@ function claimReviewAttempt(
   id: number,
   requested: number | undefined,
   now: number,
+  log?: (line: string) => void,
 ): { item: TodoItem; attempt: number; reuse: boolean } | null {
-  return withLock(home, () => {
+  // A spawned child can arrive while the queue pass that started it still holds the lock; waiting a
+  // moment keeps that race from killing a review the queue had just queued (an empty log, a child
+  // that never claimed its attempt, and a `blocked` line nobody asked for).
+  return withLockRetry(home, () => {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id);
     const previous = item.review;
@@ -4712,7 +4821,9 @@ function claimReviewAttempt(
     // A new attempt is running by definition, even when the previous attempt ended blocked/agreed.
     review.state = 'running';
     delete review.error;
-    delete review.pid;
+    // The process that owns the attempt names itself, so a `running` record always has a pid to
+    // reap: the spawner writes one too, but this overwrites it with the process actually running.
+    review.pid = process.pid;
     item.review = review;
     // A new attempt gets a fresh notify budget, so a gave-up event can report its new ending.
     item.notifyGaveUp = undefined;
@@ -4721,7 +4832,7 @@ function claimReviewAttempt(
     item.notifyError = undefined;
     saveTodos(home, queue);
     return { item, attempt, reuse };
-  });
+  }, log);
 }
 
 /** Marks the attempt `idle` when a person already approved or cancelled the todo. */
@@ -4800,11 +4911,14 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
     // The queue is read on every start, so an edited ceiling applies to the next review run.
     turn.timeoutMs = resolveReviewTimeoutMs(item, queue, options.reviewTimeoutMs);
     turn.hardCapMs = reviewHardCapMs(turn.timeoutMs);
-    const claimed = claimReviewAttempt(home, id, options.attempt, now());
+    const claimed = claimReviewAttempt(home, id, options.attempt, now(), log);
     if (!claimed) {
       log(`todo #${id}: attempt ${options.attempt} đã bị thay bằng attempt khác — bỏ qua`);
       return item;
     }
+    // The review log must say it started: an empty log cannot tell a working reviewer from a hung one.
+    log(`todo #${id}: review attempt ${claimed.attempt} bắt đầu (pid ${process.pid},`
+      + ` reviewer ${config.agent}${config.model ? `/${config.model}` : ''})`);
     // Only the review side belongs in a review log, and only once per attempt: a resume must not
     // repeat a warning about fields this run never reads.
     if (claimed.attempt === 1) warnLegacyModelFields(home, claimed.item, log, 'review');
@@ -4995,6 +5109,7 @@ function runReview(
   let needRequest = reuse;
   for (let round = 1; round <= config.rounds; round++) {
     patchReview(home, item.id, { state: 'running', round, attempt });
+    log(`todo #${item.id}: review round ${round}/${config.rounds} — chờ reviewer trả lời`);
     if (needRequest) {
       const request = buildReviewRequest(item, config, round, turn.nonce);
       noteTyped(reviewer, request);

@@ -443,6 +443,13 @@ worktree/model, spawn lỗi) cũng được ghi `blocked` để có đúng một
 (`item.notifyThread` → `defaults.notifyThread`); sang attempt mới hoặc đổi thread thì tự re-arm
 `notifyGaveUp`/`notifyAttempts`.
 
+`defaults.review.enabled: false` là **công tắc tổng**: tắt ở queue thì không todo nào được review nữa,
+kể cả todo còn `reviewConfig.enabled: true` từ trước (một todo `false` vẫn thắng queue `true`). Review
+đang `queued`/`running` khi bị tắt được đóng về `idle`, child bị dừng bằng SIGTERM (chỉ khi
+`/proc/<pid>/cmdline` đúng là `todo review <id>`, tránh pid bị tái dùng), lock review bị xoá, và todo
+nhận đúng một tin `done`. Mỗi attempt ghi `review.pid` của tiến trình đang chạy và log review luôn có
+dòng bắt đầu cùng từng vòng, nên log rỗng không còn là dấu hiệu mù mờ.
+
 Giới hạn: không review todo đang `running`; mỗi todo một cuộc review tại một thời điểm (lock riêng);
 không có `worktreePath` thì không review; reviewer chạy `--surface terminal` trong worktree của todo
 nên cần model review cấu hình (`review.model` hoặc `defaults.review.model`/`runner.model`). Reviewer mở
