@@ -8,6 +8,7 @@ import { registryPath, type OrcaRun } from '../src/projects.js';
 import { parseArgs } from '../src/args.js';
 import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
+  defaultName,
   findAgent, isEligible, isWithinWindow, listAgents, loadTodos, MISSING_MODEL_ERROR, notificationSendId,
   parseWorktreeCreate, pendingNotifications, resolveTimer, SEND_ID_PATTERN, todosPath,
   reconcileQueue, reconcileReviewChildren, retryLaunchId, retryTodo, reviewsToStart, reviewLockPath,
@@ -367,6 +368,64 @@ describe('add', () => {
     expect(item.model).toBeNull();
     expect(item.effort).toBeNull();
     expect(resolveRunner(null, item, queue)).toMatchObject({ model: 'litellm/default-cli', effort: 'high' });
+  });
+});
+
+describe('defaultName', () => {
+  it('takes the slug from the heading when the brief opens with a bare URL', () => {
+    const brief = 'https://vtxsolution.atlassian.net/browse/CB-46\n\n# Fix todo slug (IK-22)\n\nBody text.\n';
+    expect(defaultName(brief, 7)).toBe('fix-todo-slug-ik-22');
+  });
+
+  it('takes the slug from the heading when the brief opens with a markdown link', () => {
+    const brief = '[CB-46](https://vtxsolution.atlassian.net/browse/CB-46)\n\n## Derive slug from heading\n';
+    expect(defaultName(brief, 7)).toBe('derive-slug-from-heading');
+  });
+
+  it('keeps the objective line first even when a heading exists', () => {
+    const brief = '# Some heading\n\nObjective: Keep objective priority\n';
+    expect(defaultName(brief, 7)).toBe('keep-objective-priority');
+    expect(defaultName('Objective: Thêm hàng đợi todo per-máy\n', 7)).toBe('them-hang-doi-todo-per-may');
+  });
+
+  it('falls back to todo-<id> when every line is junk or the brief is empty', () => {
+    const junk = [
+      'https://vtxsolution.atlassian.net/browse/CB-46',
+      '[CB-46](https://vtxsolution.atlassian.net/browse/CB-46)',
+      '![screenshot](https://example.test/shot.png)',
+      'Jira: https://vtxsolution.atlassian.net/browse/CB-46',
+      '- https://vtxsolution.atlassian.net/browse/CB-46',
+    ].join('\n');
+    expect(defaultName(junk, 9)).toBe('todo-9');
+    expect(defaultName('', 9)).toBe('todo-9');
+  });
+
+  it('strips heading decoration such as a leading skill name or a trailing colon', () => {
+    expect(defaultName('# /ak-cook — Fix todo slug\n', 7)).toBe('fix-todo-slug');
+    expect(defaultName('### Fix todo slug:\n', 7)).toBe('fix-todo-slug');
+  });
+
+  it('uses the first non-junk line when the brief has no heading', () => {
+    const brief = 'https://vtxsolution.atlassian.net/browse/CB-46\n\nFix the slug from the body\n';
+    expect(defaultName(brief, 7)).toBe('fix-the-slug-from-the-body');
+  });
+
+  it('lets an explicit --name win over the heuristic', () => {
+    const item = addTodo(home, {
+      projects: ['be'],
+      brief: 'https://vtxsolution.atlassian.net/browse/CB-46\n\n# Fix todo slug (IK-22)\n',
+      name: 'custom',
+    });
+    expect(item.name).toBe('custom');
+  });
+
+  it('CLI todo add names a URL-first brief from its heading', () => {
+    const briefFile = path.join(home, 'brief.md');
+    fs.writeFileSync(briefFile, 'https://vtxsolution.atlassian.net/browse/CB-46\n\n# Fix todo slug (IK-22)\n');
+    todoCommand(home, { 'brief-file': briefFile, project: 'be' }, ['add']);
+    const item = loadTodos(home).items[0];
+    expect(item.name).toBe('fix-todo-slug-ik-22');
+    expect(item.name).not.toContain('https');
   });
 });
 

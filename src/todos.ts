@@ -1113,11 +1113,47 @@ export function slugify(text: string): string {
     .replace(/-+$/g, '');
 }
 
-/** Prefer the brief's objective line; fall back to its first usable line. */
+/**
+ * A brief often opens with a ticket link, so a name taken from the first line reads like
+ * `https-vtxsolution-atlassian-net-browse-cb-46`. These shapes carry no intent.
+ */
+const JUNK_LINE_PATTERNS: readonly RegExp[] = [
+  // A bare URL, optionally wrapped in angle brackets or a markdown autolink.
+  /^<?https?:\/\/\S+>?$/i,
+  // A markdown link or image whose whole line is the link.
+  /^!?\[[^\]]*\]\([^)]*\)$/,
+  // `Label: <url>` such as `Jira: https://…`.
+  /^[^:]{1,40}:\s*<?https?:\/\/\S+>?$/i,
+  // A list bullet that only holds a URL.
+  /^[-*+]\s+<?https?:\/\/\S+>?$/i,
+];
+
+function isJunkLine(line: string): boolean {
+  return JUNK_LINE_PATTERNS.some((pattern) => pattern.test(line));
+}
+
+/** Strips heading decoration such as `/ak-cook —`, a leading dash or a trailing colon. */
+function headingText(line: string): string {
+  return line
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^\/[\w-]+\s*[—–-]\s*/, '')
+    .replace(/^[—–-]+\s*/, '')
+    .replace(/\s*[—–-]+$/, '')
+    .replace(/\s*:\s*$/, '')
+    .trim();
+}
+
+/**
+ * Prefer the brief's `Objective:` line, then its first markdown heading, then its first line that
+ * is not a bare link. `Objective:` stays first so existing habits keep producing the same name.
+ */
 export function defaultName(brief: string, id: number): string {
   const lines = brief.split('\n').map((l) => l.trim()).filter(Boolean);
   const objective = lines.find((l) => /^objective\s*:/i.test(l));
-  const candidate = objective?.replace(/^objective\s*:/i, '') ?? lines.find((l) => !l.startsWith('/') && !l.startsWith('#'));
+  const heading = lines.find((l) => /^#{1,6}\s+\S/.test(l));
+  const candidate = objective?.replace(/^objective\s*:/i, '')
+    ?? (heading ? headingText(heading) : undefined)
+    ?? lines.find((l) => !l.startsWith('/') && !isJunkLine(l));
   return slugify(candidate ?? '') || `todo-${id}`;
 }
 
