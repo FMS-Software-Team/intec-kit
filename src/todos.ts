@@ -2320,22 +2320,27 @@ function quietTerminals(item: TodoItem, cmd: string, run: OrcaRun): string[] | n
 }
 
 /**
- * The newest write in the reviewer's pi transcript. The file the last accepted reply came from is
- * the honest answer; without one, the newest session of the worktree is the best available — a
- * worker that already ended its turn is not writing there any more.
+ * The newest write among the transcripts that could be the reviewer's: the file the last accepted
+ * reply came from, and the newest session of the worktree. Both are needed — a new attempt opens a
+ * new session before it has mailed once, while `reviewChannel` still names the previous attempt's
+ * file, and reading only that one would call a working reviewer silent.
  */
 function reviewerActivityAt(home: string, item: TodoItem): number | null {
   const known = item.reviewChannel?.via === 'jsonl' ? item.reviewChannel.source : null;
-  const dir = known ? null : piSessionDir(home, item.worktreePath);
-  const file = known ?? (dir ? piSessionFiles(dir)[0] ?? null : null);
-  if (!file) return null;
-  try {
-    const stat = fs.statSync(file);
-    return stat.isFile() ? stat.mtimeMs : null;
-  } catch {
-    // A vanished file proves nothing; the caller decides on what is left.
-    return null;
+  const dir = piSessionDir(home, item.worktreePath);
+  const candidates = [known, dir ? piSessionFiles(dir)[0] ?? null : null];
+  let activityAt: number | null = null;
+  for (const file of candidates) {
+    if (!file) continue;
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile()) continue;
+      if (activityAt === null || stat.mtimeMs > activityAt) activityAt = stat.mtimeMs;
+    } catch {
+      // A vanished file proves nothing; the other candidate may still answer.
+    }
   }
+  return activityAt;
 }
 
 /** The default probe: Orca's live terminals plus the reviewer's transcript, both read-only. */
@@ -2361,7 +2366,8 @@ function reviewerLiveness(
     ? null
     : handles.some((handle) => terminals.includes(handle));
   if (live === false) {
-    return { reason: `terminal reviewer đã đóng (${handles.join(', ')}) và transcript không còn hoạt động` };
+    const detail = activityAt === null ? ' và không có transcript hoạt động' : '';
+    return { reason: `terminal reviewer đã đóng (${handles.join(', ')})${detail}` };
   }
   // Nothing names a reviewer terminal and no transcript moved: there is no proof of life left.
   if (live === null && activityAt === null) return { reason: REVIEW_LOST_NO_PROOF };
@@ -2451,6 +2457,7 @@ export function reconcileReviewChildren(
     review.state = 'blocked';
     review.error = shorten(tail ? `${reason} — log: ${tail}` : reason, REVIEW_ERROR_MAX);
     delete review.pid;
+    delete review.lastSeenAt;
     blocked.push(item.id);
     log(`todo #${item.id}: review blocked — ${review.error}`);
   }
@@ -3600,7 +3607,7 @@ const REVIEW_ONLY_NOTE = [
   'Bạn là reviewer thứ hai trong CÙNG worktree với worker. Chế độ chỉ đọc:',
   '- KHÔNG sửa, tạo hay xoá file; KHÔNG commit, push, đổi branch, không cài dependency.',
   '- Được đọc code, đọc git log/diff, chạy build/test chỉ đọc nếu cần.',
-  '- Chỉ đọc trong src/, plans/ và docs/ của repo; KHÔNG ls/cat/grep trong node_modules, dist,',
+  '- Chỉ đọc trong repo: src/, tests/, plans/ và docs/; KHÔNG ls/cat/grep trong node_modules, dist,',
   '  build, .next hay coverage — guard của pi chặn những đường dẫn đó và làm hỏng cả lượt.',
   '- Cần API của một dependency thì dùng git diff / git show, hoặc đọc file trong src/,',
   '  không mở node_modules.',
@@ -4035,7 +4042,7 @@ function abnormalStopReminder(nonce: string, reason: string, errorMessage: strin
   return [
     `[intec] Lượt vừa rồi kết thúc bất thường (stopReason "${reason}"${detail}). Đây là lời nhắc làm tiếp, không phải kết luận.`,
     `Nonce hợp lệ của lượt này là ${nonce}.`,
-    'Nếu guard của pi chặn một đường dẫn, bỏ qua đường dẫn đó: chỉ đọc src/, plans/, docs/;',
+    'Nếu guard của pi chặn một đường dẫn, bỏ qua đường dẫn đó: chỉ đọc src/, tests/, plans/, docs/;',
     'không ls/cat/grep trong node_modules, dist, build, .next, coverage.',
     'Cần API của dependency thì dùng git diff / git show, hoặc đọc file trong src/.',
     'Trả lời lại ngay bằng đúng MỘT khối, thay <nonce> bằng nonce trên:',
@@ -4064,8 +4071,10 @@ function freshBlocks(target: ReviewTarget, read: MailRead, blocks: ParsedMail[])
 /**
  * Polls one agent until it prints a mail block. The wait is an idle timeout: only activity of this
  * party renews it, up to the turn's hard cap. A `pi` turn that ends with `stopReason: "stop"` and
- * no mail block is reminded of the protocol twice; an abnormal stop blocks at once, so a wrong turn
- * never costs the whole idle window.
+ * no mail block is reminded of the protocol; an abnormal stop that names no retryable upstream
+ * failure is reminded once more before it blocks, so a guard hook or a cancelled turn never costs
+ * the whole review. Only a retryable provider failure waits on its own schedule, and its budget is
+ * separate from the reminders.
  */
 function awaitReviewMail(
   item: TodoItem,
@@ -4437,7 +4446,8 @@ function appendReviewMail(
 export function failReview(home: string, id: number, raw: unknown, log: (line: string) => void, attempt?: number): never {
   const message = shorten(errorText(raw), REVIEW_ERROR_MAX);
   try {
-    patchReviewRetry(home, id, { state: 'blocked', error: message, attempt }, log);
+    // A conclusion is not a live claim: the activity mark of the pass that saw it must go.
+    patchReviewRetry(home, id, { state: 'blocked', error: message, attempt, lastSeenAt: null }, log);
   } catch (e) {
     // The retry window ran out and another command still holds the queue. Say that on its own
     // line; the error below is still the failure that ended the review, never the lock.
@@ -4537,6 +4547,8 @@ function claimReviewAttempt(
     review.startedAt = new Date(now).toISOString();
     // Every attempt writes its own log, so a blocked attempt never quotes the first one's tail.
     review.logPath = reviewLogPath(home, id, attempt);
+    // The previous attempt's activity says nothing about this one.
+    delete review.lastSeenAt;
     // A new attempt is running by definition, even when the previous attempt ended blocked/agreed.
     review.state = 'running';
     delete review.error;
@@ -4843,7 +4855,7 @@ function runReview(
       }
       if (answered) {
         // The conclusion is the only record of how this attempt ended, so a busy queue waits.
-        patchReviewRetry(home, item.id, { state: 'agreed', round, error: null, attempt }, log);
+        patchReviewRetry(home, item.id, { state: 'agreed', round, error: null, attempt, lastSeenAt: null }, log);
         return requireTodo(loadTodos(home), item.id);
       }
       continue;

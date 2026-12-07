@@ -4351,7 +4351,7 @@ describe('review progress, protocol reminders and resume context', () => {
       baseItem(1, { state: 'done', worktreePath: '/w/job-1' }),
       { enabled: true, rounds: 2, agent: 'pi', model: 'litellm/m', effort: null },
     );
-    expect(prompt).toContain('Chỉ đọc trong src/, plans/ và docs/');
+    expect(prompt).toContain('Chỉ đọc trong repo: src/, tests/, plans/ và docs/');
     for (const dir of ['node_modules', 'dist', 'build', '.next', 'coverage']) expect(prompt).toContain(dir);
     expect(prompt).toContain('git show');
   });
@@ -4693,8 +4693,49 @@ describe('review slots and stale claims', () => {
     expect(blocked).toEqual([1]);
     expect(queue.items[0].review?.state).toBe('blocked');
     expect(queue.items[0].review?.error).toContain('terminal reviewer đã đóng');
+    // The mark of a live claim is gone with it, so the next `todo show` cannot print a stale one.
+    expect(queue.items[0].review?.lastSeenAt).toBeUndefined();
     // The freed slot goes to the todo that is really waiting for one.
     expect(reviewsToStart(queue)).toEqual([2]);
+  });
+
+  it('takes the newest reviewer transcript, not the file an earlier attempt left behind', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    const dir = path.join(home, '.pi', 'agent', 'sessions', piSessionDirName(wt(1)));
+    fs.mkdirSync(dir, { recursive: true });
+    // Attempt 1's file is what `reviewChannel` still names: two attempts old, and quite stale.
+    const first = path.join(dir, 'attempt-1.jsonl');
+    const second = path.join(dir, 'attempt-2.jsonl');
+    fs.writeFileSync(first, `${JSON.stringify({
+      type: 'message',
+      message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'attempt 1 trả lời' }] },
+    })}\n`);
+    fs.writeFileSync(second, `${JSON.stringify({
+      type: 'message',
+      message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text: 'attempt 2 đang chạy' }] },
+    })}\n`);
+    fs.utimesSync(first, new Date(now - 2_000_000), new Date(now - 2_000_000));
+    fs.utimesSync(second, new Date(now - 5_000), new Date(now - 5_000));
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: wt(1),
+      review: { ...orphanReview(now), attempt: 2 },
+      reviewChannel: { via: 'jsonl', source: first },
+    })], 2, defaults(2));
+    const terminals: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term-rev', connected: true, writable: true }] } });
+      }
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+    const queue = loadTodos(home);
+    const blocked = reconcileReviewChildren(
+      queue, now, (line) => logs.push(line), () => false, home,
+      reviewLivenessProbe(home, 'orca-ide', terminals),
+    );
+    expect(blocked).toEqual([]);
+    expect(queue.items[0].review?.state).toBe('running');
+    expect(queue.items[0].review?.lastSeenAt).toBe(new Date(now - 5_000).toISOString());
   });
 
   it('blocks a running review whose transcript went quiet past its idle window', () => {
