@@ -4789,8 +4789,12 @@ function claimReviewAttempt(
   id: number,
   requested: number | undefined,
   now: number,
+  log?: (line: string) => void,
 ): { item: TodoItem; attempt: number; reuse: boolean } | null {
-  return withLock(home, () => {
+  // A spawned child can arrive while the queue pass that started it still holds the lock; waiting a
+  // moment keeps that race from killing a review the queue had just queued (an empty log, a child
+  // that never claimed its attempt, and a `blocked` line nobody asked for).
+  return withLockRetry(home, () => {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id);
     const previous = item.review;
@@ -4828,7 +4832,7 @@ function claimReviewAttempt(
     item.notifyError = undefined;
     saveTodos(home, queue);
     return { item, attempt, reuse };
-  });
+  }, log);
 }
 
 /** Marks the attempt `idle` when a person already approved or cancelled the todo. */
@@ -4907,7 +4911,7 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
     // The queue is read on every start, so an edited ceiling applies to the next review run.
     turn.timeoutMs = resolveReviewTimeoutMs(item, queue, options.reviewTimeoutMs);
     turn.hardCapMs = reviewHardCapMs(turn.timeoutMs);
-    const claimed = claimReviewAttempt(home, id, options.attempt, now());
+    const claimed = claimReviewAttempt(home, id, options.attempt, now(), log);
     if (!claimed) {
       log(`todo #${id}: attempt ${options.attempt} đã bị thay bằng attempt khác — bỏ qua`);
       return item;
