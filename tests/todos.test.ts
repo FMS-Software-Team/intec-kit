@@ -14,6 +14,7 @@ import {
   reconcileQueue, reconcileReviewChildren, retryLaunchId, retryTodo, reviewsToStart, reviewLockPath,
   runQueue, saveTodos, unblockTodo, resolveNotifyMaxAttempts,
   resolveRunner, resolveReviewer, maxParallelReviews, reviewLogPath, warnLegacyModelFields,
+  settleDisabledReviews,
   type ReviewSpawn,
   findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE, failReview,
   updateQueueSettings, waitForTodos, SEND_GRACE_MS, parseMailBlocks, buildReviewPrompt, resolveReview, resolveTurnTimeoutSeconds, reviewTodo, todoShowLines,
@@ -3834,6 +3835,83 @@ describe('review notifications', () => {
     const events = pendingNotifications(loadTodos(home));
     expect(events.map((event) => event.key)).toEqual(['review-agreed#2']);
     expect(events[0].thread).toBe('thread-1');
+  });
+});
+
+describe('review master switch', () => {
+  const done = (overrides: Partial<TodoItem> = {}): TodoItem => baseItem(1, {
+    state: 'done',
+    worktreePath: worktreeFor('job-1'),
+    branch: 'feat/job-1',
+    reviewConfig: { enabled: true },
+    notifyThread: 'thread-1',
+    ...overrides,
+  });
+  const reviewOff: TodoDefaults = { agent: 'pi', model: 'litellm/m', effort: null, review: { enabled: false } };
+  const running = (overrides: Partial<TodoItem['review']> = {}): TodoItem['review'] => ({
+    state: 'running', round: 1, attempt: 1, messages: [], ...overrides,
+  });
+
+  it('reads defaults.review.enabled: false as off even for a todo that opted in', () => {
+    seed([done()], 2, reviewOff);
+    const queue = loadTodos(home);
+    expect(resolveReview(queue.items[0], queue).enabled).toBe(false);
+    expect(reviewsToStart(queue)).toEqual([]);
+    // A per-item `false` still wins over a queue that reviews everything else.
+    const optedOut = { ...queue.items[0], reviewConfig: { enabled: false } };
+    expect(resolveReview(optedOut, { ...queue, defaults: { review: { enabled: true } } }).enabled).toBe(false);
+  });
+
+  it('reports done once instead of waiting for a review that will not run', () => {
+    for (const review of [undefined, { state: 'queued' as const, round: 0, attempt: 1, messages: [] }, running()]) {
+      seed([done(review ? { review } : {})], 2, reviewOff);
+      const events = pendingNotifications(loadTodos(home));
+      expect(events.map((event) => event.key)).toEqual(['done#0']);
+      expect(events[0].line).toBe(`#1 done · be · branch feat/job-1 · worktree ${worktreeFor('job-1')}`);
+      const queue = loadTodos(home);
+      queue.items[0].notified = ['done#0'];
+      saveTodos(home, queue);
+      expect(pendingNotifications(loadTodos(home))).toEqual([]);
+    }
+  });
+
+  it('settles an open review, stops its child and clears its lock when review is turned off', () => {
+    seed([done({ review: running({ pid: 999 }) })], 2, reviewOff);
+    fs.writeFileSync(reviewLockPath(home, 1), '999\n');
+    const killed: number[] = [];
+    const queue = loadTodos(home);
+    const settled = settleDisabledReviews(home, queue, (line) => logs.push(line), {
+      matches: (id, pid) => id === 1 && pid === 999,
+      kill: (pid) => killed.push(pid),
+    });
+    expect(settled).toEqual([1]);
+    expect(killed).toEqual([999]);
+    expect(fs.existsSync(reviewLockPath(home, 1))).toBe(false);
+    const review = queue.items[0].review;
+    expect(review?.state).toBe('idle');
+    expect(review?.pid).toBeUndefined();
+    expect(queue.items[0].notified).toBeUndefined();
+  });
+
+  it('settles a review whose recorded pid now belongs to another process without killing it', () => {
+    seed([done({ review: running({ pid: 4242 }) })], 2, reviewOff);
+    const killed: number[] = [];
+    const queue = loadTodos(home);
+    settleDisabledReviews(home, queue, (line) => logs.push(line), {
+      matches: () => false,
+      kill: (pid) => killed.push(pid),
+    });
+    expect(killed).toEqual([]);
+    expect(queue.items[0].review?.state).toBe('idle');
+  });
+
+  it('leaves reviews alone while the queue still reviews', () => {
+    seed([done({ review: running({ pid: 999 }) })], 2, {
+      agent: 'pi', model: 'litellm/m', effort: null, review: { enabled: true },
+    });
+    const queue = loadTodos(home);
+    expect(settleDisabledReviews(home, queue, (line) => logs.push(line), { matches: () => true })).toEqual([]);
+    expect(queue.items[0].review?.state).toBe('running');
   });
 });
 
