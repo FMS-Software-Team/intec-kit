@@ -412,7 +412,9 @@ commands:
                         (or --text-file <f>|-)
   send <id> <request>   hand more work to a done/failed worker and run it again: types
                         into its live agent terminal, or launches an agent in its worktree
-                        (or --text-file <f>|-)
+                        (or --text-file <f>|-); with no free slot the request waits on the
+                        todo and the next: intec todo run sends it — --replace swaps the
+                        request already waiting
   run                   one pass: reconcile running agents, then dispatch to fill slots;
                         reports done/failed/questions to each --notify-thread, one
                         message per thread; after defaults.notify.maxAttempts failures
@@ -561,6 +563,8 @@ function withNotifyState(item: TodoItem, queue: TodoQueue, registry: ProjectRegi
     lastNotifyAt: item.lastNotifyAt ?? null,
     notifyGaveUp: item.notifyGaveUp ?? null,
     notifyGaveUpKey: item.notifyGaveUpKey ?? null,
+    // A follow-up waiting for a slot, so a script sees the queue instead of only its absence.
+    pendingSend: item.pendingSend ?? null,
     // The effective models of the next run, so a script never re-implements the precedence.
     runner: resolveRunner(registry, item, queue),
     reviewer: resolveReviewer(registry, item, queue),
@@ -720,7 +724,7 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
     return;
   }
   console.log(renderTable(
-    ['id', 'state', 'projects', 'name', 'model', 'after', 'worktree', 'verify', 'review', 'notify', 'note'],
+    ['id', 'state', 'projects', 'name', 'model', 'after', 'worktree', 'verify', 'review', 'send', 'notify', 'note'],
     items.map((i) => [
       `#${i.id}`,
       i.state === 'running' && i.needsInput ? 'running (chờ bạn)' : i.state,
@@ -732,11 +736,19 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
       i.worktreePath ?? '-',
       i.verify ? `${i.verify.state}${i.verifySlot === undefined ? '' : `@${i.verifySlot}`}` : '-',
       reviewStateLabel(i.review?.state ?? null),
+      // A follow-up waiting for a slot; the next `todo run` sends it.
+      i.pendingSend ? `chờ ${clockOf(i.pendingSend.at)}` : '-',
       // A short marker only; the full error stays in the note column and in list --json.
       notifyMarker(i),
       i.state === 'running' && i.needsInput ? `intec todo ask / reply ${i.id}` : i.error ?? '',
     ]),
   ));
+}
+
+/** Local wall-clock HH:MM of a queue timestamp; an unparsable one prints no time at all. */
+function clockOf(iso: string): string {
+  const at = Date.parse(iso);
+  return Number.isFinite(at) ? new Date(at).toTimeString().slice(0, 5) : '?';
 }
 
 /** Table cell for the review column: absent means no review, `queued` reads as waiting. */
@@ -832,14 +844,21 @@ function todoReply(home: string, flags: Record<string, string | boolean>, args: 
 }
 
 function todoSend(home: string, flags: Record<string, string | boolean>, args: string[]): void {
-  const usage = 'usage: intec todo send <id> <request> | intec todo send <id> --text-file <f>|-';
+  const usage = 'usage: intec todo send <id> <request> | intec todo send <id> --text-file <f>|- [--replace]';
   const id = parseTodoId(args[0], usage);
   const file = optionalFlag(flags, 'text-file');
   const inline = args.slice(1).join(' ');
   if (file && inline.trim()) throw new Error(`give the request inline or with --text-file, not both\n\n${usage}`);
   const request = file ? readBriefFile(home, file) : inline;
   if (!request.trim()) throw new Error(usage);
-  const result = sendTodo(home, id, request);
+  const result = sendTodo(home, id, request, { replace: flags.replace === true });
+  if (result.via === 'queued') {
+    const pending = result.item.pendingSend;
+    console.log(`todo #${result.item.id}: ${pending?.reason ?? 'chưa có slot'} — queued, sẽ gửi khi có slot`);
+    console.log(`  từ ${pending?.at ?? 'bây giờ'}; gửi lại để thay bằng --replace`);
+    console.log(`  lượt todo run kế tiếp gửi nó; xem hàng chờ: intec todo show ${result.item.id}`);
+    return;
+  }
   const where = result.via === 'terminal'
     ? `typed into its agent (${result.terminal})`
     : `started a new ${result.item.agent} agent in ${result.item.worktreePath ?? '(no worktree)'}`;

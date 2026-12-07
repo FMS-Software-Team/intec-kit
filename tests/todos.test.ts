@@ -742,6 +742,26 @@ describe('wait', () => {
     expect(stateOf(1)).toBe('ready');
   });
 
+  it('keeps waiting while a request is still queued for a slot', async () => {
+    const orca = fakeOrca();
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: worktreeFor('job-1'),
+      pendingSend: { at: '2026-12-05T09:30:00.000Z', text: 'sửa validate', via: 'launch', reason: '1/1 slot đang chạy' },
+    })]);
+    const c = clock();
+    const queued = await waitForTodos(home, [1], {
+      run: orca.run, cmd: 'orca-ide', now: c.now, sleep: c.sleep, timeoutMs: 12_000, intervalMs: 5_000,
+    });
+    // The text has not reached a worker yet, so the work is not done however idle the todo looks.
+    expect(queued.outcome).toBe('timeout');
+
+    const queue = loadTodos(home);
+    queue.items[0].pendingSend = undefined;
+    saveTodos(home, queue);
+    expect((await waitForTodos(home, [1], { run: orca.run, cmd: 'orca-ide' })).outcome).toBe('done');
+  });
+
   it('keeps waiting through an Orca error and while another command holds the lock', async () => {
     seed([baseItem(1, { state: 'running', worktreePath: worktreeFor('job-1') })]);
     let calls = 0;
@@ -1116,10 +1136,13 @@ describe('send more work', () => {
     launches: string[][];
   }
 
-  function sendOrca(options: { terminals?: unknown[]; launch?: string } = {}): SendOrca {
+  function sendOrca(options: { terminals?: unknown[]; launch?: string; agents?: AgentRow[] } = {}): SendOrca {
     const sends: string[][] = [];
     const launches: string[][] = [];
     const run: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { agents: options.agents ?? [] } });
+      }
       if (args[0] === 'terminal' && args[1] === 'list') {
         return JSON.stringify({ ok: true, result: { terminals: options.terminals ?? [] } });
       }
@@ -1308,6 +1331,216 @@ describe('send more work', () => {
     expect(() => todoCommand(home, {}, ['send'])).toThrow(/usage: intec todo send/);
     seed([finished()]);
     expect(() => todoCommand(home, { 'text-file': 'f' }, ['send', '1', 'inline'])).toThrow(/not both/);
+  });
+
+  // --- a request typed while every slot is busy waits on the todo, then goes out once ---
+
+  const busySlot = (): TodoItem => baseItem(2, { state: 'running', worktreePath: worktreeFor('job-2') });
+  const waiting = (overrides: Partial<TodoItem> = {}): TodoItem => finished({
+    pendingSend: { at: '2026-12-05T09:30:00.000Z', text: 'sửa validate', via: 'launch', reason: '1/1 slot đang chạy' },
+    ...overrides,
+  });
+  const logsOf = (): string => logs.join('\n');
+
+  it('queues the request on the todo instead of refusing it when every slot is busy', () => {
+    seed([busySlot(), finished()], 1);
+    const orca = sendOrca();
+    const result = sendTodo(home, 1, '  sửa validate  ', { run: orca.run, cmd: 'orca-ide' });
+    expect(result.via).toBe('queued');
+    expect(result.terminal).toBeNull();
+    expect(orca.sends).toEqual([]);
+    expect(orca.launches).toEqual([]);
+    const item = loadTodos(home).items.find((i) => i.id === 1)!;
+    expect(item.state).toBe('done');
+    expect(item.pendingSend).toMatchObject({ text: 'sửa validate', via: 'launch' });
+    expect(item.pendingSend?.reason).toContain('slot');
+    expect(item.followUps).toBeUndefined();
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).toContain('pendingSend');
+  });
+
+  it('sends the queued request once on the next pass that has a slot, then forgets it', () => {
+    const sentAt = Date.parse('2026-12-07T01:00:00.000Z');
+    seed([waiting()], 1);
+    const orca = sendOrca({ terminals: [{ handle: 'term_pi', connected: true, writable: true, agentIdentity: 'pi' }] });
+    const report = runQueue(home, { run: orca.run, cmd: 'orca-ide', now: () => sentAt, log: (line) => logs.push(line) });
+    expect(orca.sends).toHaveLength(1);
+    expect(orca.sends[0][orca.sends[0].indexOf('--text') + 1]).toBe('sửa validate');
+    expect(orca.launches).toEqual([]);
+    expect(report.dispatched).toEqual([1]);
+    expect(logsOf()).toContain('đã gửi request đang chờ');
+    const item = loadTodos(home).items[0];
+    expect(item.state).toBe('running');
+    expect(item.pendingSend).toBeUndefined();
+    expect(item.followUps).toEqual([{ at: new Date(sentAt).toISOString(), text: 'sửa validate', via: 'terminal' }]);
+
+    // The same request must never be typed twice: the queue no longer holds it.
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(orca.sends).toHaveLength(1);
+  });
+
+  it('keeps the queued request while the next pass still has no slot', () => {
+    seed([busySlot(), waiting()], 1);
+    const orca = sendOrca({
+      terminals: [{ handle: 'term_pi', agentIdentity: 'pi' }],
+      agents: [{ worktreeId: `repo-be::${worktreeFor('job-2')}`, state: 'working' }],
+    });
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(orca.sends).toEqual([]);
+    const item = loadTodos(home).items.find((i) => i.id === 1)!;
+    expect(item.state).toBe('done');
+    expect(item.pendingSend?.text).toBe('sửa validate');
+    expect(item.pendingSend?.at).toBe('2026-12-05T09:30:00.000Z');
+    expect(logsOf()).toContain('vẫn chờ gửi request');
+  });
+
+  it('keeps the text queued when the send itself fails, with the error as the reason', () => {
+    seed([waiting()], 1);
+    const orca = sendOrca({ terminals: [{ handle: 'a', agentIdentity: 'pi' }, { handle: 'b', agentIdentity: 'pi' }] });
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    const item = loadTodos(home).items[0];
+    expect(orca.sends).toEqual([]);
+    expect(item.state).toBe('done');
+    expect(item.pendingSend?.text).toBe('sửa validate');
+    expect(item.pendingSend?.reason).toMatch(/2 terminals/);
+  });
+
+  it('refuses a second request while one waits, unless --replace is given', () => {
+    seed([busySlot(), waiting()], 1);
+    const orca = sendOrca();
+    expect(() => sendTodo(home, 1, 'việc khác', { run: orca.run, cmd: 'orca-ide' }))
+      .toThrow(/đã có request chờ slot từ 2026-12-05T09:30:00.000Z.*--replace/);
+    expect(loadTodos(home).items.find((i) => i.id === 1)!.pendingSend?.text).toBe('sửa validate');
+
+    const result = sendTodo(home, 1, 'việc khác', {
+      run: orca.run, cmd: 'orca-ide', replace: true, now: () => Date.parse('2026-12-06T02:00:00.000Z'),
+    });
+    expect(result.via).toBe('queued');
+    const item = loadTodos(home).items.find((i) => i.id === 1)!;
+    expect(item.pendingSend).toMatchObject({ text: 'việc khác', at: '2026-12-06T02:00:00.000Z' });
+  });
+
+  it('refuses a second request while one waits, even when a slot is free', () => {
+    seed([waiting()], 1);
+    const orca = sendOrca({ terminals: [{ handle: 'term_pi', agentIdentity: 'pi' }] });
+    expect(() => sendTodo(home, 1, 'việc mới', { run: orca.run, cmd: 'orca-ide' }))
+      .toThrow(/đã có request chờ slot từ 2026-12-05T09:30:00.000Z.*--replace/);
+    expect(orca.sends).toEqual([]);
+    const item = loadTodos(home).items[0];
+    expect(item.state).toBe('done');
+    expect(item.pendingSend?.text).toBe('sửa validate');
+  });
+
+  it('replaces the waiting text and sends it when --replace is given and a slot is free', () => {
+    seed([waiting()], 1);
+    const orca = sendOrca({ terminals: [{ handle: 'term_pi', agentIdentity: 'pi' }] });
+    const result = sendTodo(home, 1, 'việc mới', { run: orca.run, cmd: 'orca-ide', replace: true });
+    expect(result.via).toBe('terminal');
+    expect(orca.sends).toHaveLength(1);
+    expect(orca.sends[0][orca.sends[0].indexOf('--text') + 1]).toBe('việc mới');
+    const item = loadTodos(home).items[0];
+    expect(item.pendingSend).toBeUndefined();
+    expect(item.followUps?.map((f) => f.text)).toEqual(['việc mới']);
+  });
+
+  it('CLI send prints queued with exit 0, and list/show expose the waiting request', () => {
+    seed([busySlot(), finished()], 1);
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, {}, ['send', '1', 'sửa validate']);
+      expect(process.exitCode ?? 0).toBe(0);
+      expect(out.join('\n')).toContain('queued, sẽ gửi khi có slot');
+
+      out.length = 0;
+      todoCommand(home, { json: true }, ['list']);
+      const listed = JSON.parse(out.join('\n')).items.find((i: { id: number }) => i.id === 1);
+      expect(listed.pendingSend).toMatchObject({ text: 'sửa validate' });
+
+      out.length = 0;
+      todoCommand(home, {}, ['list']);
+      expect(out.join('\n')).toMatch(/chờ \d\d:\d\d/);
+
+      out.length = 0;
+      todoCommand(home, {}, ['show', '1']);
+      expect(out.join('\n')).toContain('send    chờ slot từ');
+      expect(out.join('\n')).toContain('sửa validate');
+    } finally {
+      console.log = original;
+      process.exitCode = 0;
+    }
+  });
+
+  it('writes pendingSend only while one waits, and loads a queue written before it', () => {
+    seed([finished()]);
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).not.toContain('pendingSend');
+    const queue = loadTodos(home);
+    queue.items[0].pendingSend = { at: '2026-12-05T09:30:00.000Z', text: 'more', via: 'launch', reason: '1/1 slot đang chạy' };
+    saveTodos(home, queue);
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).toContain('pendingSend');
+    const loaded = loadTodos(home).items[0];
+    expect(loaded.pendingSend).toEqual({ at: '2026-12-05T09:30:00.000Z', text: 'more', via: 'launch', reason: '1/1 slot đang chạy' });
+    expect(loaded.state).toBe('done');
+  });
+
+  it('still refuses cancelled and approved todos, queued request or not', () => {
+    const orca = sendOrca();
+    seed([baseItem(1, { state: 'cancelled', worktreePath: wt() })]);
+    expect(() => sendTodo(home, 1, 'x', { run: orca.run, cmd: 'orca-ide' })).toThrow(/is cancelled/);
+    seed([baseItem(1, { state: 'approved', worktreePath: wt(), pendingSend: { at: '2026-12-05T09:30:00.000Z', text: 'old', via: 'launch', reason: 'busy' } })]);
+    expect(() => sendTodo(home, 1, 'x', { run: orca.run, cmd: 'orca-ide' })).toThrow(/intec todo add --after 1/);
+  });
+
+  it('drops the waiting request when the todo is approved, cancelled or retried', () => {
+    seed([waiting()], 1);
+    approveTodo(home, 1);
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+
+    seed([waiting()], 1);
+    cancelTodo(home, 1);
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+
+    seed([waiting({ state: 'failed', error: 'boom' })], 1);
+    retryTodo(home, 1);
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+    expect(loadTodos(home).items[0].state).toBe('ready');
+  });
+
+  it('never revives an approved or cancelled todo from a request typed before it', () => {
+    // A queue written before the state change reached it: the pass, not the sender, must drop it.
+    const stale = { at: '2026-12-05T09:30:00.000Z', text: 'sửa validate', via: 'launch' as const, reason: '1/1 slot đang chạy' };
+    const orca = sendOrca({ terminals: [{ handle: 'term_pi', agentIdentity: 'pi' }] });
+    seed([baseItem(1, { state: 'approved', worktreePath: wt(), pendingSend: stale })], 1);
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(orca.sends).toEqual([]);
+    expect(orca.launches).toEqual([]);
+    expect(stateOf(1)).toBe('approved');
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+    expect(logsOf()).toContain('bỏ request đang chờ');
+
+    seed([baseItem(1, { state: 'cancelled', worktreePath: wt(), pendingSend: stale })], 1);
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(orca.sends).toEqual([]);
+    expect(stateOf(1)).toBe('cancelled');
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+
+    // A failed todo that lost its worktree (retry) has nothing to type into either.
+    seed([baseItem(1, { state: 'failed', worktreePath: null, pendingSend: stale })], 1);
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(orca.sends).toEqual([]);
+    expect(stateOf(1)).toBe('failed');
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+  });
+
+  it('dispatches a retried todo into a fresh worktree instead of sending its old request', () => {
+    seed([waiting({ state: 'failed', error: 'boom' })], 1);
+    retryTodo(home, 1);
+    const orca = fakeOrca();
+    const report = runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(report.dispatched).toEqual([1]);
+    expect(orca.creates().map(created)).toEqual(['job-1']);
+    expect(loadTodos(home).items[0].worktreePath).toBe(worktreeFor('job-1'));
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
   });
 });
 

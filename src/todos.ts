@@ -183,6 +183,11 @@ export interface TodoItem {
   question?: string | null;
   /** Work handed to the same worktree after the first run, oldest first. */
   followUps?: TodoFollowUp[];
+  /**
+   * A follow-up that was typed while no slot was free: it waits here instead of being refused, and
+   * the next `todo run` that finds a slot sends it exactly once. One request per todo.
+   */
+  pendingSend?: TodoFollowUp & { reason: string };
   /** openmausbot chat thread to report done/failed/questions to; absent means report nowhere. */
   notifyThread?: string;
   /** Event keys already reported to `notifyThread`, so a pass never sends the same news twice. */
@@ -544,6 +549,17 @@ function parseNotified(value: unknown, where: string): string[] {
   return value.map((v, i) => requiredString(v, `${where}[${i}]`));
 }
 
+/** One waiting follow-up: the text, when it was typed and why it could not go out yet. */
+function parsePendingSend(value: unknown, where: string): TodoFollowUp & { reason: string } {
+  const o = asRecord(value, where);
+  return {
+    at: requiredString(o.at, `${where}.at`),
+    text: requiredString(o.text, `${where}.text`),
+    via: 'launch',
+    reason: optionalString(o.reason) ?? '',
+  };
+}
+
 function parseFollowUps(value: unknown, where: string): TodoFollowUp[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new Error(`${where} must be a list of follow-ups`);
@@ -750,6 +766,7 @@ function parseItem(raw: unknown, where: string): TodoItem {
     error: optionalString(o.error),
     ...(o.needsInput === true ? { needsInput: true, question: optionalString(o.question) } : {}),
     ...(o.followUps === undefined ? {} : { followUps: parseFollowUps(o.followUps, `${where}.followUps`) }),
+    ...(o.pendingSend === undefined ? {} : { pendingSend: parsePendingSend(o.pendingSend, `${where}.pendingSend`) }),
     ...(notifyThread ? { notifyThread } : {}),
     ...(o.notified === undefined ? {} : { notified: parseNotified(o.notified, `${where}.notified`) }),
     ...(notifyError ? { notifyError } : {}),
@@ -888,6 +905,7 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     error: item.error,
     ...(item.needsInput ? { needsInput: true, question: item.question ?? null } : {}),
     ...(item.followUps?.length ? { followUps: item.followUps } : {}),
+    ...(item.pendingSend ? { pendingSend: item.pendingSend } : {}),
     ...(item.notifyThread ? { notifyThread: item.notifyThread } : {}),
     ...(item.notified?.length ? { notified: item.notified } : {}),
     ...(item.notifyError ? { notifyError: item.notifyError } : {}),
@@ -1325,6 +1343,8 @@ export function approveTodo(home: string, id: number): { item: TodoItem; unlocke
     }
     item.state = 'approved';
     item.error = null;
+    // The approval is the newer decision; a request typed before it must not revive the todo.
+    item.pendingSend = undefined;
     // A review still marked open is history now, not a conversation anybody is waiting for.
     settleOpenReview(item);
     const unlocked = queue.items.filter((i) => i.state === 'ready' && i.after.includes(id) && isEligible(i, queue.items));
@@ -1341,6 +1361,8 @@ export function cancelTodo(home: string, id: number): TodoItem {
       throw new Error(`todo #${id} is ${item.state}; stop the agent in Orca before cancelling a running todo`);
     }
     item.state = 'cancelled';
+    // A request typed before the cancellation must never be sent afterwards.
+    item.pendingSend = undefined;
     settleOpenReview(item);
     saveTodos(home, queue);
     return item;
@@ -1360,6 +1382,8 @@ export function retryTodo(home: string, id: number): TodoItem {
     item.orcaSessionId = null;
     item.operationId = null;
     item.branch = null;
+    // A fresh attempt starts from the brief, and the old worktree a queued request needs is gone.
+    item.pendingSend = undefined;
     clearVerifyResult(item);
     // A new attempt gets a fresh notify budget; otherwise a gave-up item never reports again.
     item.notifyGaveUp = undefined;
@@ -2072,6 +2096,68 @@ function fillSlots(
   }
 }
 
+/** A queued request may only go out while the todo could still accept a send at all. */
+function sendableNow(item: TodoItem): boolean {
+  return (item.state === 'done' || item.state === 'failed') && Boolean(item.worktreePath);
+}
+
+/**
+ * Sends the requests that were typed while no slot was free. A queued follow-up re-enters the same
+ * worktree it never left, so it costs a slot but creates no worktree. They go first, because their
+ * text was typed before this pass; anything that still cannot go stays queued, never dropped.
+ */
+function flushPendingSends(
+  home: string,
+  queue: TodoQueue,
+  options: RunOptions,
+  report: RunReport,
+  log: (line: string) => void,
+): void {
+  const waiting = queue.items.filter((item) => Boolean(item.pendingSend));
+  if (waiting.length === 0) return;
+  const capacity = capacityContext(home, options, log);
+  const ctx: SendContext = {
+    cmd: options.cmd ?? orcaCommand(),
+    run: options.run ?? execOrca,
+    registry: capacity.registry,
+    now: (options.now ?? Date.now)(),
+    log,
+  };
+  for (const item of waiting) {
+    const pending = item.pendingSend;
+    if (!pending) continue;
+    if (!sendableNow(item)) {
+      // The todo was approved, cancelled or retried after the request was typed: the state change
+      // is the newer decision, so the waiting request is dropped instead of reviving the todo.
+      item.pendingSend = undefined;
+      saveTodos(home, queue);
+      log(`todo #${item.id}: bỏ request đang chờ (${pending.at}) vì todo đã ${item.state}`);
+      continue;
+    }
+    const admission = admissionFor(capacity, queue, item);
+    if (!admission.ok) {
+      if (pending.reason !== admission.detail) {
+        pending.reason = admission.detail;
+        saveTodos(home, queue);
+      }
+      log(`todo #${item.id}: vẫn chờ gửi request (${admission.reason}): ${admission.detail}`);
+      // Nothing frees a slot inside one pass, so a full list ends the flush; cpu/disk may still free.
+      if (admission.reason === 'over-slot') break;
+      continue;
+    }
+    try {
+      deliverSend(home, queue, item, pending.text, ctx);
+      report.dispatched.push(item.id);
+      log(`todo #${item.id}: đã gửi request đang chờ (${pending.at})`);
+    } catch (e) {
+      // The text stays queued: a failed Orca call is retried by the next pass, never swallowed.
+      pending.reason = errorText(e);
+      saveTodos(home, queue);
+      log(`todo #${item.id}: gửi request đang chờ lỗi: ${errorText(e)}`);
+    }
+  }
+}
+
 /** Records why the item is not running yet, without pretending the work failed. */
 function queueAsWaiting(
   home: string,
@@ -2540,6 +2626,7 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
     for (const id of unstartable) if (!report.blocked.includes(id)) report.blocked.push(id);
     blockDependents(queue, report);
     saveTodos(home, queue);
+    flushPendingSends(home, queue, options, report, log);
     fillSlots(home, queue, options, report, log);
     report.active = countActive(queue.items);
     saveTodos(home, queue);
@@ -3233,6 +3320,7 @@ export interface WaitResult {
 /**
  * Blocks until every id is done/approved, any id ends failed/cancelled/blocked, an agent
  * stops for a person (unless `ignoreInput`), or the timeout passes. It never dispatches: a `ready` todo still waits for `intec web` or `intec todo run`.
+ * A request still waiting for a slot is not done work yet, so it keeps the wait open.
  * An Orca error during a check is logged and the wait goes on.
  */
 export async function waitForTodos(home: string, ids: number[], options: WaitOptions = {}): Promise<WaitResult> {
@@ -3263,7 +3351,7 @@ export async function waitForTodos(home: string, ids: number[], options: WaitOpt
     if (!options.ignoreInput && items.some((i) => i.state === 'running' && i.needsInput)) {
       return { outcome: 'needs-input', items };
     }
-    if (items.every((i) => WAIT_SUCCESS_STATES.includes(i.state))) return { outcome: 'done', items };
+    if (items.every((i) => WAIT_SUCCESS_STATES.includes(i.state) && !i.pendingSend)) return { outcome: 'done', items };
     if (deadline !== null && now() >= deadline) return { outcome: 'timeout', items };
     await sleep(deadline === null ? interval : Math.min(interval, Math.max(0, deadline - now())));
   }
@@ -3428,22 +3516,34 @@ export function buildContinuePrompt(item: TodoItem, request: string): string {
 
 export interface SendResult {
   item: TodoItem;
-  via: 'terminal' | 'launch';
-  /** The agent terminal that was typed into; null when a new agent was launched. */
+  /** `queued`: no slot was free, so the request waits in the todo instead of failing. */
+  via: 'terminal' | 'launch' | 'queued';
+  /** The agent terminal that was typed into; null when a new agent was launched or the send queued. */
   terminal: string | null;
   agentHandle: string | null;
+}
+
+export interface SendOptions extends RunOptions {
+  /** Replace a request already waiting for a slot instead of refusing the new one. */
+  replace?: boolean;
+}
+
+export interface SendContext {
+  cmd: string;
+  run: OrcaRun;
+  registry: ProjectRegistry | null;
+  now: number;
+  log: (line: string) => void;
 }
 
 /** `done` always qualifies; a `failed` todo only when it still has the worktree to continue in. */
 function assertSendable(item: TodoItem): void {
   if (item.state === 'done' || item.state === 'failed') {
-    if (!item.worktreePath) {
-      if (item.state === 'failed') {
-        throw new Error(`todo #${item.id} is failed without a worktree; start it again with: intec todo retry ${item.id}`);
-      }
-      throw new Error(`todo #${item.id} is ${item.state} without a worktree; only a worktree from a previous run can take more work`);
+    if (sendableNow(item)) return;
+    if (item.state === 'failed') {
+      throw new Error(`todo #${item.id} is failed without a worktree; start it again with: intec todo retry ${item.id}`);
     }
-    return;
+    throw new Error(`todo #${item.id} is ${item.state} without a worktree; only a worktree from a previous run can take more work`);
   }
   if (item.state === 'running') {
     throw new Error(`todo #${item.id} is running; answer its agent with: intec todo reply ${item.id} "<answer>"`);
@@ -3482,9 +3582,67 @@ function reopenBlockedReview(item: TodoItem): void {
  * Hands one more request to a finished worker: types it into the agent's own terminal when it
  * still runs, otherwise starts a fresh agent in the existing worktree. The todo returns to
  * `running`, so the queue, the dashboard, `todo wait` and `todo ask` watch it like any other run.
- * It never waits for a slot: the old worktree already belongs to this todo.
+ * The caller already holds the queue lock and already passed the admission gate.
  */
-export function sendTodo(home: string, id: number, request: string, options: RunOptions = {}): SendResult {
+function deliverSend(
+  home: string,
+  queue: TodoQueue,
+  item: TodoItem,
+  text: string,
+  ctx: SendContext,
+): Omit<SendResult, 'item'> {
+  // Only a terminal that proves it runs this todo's agent may be typed into; a plain shell never is.
+  const own = ownAgentTerminals(item, ctx.cmd, ctx.run);
+  if (own.length > 1) {
+    throw new Error(`todo #${item.id}: ${own.length} terminals in ${item.worktreePath} could be its agent; send the request in Orca`);
+  }
+  if (own.length === 1) {
+    typeInto(item, own[0], text, ctx.cmd, ctx.run, 'the request');
+    recordSend(item, text, 'terminal', ctx.now);
+    reopenBlockedReview(item);
+    // The old conclusion is not this turn's answer: a stale `done`/report would read as finished
+    // on the very next status tick, before the worker has done anything at all.
+    resetWorkerRun(home, item.id, ctx.now);
+    // Handed over: a later pass must never send this request a second time.
+    item.pendingSend = undefined;
+    saveTodos(home, queue);
+    return { via: 'terminal', terminal: own[0], agentHandle: own[0] };
+  }
+
+  warnLegacyModelFields(home, item, ctx.log, 'runner');
+  const effective = resolveRunner(ctx.registry, item, queue);
+  const model = effective.model;
+  if (!model) throw new Error(`todo #${item.id}: ${missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model'])}`);
+  const args = [
+    'agent', 'launch',
+    '--agent', item.agent,
+    '--worktree', `path:${item.worktreePath}`,
+    '--surface', 'terminal',
+    '--model', model,
+  ];
+  if (effective.effort) args.push('--effort', effective.effort);
+  args.push('--prompt', buildContinuePrompt(item, text), '--json');
+  const launched = launchWithReplay({ cmd: ctx.cmd, run: ctx.run }, args, 'agent launch');
+  requireDelivered(launched, 'Orca started the agent but the request');
+  item.model = model;
+  item.effort = effective.effort;
+  item.orcaSessionId = launched.orcaSessionId;
+  item.operationId = launched.operationId;
+  recordSend(item, text, 'launch', ctx.now);
+  reopenBlockedReview(item);
+  // A fresh session starts its own record; the concluded one must not be shown against it.
+  clearRun(home, item.id);
+  item.pendingSend = undefined;
+  saveTodos(home, queue);
+  return { via: 'launch', terminal: null, agentHandle: launched.agentHandle };
+}
+
+/**
+ * Sends one more request to a finished worker. Without a free slot the request is stored on the
+ * todo (`pendingSend`) and goes out on the next `todo run` that finds room, so nothing typed here
+ * is ever dropped. One request may wait per todo; `replace` swaps it instead of refusing.
+ */
+export function sendTodo(home: string, id: number, request: string, options: SendOptions = {}): SendResult {
   const text = request.trim();
   if (!text) throw new Error('the follow-up request is empty');
   const cmd = options.cmd ?? orcaCommand();
@@ -3496,60 +3654,26 @@ export function sendTodo(home: string, id: number, request: string, options: Run
     const item = requireTodo(queue, id);
     assertSendable(item);
 
+    // One request may wait per todo, whether or not a slot is free right now: a waiting text must
+    // never be replaced silently by the next one that happens to arrive when a slot opened.
+    const waiting = item.pendingSend;
+    if (waiting && !options.replace) {
+      throw new Error(`todo #${id}: đã có request chờ slot từ ${waiting.at} (${shorten(waiting.text, 80)});`
+        + ` gửi lại với --replace để thay nó, hoặc chờ lượt todo run kế tiếp`);
+    }
+
     // Running an item again costs a slot like any other dispatch, so it passes the same gate.
     const capacity = capacityContext(home, options, log);
     const admission = admissionFor(capacity, queue, item);
     if (!admission.ok) {
-      // A follow-up has nowhere to wait: parking the todo would swallow the text the caller just
-      // typed, and `assertSendable` would refuse the re-send until a full verify ran. Refuse it and
-      // leave the todo exactly as it was.
-      const remedy = admission.reason === 'over-slot'
-        ? 'chờ một slot trống rồi gửi lại (hoặc nâng maxParallel)'
-        : 'chờ tài nguyên cpu/đĩa rồi gửi lại';
-      throw new Error(`todo #${id}: ${admission.detail}; ${remedy} — request không được xếp hàng`);
-    }
-
-    // Only a terminal that proves it runs this todo's agent may be typed into; a plain shell never is.
-    const own = ownAgentTerminals(item, cmd, run);
-    if (own.length > 1) {
-      throw new Error(`todo #${id}: ${own.length} terminals in ${item.worktreePath} could be its agent; send the request in Orca`);
-    }
-    if (own.length === 1) {
-      typeInto(item, own[0], text, cmd, run, 'the request');
-      recordSend(item, text, 'terminal', now);
-      reopenBlockedReview(item);
-      // The old conclusion is not this turn's answer: a stale `done`/report would read as finished
-      // on the very next status tick, before the worker has done anything at all.
-      resetWorkerRun(home, item.id, now);
+      // The text the caller just typed is kept on the todo; the item itself does not change state,
+      // so the next pass can hand it over exactly like a fresh `send`.
+      item.pendingSend = { at: new Date(now).toISOString(), text, via: 'launch', reason: admission.detail };
       saveTodos(home, queue);
-      return { item, via: 'terminal', terminal: own[0], agentHandle: own[0] };
+      return { item, via: 'queued' as const, terminal: null, agentHandle: null };
     }
 
-    warnLegacyModelFields(home, item, log, 'runner');
-    const effective = resolveRunner(capacity.registry, item, queue);
-    const model = effective.model;
-    if (!model) throw new Error(`todo #${id}: ${missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model'])}`);
-    const args = [
-      'agent', 'launch',
-      '--agent', item.agent,
-      '--worktree', `path:${item.worktreePath}`,
-      '--surface', 'terminal',
-      '--model', model,
-    ];
-    if (effective.effort) args.push('--effort', effective.effort);
-    args.push('--prompt', buildContinuePrompt(item, text), '--json');
-    const launched = launchWithReplay({ cmd, run }, args, 'agent launch');
-    requireDelivered(launched, 'Orca started the agent but the request');
-    item.model = model;
-    item.effort = effective.effort;
-    item.orcaSessionId = launched.orcaSessionId;
-    item.operationId = launched.operationId;
-    recordSend(item, text, 'launch', now);
-    reopenBlockedReview(item);
-    // A fresh session starts its own record; the concluded one must not be shown against it.
-    clearRun(home, item.id);
-    saveTodos(home, queue);
-    return { item, via: 'launch', terminal: null, agentHandle: launched.agentHandle };
+    return { item, ...deliverSend(home, queue, item, text, { cmd, run, registry: capacity.registry, now, log }) };
   });
 }
 
@@ -4913,6 +5037,11 @@ export function todoShowLines(
     }
   }
   if (item.notifyThread) lines.push(notifyShowLine(item, queue));
+  if (item.pendingSend) {
+    const why = item.pendingSend.reason ? ` — ${shorten(item.pendingSend.reason, 120)}` : '';
+    lines.push(`     send    chờ slot từ ${item.pendingSend.at}${why}`);
+    lines.push(`        ↳ ${shorten(item.pendingSend.text, 160)}`);
+  }
   const review = item.review;
   if (!review) {
     lines.push('     review: -');
