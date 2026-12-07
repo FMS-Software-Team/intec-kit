@@ -737,12 +737,18 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
       i.verify ? `${i.verify.state}${i.verifySlot === undefined ? '' : `@${i.verifySlot}`}` : '-',
       reviewStateLabel(i.review?.state ?? null),
       // A follow-up waiting for a slot; the next `todo run` sends it.
-      i.pendingSend ? `chờ ${i.pendingSend.at.slice(11, 16)}` : '-',
+      i.pendingSend ? `chờ ${clockOf(i.pendingSend.at)}` : '-',
       // A short marker only; the full error stays in the note column and in list --json.
       notifyMarker(i),
       i.state === 'running' && i.needsInput ? `intec todo ask / reply ${i.id}` : i.error ?? '',
     ]),
   ));
+}
+
+/** Local wall-clock HH:MM of a queue timestamp; an unparsable one prints no time at all. */
+function clockOf(iso: string): string {
+  const at = Date.parse(iso);
+  return Number.isFinite(at) ? new Date(at).toTimeString().slice(0, 5) : '?';
 }
 
 /** Table cell for the review column: absent means no review, `queued` reads as waiting. */

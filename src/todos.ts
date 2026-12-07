@@ -1343,6 +1343,8 @@ export function approveTodo(home: string, id: number): { item: TodoItem; unlocke
     }
     item.state = 'approved';
     item.error = null;
+    // The approval is the newer decision; a request typed before it must not revive the todo.
+    item.pendingSend = undefined;
     // A review still marked open is history now, not a conversation anybody is waiting for.
     settleOpenReview(item);
     const unlocked = queue.items.filter((i) => i.state === 'ready' && i.after.includes(id) && isEligible(i, queue.items));
@@ -1359,6 +1361,8 @@ export function cancelTodo(home: string, id: number): TodoItem {
       throw new Error(`todo #${id} is ${item.state}; stop the agent in Orca before cancelling a running todo`);
     }
     item.state = 'cancelled';
+    // A request typed before the cancellation must never be sent afterwards.
+    item.pendingSend = undefined;
     settleOpenReview(item);
     saveTodos(home, queue);
     return item;
@@ -1378,6 +1382,8 @@ export function retryTodo(home: string, id: number): TodoItem {
     item.orcaSessionId = null;
     item.operationId = null;
     item.branch = null;
+    // A fresh attempt starts from the brief, and the old worktree a queued request needs is gone.
+    item.pendingSend = undefined;
     clearVerifyResult(item);
     // A new attempt gets a fresh notify budget; otherwise a gave-up item never reports again.
     item.notifyGaveUp = undefined;
@@ -2090,6 +2096,11 @@ function fillSlots(
   }
 }
 
+/** A queued request may only go out while the todo could still accept a send at all. */
+function sendableNow(item: TodoItem): boolean {
+  return (item.state === 'done' || item.state === 'failed') && Boolean(item.worktreePath);
+}
+
 /**
  * Sends the requests that were typed while no slot was free. A queued follow-up re-enters the same
  * worktree it never left, so it costs a slot but creates no worktree. They go first, because their
@@ -2115,6 +2126,14 @@ function flushPendingSends(
   for (const item of waiting) {
     const pending = item.pendingSend;
     if (!pending) continue;
+    if (!sendableNow(item)) {
+      // The todo was approved, cancelled or retried after the request was typed: the state change
+      // is the newer decision, so the waiting request is dropped instead of reviving the todo.
+      item.pendingSend = undefined;
+      saveTodos(home, queue);
+      log(`todo #${item.id}: bỏ request đang chờ (${pending.at}) vì todo đã ${item.state}`);
+      continue;
+    }
     const admission = admissionFor(capacity, queue, item);
     if (!admission.ok) {
       if (pending.reason !== admission.detail) {
@@ -3519,13 +3538,11 @@ export interface SendContext {
 /** `done` always qualifies; a `failed` todo only when it still has the worktree to continue in. */
 function assertSendable(item: TodoItem): void {
   if (item.state === 'done' || item.state === 'failed') {
-    if (!item.worktreePath) {
-      if (item.state === 'failed') {
-        throw new Error(`todo #${item.id} is failed without a worktree; start it again with: intec todo retry ${item.id}`);
-      }
-      throw new Error(`todo #${item.id} is ${item.state} without a worktree; only a worktree from a previous run can take more work`);
+    if (sendableNow(item)) return;
+    if (item.state === 'failed') {
+      throw new Error(`todo #${item.id} is failed without a worktree; start it again with: intec todo retry ${item.id}`);
     }
-    return;
+    throw new Error(`todo #${item.id} is ${item.state} without a worktree; only a worktree from a previous run can take more work`);
   }
   if (item.state === 'running') {
     throw new Error(`todo #${item.id} is running; answer its agent with: intec todo reply ${item.id} "<answer>"`);

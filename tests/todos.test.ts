@@ -1457,6 +1457,58 @@ describe('send more work', () => {
     seed([baseItem(1, { state: 'approved', worktreePath: wt(), pendingSend: { at: '2026-12-05T09:30:00.000Z', text: 'old', via: 'launch', reason: 'busy' } })]);
     expect(() => sendTodo(home, 1, 'x', { run: orca.run, cmd: 'orca-ide' })).toThrow(/intec todo add --after 1/);
   });
+
+  it('drops the waiting request when the todo is approved, cancelled or retried', () => {
+    seed([waiting()], 1);
+    approveTodo(home, 1);
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+
+    seed([waiting()], 1);
+    cancelTodo(home, 1);
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+
+    seed([waiting({ state: 'failed', error: 'boom' })], 1);
+    retryTodo(home, 1);
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+    expect(loadTodos(home).items[0].state).toBe('ready');
+  });
+
+  it('never revives an approved or cancelled todo from a request typed before it', () => {
+    // A queue written before the state change reached it: the pass, not the sender, must drop it.
+    const stale = { at: '2026-12-05T09:30:00.000Z', text: 'sửa validate', via: 'launch' as const, reason: '1/1 slot đang chạy' };
+    const orca = sendOrca({ terminals: [{ handle: 'term_pi', agentIdentity: 'pi' }] });
+    seed([baseItem(1, { state: 'approved', worktreePath: wt(), pendingSend: stale })], 1);
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(orca.sends).toEqual([]);
+    expect(orca.launches).toEqual([]);
+    expect(stateOf(1)).toBe('approved');
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+    expect(logsOf()).toContain('bỏ request đang chờ');
+
+    seed([baseItem(1, { state: 'cancelled', worktreePath: wt(), pendingSend: stale })], 1);
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(orca.sends).toEqual([]);
+    expect(stateOf(1)).toBe('cancelled');
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+
+    // A failed todo that lost its worktree (retry) has nothing to type into either.
+    seed([baseItem(1, { state: 'failed', worktreePath: null, pendingSend: stale })], 1);
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(orca.sends).toEqual([]);
+    expect(stateOf(1)).toBe('failed');
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+  });
+
+  it('dispatches a retried todo into a fresh worktree instead of sending its old request', () => {
+    seed([waiting({ state: 'failed', error: 'boom' })], 1);
+    retryTodo(home, 1);
+    const orca = fakeOrca();
+    const report = runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(report.dispatched).toEqual([1]);
+    expect(orca.creates().map(created)).toEqual(['job-1']);
+    expect(loadTodos(home).items[0].worktreePath).toBe(worktreeFor('job-1'));
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+  });
 });
 
 describe('report to the chat thread', () => {
