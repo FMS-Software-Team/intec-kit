@@ -11,6 +11,7 @@ import { configPath, loadConfig } from './config.js';
 import { planAgent, applyPlan, type ApplyOptions, type Planned } from './sync.js';
 import { applyPackages, packageSource, parseSource, planPackages, type PackageRow } from './packages.js';
 import { renderTable } from './table.js';
+import { previewLabel } from './preview.js';
 import { LOCKFILE_NAME } from './lockfile.js';
 import {
   findOnPath, listOrcaRepos, loadRegistry, registryPath, resolveOrcaExecutable, resolveProjects,
@@ -21,6 +22,7 @@ import {
   addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile, requireTodo,
   replyTodo, resolveReviewer, resolveRunner, resolveTimer, retryTodo, reviewTodo, runQueue, sendTodo,
   startReviewAttempt,
+  runPreviewPass, testTodo,
   todosNeedingInput, todosPath, todoShowLines, unblockTodo, updateQueueSettings, verifyConfigOf, verifyTodo,
   waitForTodos, REVIEW_DEFAULT_ROUNDS, REVIEW_MAX_ROUNDS, REVIEW_MAX_TURN_TIMEOUT_S, REVIEW_MIN_ROUNDS,
   REVIEW_MIN_TURN_TIMEOUT_S, TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
@@ -476,6 +478,8 @@ commands:
                         ~/.config/intec/projects.yaml hoặc đặt defaults ở intec web (Cài đặt)
   verify <id>           run the project's own verify: up/health/seed/test/down in the worker's
                         worktree, QA_* env, exit code decides (--json, --dry-run prints the plan)
+  test <id>             one AI tester run against the todo's Coolify preview; the queue owns the
+                        verdict and the evidence, and a stale --round is a no-op
   stack list            QA stacks (intec.qa=1) plus containers that look like forgotten stacks;
                         read only, nothing is ever removed by this command
   stack reap [--apply]  dry run by default: print the stacks the five reaper conditions pick;
@@ -498,7 +502,9 @@ commands:
   run                   one pass: reconcile running agents, then dispatch to fill slots;
                         reports done/failed/questions to each --notify-thread, one
                         message per thread; after defaults.notify.maxAttempts failures
-                        (1..10, default 3) the event is marked notifyGaveUp and not retried
+                        (1..10, default 3) the event is marked notifyGaveUp and not retried;
+                        then one step of each Coolify project's preview flow (push, draft PR,
+                        preview build, AI test, review, PR ready)
   timer show            print the dispatch schedule: seconds between passes and the run window
   timer set             change it: [--interval <${TIMER_INTERVAL_MIN}-${TIMER_INTERVAL_MAX}>] [--window <HH:MM-HH:MM>|off]
                         (off or an empty window means 24/7; the next pass picks it up)
@@ -807,7 +813,7 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
     ['id', 'state', 'projects', 'name', 'model', 'after', 'worktree', 'verify', 'review', 'send', 'notify', 'note'],
     items.map((i) => [
       `#${i.id}`,
-      i.state === 'running' && i.needsInput ? 'running (chờ bạn)' : i.state,
+      todoStateCell(i),
       i.projects.join(','),
       i.name,
       // Runner model of the next run; a reviewer that uses the same one adds nothing.
@@ -823,6 +829,13 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
       i.state === 'running' && i.needsInput ? `intec todo ask / reply ${i.id}` : i.error ?? '',
     ]),
   ));
+}
+
+/** The state cell: a preview substate rides beside the top-level state, nothing else changes. */
+function todoStateCell(item: TodoItem): string {
+  const label = previewLabel(item.preview);
+  if (item.preview) return label ? `${item.state} (${label})` : item.state;
+  return item.state === 'running' && item.needsInput ? 'running (chờ bạn)' : item.state;
 }
 
 /** Local wall-clock HH:MM of a queue timestamp; an unparsable one prints no time at all. */
@@ -967,7 +980,8 @@ function todoNotifyTest(home: string, flags: Record<string, string | boolean>): 
   console.log('notify: dry-run ok — nothing was sent');
 }
 
-function todoRun(home: string): void {  const report = runQueue(home, { log: (line) => console.log(line) });
+async function todoRun(home: string): Promise<void> {
+  const report = runQueue(home, { log: (line) => console.log(line) });
   const queue = loadTodos(home);
   for (const id of report.dispatched) {
     const item = queue.items.find((i) => i.id === id);
@@ -981,6 +995,23 @@ function todoRun(home: string): void {  const report = runQueue(home, { log: (li
     console.log(`  interrupted: ${report.interrupted.map((n) => `#${n}`).join(', ')} — check Orca, then retry`);
   }
   console.log(`slots: ${report.active}/${report.maxParallel}`);
+  // The preview flow talks HTTP, so it runs after the synchronous dispatch part of the pass.
+  const preview = await runPreviewPass(home, { log: (line) => console.log(line) });
+  if (preview.advanced.length) console.log(`  preview: ${preview.advanced.map((n) => `#${n}`).join(', ')}`);
+}
+
+/** One tester run; the detached child the queue spawned calls exactly this. */
+function todoTest(home: string, arg: string | undefined, flags: Record<string, string | boolean>): void {
+  const usage = 'usage: intec todo test <id> [--round <n>]';
+  const id = parseTodoId(arg, usage);
+  const rawRound = optionalFlag(flags, 'round');
+  const round = rawRound === null ? undefined : Number(rawRound);
+  if (round !== undefined && (!Number.isInteger(round) || round <= 0)) {
+    throw new Error(`--round must be a positive integer, got "${rawRound}"`);
+  }
+  const item = testTodo(home, id, { round, log: (line) => console.log(line) });
+  const queue = loadTodos(home);
+  for (const line of todoShowLines(item, queue, readRegistry(home).registry)) console.log(line);
 }
 
 /** `intec todo timer`: the dispatch schedule the `intec web` runner reads on every pass. */
@@ -1109,7 +1140,9 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       todoSend(home, flags, positional.slice(1));
       return;
     case 'run':
-      todoRun(home);
+      return todoRun(home);
+    case 'test':
+      todoTest(home, arg, flags);
       return;
     case 'timer':
       todoTimer(home, flags, positional.slice(1));

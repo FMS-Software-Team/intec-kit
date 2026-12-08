@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
@@ -15,6 +15,16 @@ import {
   execOrca, findOnPath, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolveProjects,
   type OrcaRepo, type OrcaRun, type ProjectEntry, type ProjectRegistry,
 } from './projects.js';
+import {
+  PREVIEW_PHASES, acceptanceCriteriaOf, blockLabel, buildTesterPrompt, defaultGit,
+  drivePreview, enforceEvidence, parseVerdict, previewLabel, reportDirOf, testerEnv, testerLogPath,
+  worktreeDirty,
+  type EvidenceOutcome, type PreviewOptions, type PreviewStore, type TodoPreview,
+} from './preview.js';
+import {
+  loadTestAccount, previewBaseUrl,
+  type CoolifyProjectConfig,
+} from './coolify.js';
 import {
   VERIFY_COST_DEFAULTS, capacityOf, pickVerifySlot,
   runVerifyPlan, spawnCommandRunner, execDocker, defaultStatfs, diskGate, verifyEnv, verifyOutDir,
@@ -206,6 +216,8 @@ export interface TodoItem {
   verifySlot?: number;
   /** Directory holding run.log and whatever evidence the project writes. */
   verifyOut?: string;
+  /** The optional Coolify preview + AI test substate; absent means this project never opted in. */
+  preview?: TodoPreview;
   /** Last send error, so a broken notify path is visible from `todo list` instead of the service log. */
   notifyError?: string;
   /** Failed sends since the last success; absent when the last send worked. */
@@ -752,6 +764,7 @@ function parseItem(raw: unknown, where: string): TodoItem {
   const verify = o.verify === undefined ? null : parseVerifyResult(o.verify, `${where}.verify`);
   const verifySlot = o.verifySlot === undefined ? undefined : optionalCount(o.verifySlot, `${where}.verifySlot`);
   const verifyOut = optionalString(o.verifyOut);
+  const preview = o.preview === undefined ? null : parsePreviewResult(o.preview, `${where}.preview`);
   return {
     id,
     projects: stringList(o.projects, `${where}.projects`),
@@ -786,6 +799,7 @@ function parseItem(raw: unknown, where: string): TodoItem {
     ...(verify ? { verify } : {}),
     ...(verifySlot === undefined ? {} : { verifySlot }),
     ...(verifyOut ? { verifyOut } : {}),
+    ...(preview ? { preview } : {}),
   };
 }
 
@@ -925,6 +939,77 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.verify ? { verify: item.verify } : {}),
     ...(item.verifySlot === undefined ? {} : { verifySlot: item.verifySlot }),
     ...(item.verifyOut ? { verifyOut: item.verifyOut } : {}),
+    ...(item.preview ? { preview: serializePreview(item.preview) } : {}),
+  };
+}
+
+/** Only the fields the YAML carries survive, so a todo gains no empty preview block. */
+function serializePreview(preview: TodoPreview): Record<string, unknown> {
+  return {
+    phase: preview.phase,
+    round: preview.round,
+    maxRounds: preview.maxRounds,
+    ...(preview.prNumber === undefined ? {} : { prNumber: preview.prNumber }),
+    ...(preview.prUrl ? { prUrl: preview.prUrl } : {}),
+    ...(preview.headSha ? { headSha: preview.headSha } : {}),
+    ...(preview.deploymentUuid ? { deploymentUuid: preview.deploymentUuid } : {}),
+    ...(preview.deploymentUrl ? { deploymentUrl: preview.deploymentUrl } : {}),
+    ...(preview.previewHost ? { previewHost: preview.previewHost } : {}),
+    ...(preview.previewUrl ? { previewUrl: preview.previewUrl } : {}),
+    ...(preview.buildStartedAt ? { buildStartedAt: preview.buildStartedAt } : {}),
+    ...(preview.buildFinishedAt ? { buildFinishedAt: preview.buildFinishedAt } : {}),
+    ...(preview.lastPollAt ? { lastPollAt: preview.lastPollAt } : {}),
+    ...(preview.consecutiveApiFailures === undefined ? {} : { consecutiveApiFailures: preview.consecutiveApiFailures }),
+    ...(preview.warned75 ? { warned75: true } : {}),
+    ...(preview.blockedReason ? { blockedReason: preview.blockedReason } : {}),
+    ...(preview.testing ? { testing: preview.testing } : {}),
+    ...(preview.lastTest ? { lastTest: preview.lastTest } : {}),
+    ...(preview.baseline ? { baseline: preview.baseline } : {}),
+    ...(preview.inconclusive === undefined ? {} : { inconclusive: preview.inconclusive }),
+    ...(preview.cleanedAt ? { cleanedAt: preview.cleanedAt } : {}),
+    ...(preview.logPath ? { logPath: preview.logPath } : {}),
+  };
+}
+
+/** A preview block written by an older (or newer) build must still load, but never as nonsense. */
+function parsePreviewResult(raw: unknown, where: string): TodoPreview {
+  const o = asRecord(raw, where);
+  const phase = requiredString(o.phase, `${where}.phase`) as TodoPreview['phase'];
+  if (!PREVIEW_PHASES.includes(phase)) {
+    throw new Error(`${where}.phase "${phase}" is unknown (expected: ${PREVIEW_PHASES.join(', ')})`);
+  }
+  const round = o.round === undefined ? 0 : optionalCount(o.round, `${where}.round`) as number;
+  const maxRounds = o.maxRounds === undefined ? 3 : optionalCount(o.maxRounds, `${where}.maxRounds`) as number;
+  const prNumber = o.prNumber === undefined ? undefined : optionalCount(o.prNumber, `${where}.prNumber`);
+  const testing = o.testing && typeof o.testing === 'object' ? o.testing as TodoPreview['testing'] : undefined;
+  const lastTest = o.lastTest && typeof o.lastTest === 'object' ? o.lastTest as TodoPreview['lastTest'] : undefined;
+  const baseline = o.baseline && typeof o.baseline === 'object' ? o.baseline as TodoPreview['baseline'] : undefined;
+  const str = (key: string): string | undefined => optionalString(o[key]) ?? undefined;
+  const num = (key: string): number | undefined => (o[key] === undefined ? undefined : optionalCount(o[key], `${where}.${key}`));
+  const blockedReason = optionalString(o.blockedReason) ?? undefined;
+  return {
+    phase,
+    round,
+    maxRounds,
+    ...(prNumber === undefined ? {} : { prNumber }),
+    ...(str('prUrl') ? { prUrl: str('prUrl') as string } : {}),
+    ...(str('headSha') ? { headSha: str('headSha') as string } : {}),
+    ...(str('deploymentUuid') ? { deploymentUuid: str('deploymentUuid') as string } : {}),
+    ...(str('deploymentUrl') ? { deploymentUrl: str('deploymentUrl') as string } : {}),
+    ...(str('previewHost') ? { previewHost: str('previewHost') as string } : {}),
+    ...(str('previewUrl') ? { previewUrl: str('previewUrl') as string } : {}),
+    ...(str('buildStartedAt') ? { buildStartedAt: str('buildStartedAt') as string } : {}),
+    ...(str('buildFinishedAt') ? { buildFinishedAt: str('buildFinishedAt') as string } : {}),
+    ...(str('lastPollAt') ? { lastPollAt: str('lastPollAt') as string } : {}),
+    ...(num('consecutiveApiFailures') === undefined ? {} : { consecutiveApiFailures: num('consecutiveApiFailures') }),
+    ...(o.warned75 === true ? { warned75: true } : {}),
+    ...(blockedReason ? { blockedReason: blockedReason as TodoPreview['blockedReason'] } : {}),
+    ...(testing ? { testing } : {}),
+    ...(lastTest ? { lastTest } : {}),
+    ...(baseline ? { baseline } : {}),
+    ...(num('inconclusive') === undefined ? {} : { inconclusive: num('inconclusive') }),
+    ...(str('cleanedAt') ? { cleanedAt: str('cleanedAt') as string } : {}),
+    ...(str('logPath') ? { logPath: str('logPath') as string } : {}),
   };
 }
 
@@ -1398,7 +1483,9 @@ export function cancelTodo(home: string, id: number): TodoItem {
   return withLock(home, () => {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id);
-    if (!['ready', 'failed', 'blocked', 'done'].includes(item.state)) {
+    const cancelable = ['ready', 'failed', 'blocked', 'done'];
+    // A Coolify todo waits in `work-done` while its preview builds, so it must still be cancelable.
+    if (!cancelable.includes(item.state) && !(item.state === 'work-done' && item.preview)) {
       throw new Error(`todo #${id} is ${item.state}; stop the agent in Orca before cancelling a running todo`);
     }
     item.state = 'cancelled';
@@ -1426,6 +1513,8 @@ export function retryTodo(home: string, id: number): TodoItem {
     // A fresh attempt starts from the brief, and the old worktree a queued request needs is gone.
     item.pendingSend = undefined;
     clearVerifyResult(item);
+    // A new attempt starts a new preview flow; the old PR/shape must not be reused blindly.
+    item.preview = undefined;
     // A new attempt gets a fresh notify budget; otherwise a gave-up item never reports again.
     item.notifyGaveUp = undefined;
     item.notifyAttempts = undefined;
@@ -1443,6 +1532,11 @@ export function unblockTodo(home: string, id: number): TodoItem {
     item.state = 'ready';
     item.error = null;
     clearVerifyResult(item);
+    if (item.preview) {
+      // Keep the PR and preview pointer, but drop the terminal reason so the flow may resume.
+      const { blockedReason: _reason, ...rest } = item.preview;
+      item.preview = { ...rest, phase: 'preview-building' };
+    }
     saveTodos(home, queue);
     return item;
   });
@@ -1636,6 +1730,8 @@ export interface RunOptions {
   spawnReview?: ReviewSpawn;
   /** Test seam: whether a pid is still alive (the reconcile decides by this). */
   pidAlive?: (pid: number) => boolean;
+  /** Test seam: the Coolify adapter, git/gh/health probes and tester spawn of the preview flow. */
+  preview?: PreviewOptions;
 }
 
 function makeContext(home: string, options: RunOptions): DispatchContext {
@@ -1669,6 +1765,13 @@ export function verifyConfigOf(registry: ProjectRegistry | null, item: TodoItem)
   if (!registry) return null;
   const name = item.projects[0];
   return registry.sessions.find((e) => e.name === name)?.verify ?? null;
+}
+
+/** The project's `coolify:` block, or null when this todo's project never opted in. */
+export function coolifyConfigOf(registry: ProjectRegistry | null, item: TodoItem): CoolifyProjectConfig | null {
+  if (!registry) return null;
+  const name = item.projects[0];
+  return registry.sessions.find((e) => e.name === name)?.coolify ?? null;
 }
 
 export interface RegistryRead {
@@ -1981,6 +2084,7 @@ function withinSendGrace(item: TodoItem, now: number): boolean {
 
 export interface FinishContext {
   verifyOf: (item: TodoItem) => VerifyConfig | null;
+  coolifyOf: (item: TodoItem) => CoolifyProjectConfig | null;
   gitStatus: (worktree: string) => string;
   /** Set when the registry itself is broken: nothing can be decided, so nothing counts as done. */
   registryError?: string | null;
@@ -1990,6 +2094,7 @@ function finishContext(home: string, options: RunOptions, log: (line: string) =>
   const read = registryFor(home, log);
   return {
     verifyOf: (item) => verifyConfigOf(read.registry, item),
+    coolifyOf: (item) => coolifyConfigOf(read.registry, item),
     gitStatus: options.gitStatus ?? defaultGitStatus,
     registryError: read.error,
   };
@@ -2058,7 +2163,10 @@ function settleFinished(item: TodoItem, finish: FinishContext, report: RunReport
     return;
   }
   if (!finish.verifyOf(item)) {
-    item.state = 'done';
+    // A Coolify project is not done when the worker stops: the queue still pushes, builds a
+    // preview and tests it. It waits in `work-done`, which is the substate holder (R4).
+    item.state = finish.coolifyOf(item) ? 'work-done' : 'done';
+    item.error = null;
     report.completed.push(item.id);
     return;
   }
@@ -2075,7 +2183,7 @@ function settleFinished(item: TodoItem, finish: FinishContext, report: RunReport
     report.blocked.push(item.id);
     return;
   }
-  item.state = 'done';
+  item.state = finish.coolifyOf(item) ? 'work-done' : 'done';
   item.error = null;
   report.completed.push(item.id);
 }
@@ -2787,11 +2895,327 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
   return pass.report;
 }
 
+// ---------------------------------------------------------------------------
+// the optional Coolify preview flow
+//
+// The queue drives it one step per pass, outside the queue lock: push, draft PR, preview build,
+// AI tester, fix loop, review, PR ready. Nothing here changes a non-Coolify todo.
+
+/** One store per todo: every write re-reads the queue, so a slow network call never clobbers it. */
+function previewStoreFor(home: string, id: number): PreviewStore {
+  const read = (): TodoItem | null => loadTodos(home).items.find((item) => item.id === id) ?? null;
+  return {
+    read,
+    snapshot: () => loadTodos(home),
+    update: (mutate) => withLock(home, () => {
+      const queue = loadTodos(home);
+      const item = queue.items.find((entry) => entry.id === id);
+      if (!item) return null;
+      const before = JSON.stringify(item);
+      mutate(item, queue);
+      if (JSON.stringify(item) !== before) saveTodos(home, queue);
+      return item;
+    }),
+  };
+}
+
+export interface PreviewPassReport {
+  /** Ids whose preview moved this pass. */
+  advanced: number[];
+}
+
+/**
+ * Drives every opted-in todo one step. Kept separate from `runQueue` so the existing synchronous
+ * dispatch path (and every caller of it) is untouched.
+ */
+export async function runPreviewPass(home: string, options: RunOptions = {}): Promise<PreviewPassReport> {
+  const log = options.log ?? (() => {});
+  if (!fs.existsSync(todosPath(home))) return { advanced: [] };
+  const read = registryFor(home, log);
+  const queue = loadTodos(home);
+  const ids = queue.items
+    .filter((item) => coolifyConfigOf(read.registry, item) && (item.preview || item.state === 'work-done'))
+    .map((item) => item.id);
+  const advanced: number[] = [];
+  for (const id of ids) {
+    try {
+      const result = await drivePreview(previewStoreFor(home, id), {
+        ...(options.preview ?? {}),
+        homeForRead: home,
+        configOf: (entry) => coolifyConfigOf(read.registry, entry),
+        reviewEnabled: (entry) => resolveReview(entry, queue).enabled,
+        now: options.now ?? Date.now,
+        log,
+      });
+      if (!['waiting', 'waiting-poll', 'testing', 'review-pending', 'no-config'].includes(result.action)) {
+        advanced.push(id);
+        log(`todo #${id}: preview ${result.action}`);
+      }
+    } catch (e) {
+      log(`todo #${id}: preview lỗi: ${errorText(e)}`);
+    }
+  }
+  return { advanced };
+}
+
+export interface TesterAgentInput {
+  prompt: string;
+  cwd: string;
+  env: Record<string, string>;
+  model: string | null;
+  effort: string | null;
+  timeoutMs: number;
+  logPath: string;
+}
+
+export interface TestOptions extends RunOptions {
+  /** Round the detached child was spawned for; a stale round is a no-op. */
+  round?: number;
+  /** Test seam: replace the agent process (the default runs `pi -p` in the worktree). */
+  runAgent?: (input: TesterAgentInput) => { status: number };
+}
+
+/** A tester child must never inherit the Coolify token or a database password. */
+function testerBaseEnv(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (/COOLIFY|API_TOKEN|_SECRET$|_PASSWORD$|DATABASE_URL|PGPASSWORD/i.test(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/** `pi -p <prompt>` in the worker's worktree; output goes to the tester log, never to a terminal. */
+function defaultRunTesterAgent(input: TesterAgentInput): { status: number } {
+  const command = process.env.INTEC_TESTER_COMMAND || 'pi';
+  const args = ['-p', input.prompt];
+  if (input.model) args.push('--model', input.model);
+  if (input.effort) args.push('--effort', input.effort);
+  fs.mkdirSync(path.dirname(input.logPath), { recursive: true });
+  const fd = fs.openSync(input.logPath, 'a');
+  try {
+    const result = spawnSync(command, args, {
+      cwd: input.cwd,
+      env: input.env,
+      encoding: 'utf-8',
+      timeout: input.timeoutMs,
+      stdio: ['ignore', fd, fd],
+    });
+    return { status: typeof result.status === 'number' ? result.status : 1 };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** The fix request a FAIL hands to the worker; evidence paths, never evidence values. */
+export function testFindings(item: TodoItem, outcome: EvidenceOutcome, verdictPath: string): string {
+  const failed = outcome.rows.filter((row) => row.result === 'FAIL' || row.result === 'BLOCKED');
+  return [
+    `AI tester kết luận ${outcome.overall.toUpperCase()} cho todo #${item.id} (vòng ${item.preview?.round ?? 0}/${item.preview?.maxRounds ?? 0}).`,
+    `Verdict: ${verdictPath}`,
+    ...(failed.length
+      ? failed.map((row) => `- ${row.id} ${row.result}: expected ${row.expected || '-'} · actual ${row.actual || '-'} · evidence ${row.evidence || '-'}`)
+      : outcome.reasons.map((reason) => `- ${reason}`)),
+    '',
+    'Sửa đúng các mục trên, chạy test cục bộ nếu có, rồi commit. Queue sẽ push và dựng lại preview để test lại.',
+  ].join('\n');
+}
+
+/**
+ * One tester run: a fresh agent session in the worker's worktree, then the queue judges its
+ * verdict and evidence itself (R8d). It never commits and never edits app config; a dirty worktree
+ * makes the run inconclusive instead of silently passing.
+ */
+export function testTodo(home: string, id: number, options: TestOptions = {}): TodoItem {
+  const log = options.log ?? (() => {});
+  const now = options.now ?? Date.now;
+  let release: () => void;
+  try {
+    release = acquireFileLock(`${reviewLockPath(home, id)}.test`, {
+      label: `intec test #${id}`,
+      hint: 'delete the file only if that tester crashed',
+      stealIfDead: true,
+    });
+  } catch (e) {
+    log(`todo #${id}: ${errorText(e)} — bỏ qua lần test này`);
+    return requireTodo(loadTodos(home), id);
+  }
+  try {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id);
+    const read = registryFor(home, log);
+    const config = coolifyConfigOf(read.registry, item);
+    if (!config) {
+      log(`todo #${id}: dự án không bật coolify — bỏ qua test`);
+      return item;
+    }
+    const preview = item.preview;
+    const testing = preview?.testing;
+    const round = options.round ?? testing?.round;
+    if (!preview || !testing || round === undefined) {
+      log(`todo #${id}: chưa có lượt test nào được xếp — bỏ qua`);
+      return item;
+    }
+    if (testing.round !== round) {
+      log(`todo #${id}: vòng ${round} đã bị thay bằng vòng ${testing.round} — bỏ qua`);
+      return item;
+    }
+    if (preview.phase !== 'ai-testing') {
+      log(`todo #${id}: preview đang ${preview.phase}, không phải ai-testing — bỏ qua`);
+      return item;
+    }
+    const worktree = item.worktreePath;
+    if (!worktree) {
+      log(`todo #${id}: không có worktree để test`);
+      return item;
+    }
+    const account = loadTestAccount(expandHome(config.testAccountFile, home));
+    if (!account.account) {
+      log(`todo #${id}: tài khoản test lỗi: ${account.error}`);
+      return item;
+    }
+    const acceptance = acceptanceCriteriaOf(item.brief);
+    if (!acceptance) {
+      log(`todo #${id}: brief thiếu mục "## Acceptance criteria" có đánh số — không test`);
+      return item;
+    }
+    const tester = resolveReviewer(read.registry, item, queue);
+    const previewUrl = preview.previewUrl
+      ?? (preview.previewHost ? previewBaseUrl(preview.previewHost, config) : null);
+    if (!previewUrl) {
+      log(`todo #${id}: không xác định được URL preview — không test`);
+      return item;
+    }
+    const baseline = preview.baseline
+      ?? { beSha: null, beDeploymentUuid: null, dbSchemaVersion: null };
+    if (!preview.baseline) {
+      withLock(home, () => {
+        const current = loadTodos(home);
+        const stored = current.items.find((entry) => entry.id === id);
+        if (!stored?.preview || stored.preview.testing?.round !== round) return;
+        stored.preview.baseline = baseline;
+        saveTodos(home, current);
+      }, log);
+    }
+    const env = testerEnv({ previewUrl, account: account.account, base: testerBaseEnv() });
+    const reportDir = reportDirOf(worktree);
+    const prompt = buildTesterPrompt({
+      item, config, preview, round,
+      dataPrefix: `ik${id}r${round}-`,
+      acceptanceCriteria: acceptance,
+      testerModel: tester.model ?? tester.agent,
+      reportDir,
+    });
+    const logPath = testerLogPath(home, id, round);
+    log(`todo #${id}: tester vòng ${round}/${preview.maxRounds} bắt đầu (log ${logPath})`);
+    let status = 1;
+    try {
+      status = (options.runAgent ?? defaultRunTesterAgent)({
+        prompt, cwd: worktree, env, model: tester.model, effort: tester.effort,
+        timeoutMs: config.previewTimeoutMin * 60_000, logPath,
+      }).status;
+    } catch (e) {
+      log(`todo #${id}: tester lỗi khi chạy: ${errorText(e)}`);
+    }
+    const verdictPath = path.join(reportDir, 'verdict.md');
+    const verdictText = fs.existsSync(verdictPath) ? fs.readFileSync(verdictPath, 'utf-8') : '';
+    const parsed = parseVerdict(verdictText);
+    const git = options.preview?.git ?? defaultGit;
+    const dirty = worktreeDirty(git, worktree);
+    const started = Date.parse(testing.startedAt);
+    let outcome: EvidenceOutcome;
+    if (status !== 0) {
+      outcome = { overall: 'inconclusive', reasons: [`tester thoát mã ${status}`], rows: parsed.rows };
+    } else if (dirty) {
+      outcome = { overall: 'inconclusive', reasons: ['worktree bẩn sau khi test'], rows: parsed.rows };
+    } else if (verdictText.trim() === '') {
+      outcome = { overall: 'inconclusive', reasons: ['không thấy verdict.md'], rows: parsed.rows };
+    } else {
+      outcome = enforceEvidence(parsed, {
+        dir: reportDir,
+        startMs: Number.isFinite(started) ? started : now(),
+        endMs: now(),
+        expectedSha: testing.sha,
+        todoId: id,
+        round,
+        baseline,
+      });
+    }
+    const settled = withLock(home, () => {
+      const current = loadTodos(home);
+      const stored = requireTodo(current, id);
+      const live = stored.preview;
+      if (!live?.testing || live.testing.deploymentUuid !== testing.deploymentUuid
+        || live.testing.sha !== testing.sha || live.testing.round !== round) {
+        // Another build/round replaced this one; its result belongs to nobody.
+        return stored;
+      }
+      const at = new Date(now()).toISOString();
+      live.lastTest = {
+        deploymentUuid: testing.deploymentUuid,
+        sha: testing.sha,
+        verdict: outcome.overall,
+        at,
+        counted: outcome.overall !== 'inconclusive',
+        ...(outcome.reasons.length ? { reason: outcome.reasons.join(' · ').slice(0, 300) } : {}),
+      };
+      delete live.testing;
+      live.logPath = logPath;
+      if (outcome.overall === 'pass') {
+        live.phase = 'reviewing';
+        stored.state = 'done';
+        stored.error = null;
+      } else if (outcome.overall === 'fail') {
+        if (live.round >= live.maxRounds) {
+          live.blockedReason = 'test fail';
+          stored.state = 'blocked';
+          stored.error = `test fail ${live.round}/${live.maxRounds}`;
+        } else {
+          live.phase = 'fixing';
+          stored.state = 'work-done';
+          stored.error = null;
+        }
+      } else {
+        const attempts = (live.inconclusive ?? 0) + 1;
+        live.inconclusive = attempts;
+        // An inconclusive run is not a counted round; it is retried once, then blocks as infra.
+        live.round = Math.max(0, live.round - 1);
+        if (attempts >= 2) {
+          live.blockedReason = 'infrastructure';
+          stored.state = 'blocked';
+          stored.error = `test inconclusive: ${outcome.reasons[0] ?? 'không rõ'}`;
+        } else {
+          live.phase = 'preview-building';
+          stored.state = 'work-done';
+          stored.error = null;
+        }
+      }
+      saveTodos(home, current);
+      return stored;
+    });
+    log(`todo #${id}: tester vòng ${round} → ${outcome.overall}${outcome.reasons.length ? ` (${outcome.reasons[0]})` : ''}`);
+    if (settled.state === 'work-done' && settled.preview?.phase === 'fixing') {
+      try {
+        sendTodo(home, id, testFindings(settled, outcome, verdictPath), { ...options, replace: true });
+      } catch (e) {
+        log(`todo #${id}: không gửi được findings cho worker: ${errorText(e)} — lượt sau thử lại`);
+      }
+    }
+    return requireTodo(loadTodos(home), id);
+  } finally {
+    release();
+  }
+}
+
 /** Todos whose worker finished but the project's verify step has not concluded yet. */
 export function verifiableIds(queue: TodoQueue): number[] {
   return queue.items
     .filter((i) => i.state === 'work-done' || i.state === 'verify-queued')
     .filter((i) => Boolean(i.worktreePath))
+    // A Coolify todo waits in `work-done` after its verify passed; re-running the commands on
+    // every pass would repeat a full stack for nothing, and only a new commit clears the result.
+    .filter((i) => i.verify?.state !== 'passed')
     .map((i) => i.id);
 }
 
@@ -2925,7 +3349,7 @@ export function verifyTodo(home: string, id: number, options: RunOptions = {}): 
     if (plan.state === 'passed') {
       const changes = worktreeChanges(item.worktreePath, deps.gitStatus);
       if (changes.clean) {
-        item.state = 'done';
+        item.state = coolifyConfigOf(read.registry, item) ? 'work-done' : 'done';
         item.error = null;
       } else {
         item.state = 'blocked';
@@ -3677,6 +4101,8 @@ export interface SendContext {
 
 /** `done` always qualifies; a `failed` todo only when it still has the worktree to continue in. */
 function assertSendable(item: TodoItem): void {
+  // A preview todo pauses in `work-done` between tester rounds; the fix request is its next turn.
+  if (item.state === 'work-done' && item.preview && item.worktreePath) return;
   if (item.state === 'done' || item.state === 'failed') {
     if (sendableNow(item)) return;
     if (item.state === 'failed') {
@@ -5186,6 +5612,20 @@ export function todoShowLines(
       const verdict = path.join(item.verifyOut, 'verdict.md');
       if (fs.existsSync(verdict)) lines.push(`        verdict ${verdict}`);
     }
+  }
+  if (item.preview) {
+    const label = previewLabel(item.preview) ?? item.preview.phase;
+    const pr = item.preview.prNumber ? `  ·  PR #${item.preview.prNumber}` : '';
+    lines.push(`     preview ${label}${pr}`);
+    if (item.preview.previewUrl) lines.push(`        url ${item.preview.previewUrl}`);
+    if (item.preview.deploymentUrl) lines.push(`        deployment ${item.preview.deploymentUrl}`);
+    if (item.preview.headSha) lines.push(`        sha ${item.preview.headSha.slice(0, 12)}`);
+    if (item.preview.lastTest) {
+      const counted = item.preview.lastTest.counted ? 'counted' : 'not counted';
+      lines.push(`        test ${item.preview.lastTest.verdict} (${counted})${item.preview.lastTest.reason ? ` — ${item.preview.lastTest.reason}` : ''}`);
+    }
+    if (item.preview.logPath) lines.push(`        log ${item.preview.logPath}`);
+    if (item.preview.blockedReason) lines.push(`        ✗ ${blockLabel(item) ?? item.preview.blockedReason}`);
   }
   if (item.notifyThread) lines.push(notifyShowLine(item, queue));
   if (item.pendingSend) {

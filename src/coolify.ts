@@ -44,6 +44,8 @@ export interface CoolifyProjectConfig {
   testBackend: string;
   /** Plain-text areas the tester must not modify. */
   forbiddenAreas: string[];
+  /** Optional form-login endpoint the smoke probe may use; absent skips the login half of the probe. */
+  loginPath?: string;
   /** Base branch a draft PR targets. */
   base: string;
 }
@@ -134,6 +136,9 @@ export function parseCoolifyConfig(raw: unknown, where: string): CoolifyProjectC
     testAccountFile: nonEmptyString(o.testAccountFile, `${where}.testAccountFile`),
     testBackend: nonEmptyString(o.testBackend, `${where}.testBackend`),
     forbiddenAreas,
+    ...(o.loginPath === undefined || o.loginPath === null
+      ? {}
+      : { loginPath: nonEmptyString(o.loginPath, `${where}.loginPath`) }),
     base: o.base === undefined || o.base === null ? 'main' : nonEmptyString(o.base, `${where}.base`),
   };
 }
