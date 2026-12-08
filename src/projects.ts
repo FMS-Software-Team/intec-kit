@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
 import { parseCapacity, parseVerifyConfig, type Capacity, type VerifyConfig } from './verify.js';
+import { parseCoolifyConfig, type CoolifyProjectConfig } from './coolify.js';
 
 /**
  * How one project runs an agent: `runner:` for the worker, `review:` for the reviewer that
@@ -25,6 +26,8 @@ export interface ProjectEntry {
   review?: AgentModelConfig;
   /** How this project proves a change works; absent means the verify step is skipped entirely. */
   verify?: VerifyConfig;
+  /** Opt-in PR preview + AI test flow; absent keeps today's queue behaviour exactly. */
+  coolify?: CoolifyProjectConfig;
 }
 
 export interface ProjectRegistry {
@@ -98,6 +101,9 @@ export function loadRegistry(home: string): ProjectRegistry | null {
     }
     if (e.verify !== undefined && e.verify !== null) {
       entry.verify = parseVerifyConfig(e.verify, `${where}.verify`, e.name);
+    }
+    if (e.coolify !== undefined && e.coolify !== null) {
+      entry.coolify = parseCoolifyConfig(e.coolify, `${where}.coolify`);
     }
     return entry;
   });

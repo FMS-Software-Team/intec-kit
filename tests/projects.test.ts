@@ -258,3 +258,34 @@ describe('listOrcaRepos', () => {
     expect(listOrcaRepos()).toEqual([{ id: 'r1', path: '/p' }]);
   });
 });
+
+describe('coolify opt-in in the registry', () => {
+  it('parses the block and leaves a project without one untouched', () => {
+    writeRegistry(`version: 1
+sessions:
+  - name: tms-web
+    cwd: ~/work/web
+    role: dev
+    coolify:
+      appUuid: app-210
+      previewHostTemplate: intectest.pr{{pr_id}}.tms-web.example.test
+      testAccountFile: ~/.config/intec/test-accounts/tms-web.json
+      testBackend: tms
+      basePath: /tms
+      httpsPort: 9443
+  - { name: plain, cwd: ~/work/be, role: dev }
+`);
+    const reg = loadRegistry(home)!;
+    const web = reg.sessions.find((s) => s.name === 'tms-web')!;
+    expect(web.coolify).toMatchObject({
+      appUuid: 'app-210', maxTestRounds: 3, previewTimeoutMin: 40, fallbackPollMin: 5,
+      basePath: '/tms', healthPath: '/tms', httpsPort: 9443, testBackend: 'tms',
+    });
+    expect(reg.sessions.find((s) => s.name === 'plain')!.coolify).toBeUndefined();
+  });
+
+  it('rejects a malformed block instead of ignoring it', () => {
+    writeRegistry('version: 1\nsessions:\n  - { name: a, cwd: /x, coolify: { appUuid: "" } }\n');
+    expect(() => loadRegistry(home)).toThrow(/sessions\[0\]\.coolify/);
+  });
+});
