@@ -3484,7 +3484,51 @@ function shortHash(value: string, chars = 8): string {
  * `done#<n>` / `failed#<n>` / `ask#<n>:<hash>` / `review-agreed#<attempt>`; `<n>` counts
  * follow-ups, so work handed to a finished worker by `todo send` reports its next ending too.
  */
-type NotifyKind = 'done' | 'failed' | 'ask' | 'review-agreed' | 'review-blocked';
+type NotifyKind = 'done' | 'failed' | 'ask' | 'review-agreed' | 'review-blocked'
+  | 'preview-build' | 'preview-test' | 'preview-fix' | 'preview-ready' | 'preview-blocked';
+
+/** One reportable preview change, with the Vietnamese label the PO asked for (R14). */
+function previewNotify(item: TodoItem): { kind: NotifyKind; key: string; line: string } | null {
+  const preview = item.preview;
+  if (!preview) return null;
+  const pr = preview.prNumber ? `PR #${preview.prNumber}` : 'PR ?';
+  const url = preview.previewUrl ? ` · ${preview.previewUrl}` : '';
+  if (preview.blockedReason) {
+    const label = blockLabel(item) ?? preview.blockedReason;
+    const why = item.error ? ` · ${shorten(item.error, NOTIFY_ERROR_MAX)}` : '';
+    return {
+      kind: 'preview-blocked',
+      key: `preview-blocked#${label}`,
+      line: `#${item.id} Bị chặn: ${label} · ${item.projects[0] ?? ''} · ${pr}${why}`,
+    };
+  }
+  switch (preview.phase) {
+    case 'preview-building':
+      return preview.deploymentUuid
+        ? { kind: 'preview-build', key: `preview-build#${preview.deploymentUuid}`, line: `#${item.id} Đang build preview · ${pr}${url}` }
+        : null;
+    case 'ai-testing':
+      return {
+        kind: 'preview-test',
+        key: `preview-test#${preview.round}`,
+        line: `#${item.id} AI đang test (${Math.min(preview.round, preview.maxRounds)}/${preview.maxRounds}) · ${pr}${url}`,
+      };
+    case 'fixing':
+      return {
+        kind: 'preview-fix',
+        key: `preview-fix#${preview.round}`,
+        line: `#${item.id} Worker đang sửa (${Math.min(preview.round, preview.maxRounds)}/${preview.maxRounds}) · ${pr}`,
+      };
+    case 'pr-ready':
+      return {
+        kind: 'preview-ready',
+        key: `preview-ready#${preview.prNumber ?? 0}`,
+        line: `#${item.id} PR sẵn sàng · ${pr}${url}`,
+      };
+    default:
+      return null;
+  }
+}
 
 function eventKey(item: TodoItem, kind: NotifyKind, question: string | null): string {
   if (kind === 'review-agreed' || kind === 'review-blocked') return `${kind}#${item.review?.attempt ?? 1}`;
@@ -3537,8 +3581,8 @@ export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
     const thread = normalizeOptional(item.notifyThread) ?? normalizeOptional(queue.defaults?.notifyThread);
     if (!thread) continue;
     const reported = new Set(item.notified ?? []);
-    const add = (kind: NotifyKind, line: string): void => {
-      const key = eventKey(item, kind, kind === 'ask' ? item.question ?? null : null);
+    const add = (kind: NotifyKind, line: string, explicitKey?: string): void => {
+      const key = explicitKey ?? eventKey(item, kind, kind === 'ask' ? item.question ?? null : null);
       if (reported.has(key)) return;
       // A gave-up event stays unsent until the attempt (or the thread) changes; a record written
       // before the key existed keeps the old behaviour of stopping every event of that todo.
@@ -3546,6 +3590,14 @@ export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
         || item.notifyGaveUpKey === `${thread}|${key}`)) return;
       out.push({ item, thread, key, line });
     };
+    if (item.preview) {
+      const preview = previewNotify(item);
+      if (preview) add(preview.kind, preview.line, preview.key);
+      // A Coolify todo reports its own substate: a generic done/failed line would duplicate it.
+      const terminal = item.state === 'blocked' || item.state === 'cancelled' || item.preview.phase === 'pr-ready';
+      if (preview && terminal) continue;
+      if (item.state === 'work-done' || item.state === 'done' || item.state === 'running') continue;
+    }
     if (item.state === 'done') {
       if (!reviewEnabled(item, queue)) {
         add('done', doneLine(item));

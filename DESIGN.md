@@ -47,6 +47,10 @@ Loopback agent control room for local Orca worktrees, queued briefs, and strict 
 - Verified viewports: `375x812` (mobile cards + slide-over nav drawer), `768x1024` (tablet drawer + responsive layout), `1440x900` (desktop 240px/64px collapsible sidebar).
 - Touch devices (`pointer: coarse`): interactive controls expand to `>= 44px` height.
 
+## Coolify preview surface
+- The todo status cell shows the preview substate as text next to the queue state (`work-done · Preview` style, never color alone): `Đang build preview`, `AI test N/M`, `Worker sửa N/M`, `Đang review`, `PR sẵn sàng`.
+- Settings carries exactly one "Coolify connection" section: URL, API token, webhook token, optional expiry, a `Test connection` action and the webhook path template. Tokens render as masked placeholders (`••••1234`) and are never sent back by the API.
+
 ## Copy & UX Rules
 - Vietnamese with full diacritics, verb-first action labels (`Lưu cài đặt`, `Thêm dự án`, `Xoá bộ lọc`).
 - Zero em-dashes (`—`) in visible UI copy; use `·`, `:`, or plain sentences.

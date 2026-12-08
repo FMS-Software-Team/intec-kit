@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { registryPath } from '../src/projects.js';
 import {
-  loadTodos, runPreviewPass, saveTodos, testTodo, type TodoItem, type TodoQueue,
+  buildNotificationText, loadTodos, pendingNotifications, runPreviewPass, saveTodos, testTodo,
+  type TodoItem, type TodoQueue,
 } from '../src/todos.js';
 import {
   DATA_PREFIX, type GhRun, type GitResult, type GitRun, type HealthProbe, type PreviewOptions,
@@ -469,5 +470,43 @@ items:
     }
     expect(fs.existsSync(coolifyEventsPath(home))).toBe(true);
     expect(loadCoolifyEvents(home).events).toHaveLength(5);
+  });
+});
+
+describe('notify labels for the preview substate', () => {
+  function lineFor(preview: TodoItem['preview'], overrides: Partial<TodoItem> = {}): string {
+    const queue: TodoQueue = {
+      version: 1, maxParallel: 2,
+      items: [item({ state: 'work-done', notifyThread: 'thread-1', preview, ...overrides })],
+    };
+    const events = pendingNotifications(queue);
+    expect(events).toHaveLength(1);
+    return buildNotificationText(events);
+  }
+
+  it('uses the Vietnamese labels the PO asked for', () => {
+    expect(lineFor({ phase: 'preview-building', round: 0, maxRounds: 3, prNumber: 210, deploymentUuid: 'dep-1' }))
+      .toContain('Đang build preview');
+    expect(lineFor({ phase: 'ai-testing', round: 1, maxRounds: 3, prNumber: 210 }))
+      .toContain('AI đang test (1/3)');
+    expect(lineFor({ phase: 'fixing', round: 1, maxRounds: 3, prNumber: 210 }))
+      .toContain('Worker đang sửa (1/3)');
+    expect(lineFor({ phase: 'pr-ready', round: 1, maxRounds: 3, prNumber: 210, previewUrl: 'https://p/tms' }, { state: 'done' }))
+      .toContain('PR sẵn sàng');
+    const blocked = lineFor({ phase: 'preview-building', round: 0, maxRounds: 3, blockedReason: 'infrastructure' }, {
+      state: 'blocked', error: 'deployment failed',
+    });
+    expect(blocked).toContain('Bị chặn: infrastructure');
+  });
+
+  it('never sends a duplicate generic done line for a preview todo', () => {
+    const queue: TodoQueue = {
+      version: 1, maxParallel: 2,
+      items: [item({ state: 'done', notifyThread: 'thread-1', preview: { phase: 'pr-ready', round: 1, maxRounds: 3, prNumber: 210 } })],
+    };
+    const events = pendingNotifications(queue);
+    expect(events).toHaveLength(1);
+    expect(events[0].line).toContain('PR sẵn sàng');
+    expect(events[0].line).not.toContain('done ·');
   });
 });

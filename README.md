@@ -486,6 +486,49 @@ giờ cũng giao việc, không chỉ hiển thị.
 
 Worktree không bị xoá tự động: review, merge, `intec todo approve <id>`, rồi xoá worktree bằng Orca.
 
+### Coolify PR preview + AI test before the PR goes Ready (opt-in)
+
+A project entry may carry a `coolify:` block. From then on the queue owns the branch: after the
+worker finishes (and after `verify:` when the project has one) it pushes, opens a **draft** PR,
+asks Coolify to build a preview at the exact head SHA, runs a fresh AI tester against that preview,
+loops the worker on FAIL (up to `maxTestRounds`), then hands the todo to the existing review and
+marks the PR ready. A project without the block behaves exactly as before.
+
+```yaml
+# ~/.config/intec/projects.yaml
+sessions:
+  - name: tms-web
+    cwd: ~/work/tms-web
+    role: dev
+    coolify:
+      appUuid: app-uuid-from-coolify
+      previewHostTemplate: intectest.pr{{pr_id}}.192.168.1.75.sslip.io   # or tenantHostPrefix
+      httpsPort: 9443
+      basePath: /tms
+      healthPath: /tms
+      loginPath: /api/auth/callback/credentials     # optional smoke-probe login
+      testAccountFile: ~/.config/intec/test-accounts/tms-web.json
+      testBackend: tms
+      maxTestRounds: 3        # default 3
+      previewTimeoutMin: 40   # default 40
+      fallbackPollMin: 5      # default 5
+      forbiddenAreas: [real payment provider]
+      base: main
+```
+
+The machine-wide connection lives in `~/.config/intec/coolify.json` (mode 0600) and is edited from
+**Dashboard → Settings → Coolify connection**; the API never returns a token. Coolify's deployment
+webhook points at `POST /hooks/coolify/<token>` (the only route that skips login; a wrong token is a
+404). Polling is the primary path, the webhook only wakes the next pass.
+
+`intec todo list`/`show` and the dashboard show the substate (`preview-building`, `ai-testing 1/3`,
+`fixing 1/3`, `reviewing`, `pr-ready`) and a blocked reason (`infrastructure`, `test fail 3/3`,
+`PR closed`, `coolify-config`, `auth`, `pr-in-use`). The tester writes `plans/reports/verdict.md`;
+the queue enforces fresh evidence, the head SHA and the `ik<todoId>r<round>-` data prefix instead of
+trusting the verdict. See [docs/coolify-previews.md](docs/coolify-previews.md) for every field, the
+verdict format, the failure policy and the onboarding/offboarding skill (`ik-coolify-onboarding`,
+`intec coolify plan <repo>`).
+
 ## Dashboard `intec web`
 
 ```bash
