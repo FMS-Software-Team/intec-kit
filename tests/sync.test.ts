@@ -174,6 +174,26 @@ describe('planAgent + applyPlan', () => {
     expect(a.targetDir('skill', home)).toBe(path.join(home, '.pi/agent/custom-skills'));
   });
 
+  it('installs a single-file extension source and tracks its hash', () => {
+    fs.mkdirSync(path.join(kitRoot, 'extensions'), { recursive: true });
+    fs.writeFileSync(path.join(kitRoot, 'extensions/ui.ts'), 'export default () => 1;\n');
+    const o = opts({
+      manifest: manifest([{ type: 'extension', path: 'extensions/ui.ts', targets: ['pi'] }]),
+    });
+    const { plan, lockEntries } = planAgent(o);
+    expect(plan[0]).toMatchObject({ type: 'extension', dest: 'ui.ts', status: 'missing', action: 'copy' });
+    applyPlan(o, plan, lockEntries);
+    const installed = path.join(home, '.pi/agent/extensions/ui.ts');
+    expect(fs.readFileSync(installed, 'utf-8')).toBe('export default () => 1;\n');
+    expect(readLock(path.join(home, '.pi/agent')).entries[0]).toMatchObject({ dest: 'ui.ts', type: 'extension' });
+
+    const again = planAgent(o);
+    expect(again.plan[0]).toMatchObject({ status: 'applied', action: 'skip' });
+
+    fs.writeFileSync(installed, 'local edit\n');
+    expect(planAgent(o).plan[0].status).toBe('local-modified');
+  });
+
   it('installs an owned extension without replacing native integration and preserves local edits', () => {
     const extensionDir = path.join(home, '.pi/agent/extensions');
     fs.mkdirSync(extensionDir, { recursive: true });
