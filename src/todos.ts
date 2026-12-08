@@ -16,6 +16,9 @@ import {
   type OrcaRepo, type OrcaRun, type ProjectEntry, type ProjectRegistry,
 } from './projects.js';
 import {
+  consumeCoolifyEvents as consumeHookEvents, loadCoolifyEvents as loadHookEvents,
+} from './coolify.js';
+import {
   PREVIEW_PHASES, acceptanceCriteriaOf, blockLabel, buildTesterPrompt, defaultGit,
   drivePreview, enforceEvidence, parseVerdict, previewLabel, reportDirOf, testerEnv, testerLogPath,
   worktreeDirty,
@@ -2939,6 +2942,24 @@ export async function runPreviewPass(home: string, options: RunOptions = {}): Pr
   const advanced: number[] = [];
   for (const id of ids) {
     try {
+      // A webhook is only a wake-up: it makes the next poll immediate, and is consumed once the
+      // deployment it names belongs to this todo. An event that arrives before the PR/SHA exists
+      // simply stays in the bounded store until a later pass can match it (R5).
+      const before = loadHookEvents(home).events;
+      const entry = loadTodos(home).items.find((current) => current.id === id);
+      const deployment = entry?.preview?.deploymentUuid;
+      const prNumber = entry?.preview?.prNumber;
+      const matched = before.filter((event) => (deployment && event.deploymentUuid === deployment)
+        || (prNumber !== undefined && event.pullRequestId === prNumber));
+      if (matched.length && deployment) {
+        withLock(home, () => {
+          const queue = loadTodos(home);
+          const current = queue.items.find((item) => item.id === id);
+          if (!current?.preview) return;
+          delete current.preview.lastPollAt;
+          saveTodos(home, queue);
+        }, log);
+      }
       const result = await drivePreview(previewStoreFor(home, id), {
         ...(options.preview ?? {}),
         homeForRead: home,
@@ -2947,6 +2968,9 @@ export async function runPreviewPass(home: string, options: RunOptions = {}): Pr
         now: options.now ?? Date.now,
         log,
       });
+      // Consume only events this pass acted on, so a buffered one is replayed, never lost.
+      const consumed = loadTodos(home).items.find((item) => item.id === id)?.preview?.deploymentUuid;
+      if (consumed) consumeHookEvents(home, matched.filter((event) => event.deploymentUuid === consumed).map((event) => event.key));
       if (!['waiting', 'waiting-poll', 'testing', 'review-pending', 'no-config'].includes(result.action)) {
         advanced.push(id);
         log(`todo #${id}: preview ${result.action}`);

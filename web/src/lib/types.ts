@@ -71,6 +71,38 @@ export interface TodoFollowUp {
 
 export type ReviewState = 'idle' | 'queued' | 'running' | 'agreed' | 'blocked';
 
+/** The optional Coolify preview + AI test substate of a todo, as the queue stores it. */
+export interface TodoPreview {
+  phase: 'pr-draft' | 'preview-building' | 'ai-testing' | 'fixing' | 'reviewing' | 'pr-ready';
+  prNumber?: number;
+  prUrl?: string;
+  headSha?: string;
+  deploymentUuid?: string;
+  deploymentUrl?: string;
+  previewHost?: string;
+  previewUrl?: string;
+  round: number;
+  maxRounds: number;
+  buildStartedAt?: string;
+  buildFinishedAt?: string;
+  blockedReason?: 'infrastructure' | 'test fail' | 'PR closed' | 'coolify-config' | 'auth' | 'pr-in-use';
+  lastTest?: { deploymentUuid: string; sha: string; verdict: 'pass' | 'fail' | 'inconclusive'; at: string; counted: boolean; reason?: string };
+  logPath?: string;
+}
+
+/** The dashboard view of the Coolify connection; it never carries a token. */
+export interface CoolifyView {
+  configured: boolean;
+  url: string | null;
+  apiTokenMasked: string | null;
+  webhookTokenMasked: string | null;
+  tokenExpiresAt: string | null;
+  expiringSoon: boolean;
+  updatedAt: string | null;
+  error: string | null;
+  webhookPathTemplate?: string;
+}
+
 export type TodoMailKind = 'findings' | 'question' | 'answer' | 'fix' | 'verdict';
 
 export interface TodoMail {
@@ -125,6 +157,8 @@ export interface TodoView {
   followUps?: TodoFollowUp[];
   /** Pull request opened for this todo, when the run reports one. */
   prUrl?: string | null;
+  /** Coolify preview substate; absent for a project that never opted in. */
+  preview?: TodoPreview;
   /** openmausbot chat thread this todo reports to; null when it reports nowhere. */
   notifyThread?: string | null;
   /** Event keys already reported, so the same news is never sent twice. */

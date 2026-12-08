@@ -4,7 +4,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { usePwaInstall } from '../lib/pwa';
-import type { ModelCache, Snapshot } from '../lib/types';
+import type { CoolifyView, ModelCache, Snapshot } from '../lib/types';
 import { relative } from '../lib/format';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
@@ -592,8 +592,162 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
         </div>
       </section>
 
+      <CoolifySection />
+
       <InstallSection />
     </div>
+  );
+}
+
+/**
+ * One section for the machine-wide Coolify connection: URL, both tokens, expiry and a live
+ * "Test connection". The API never returns a token, so a saved one is only a masked placeholder
+ * and leaving the field blank keeps it.
+ */
+function CoolifySection() {
+  const [view, setView] = useState<CoolifyView | null>(null);
+  const [url, setUrl] = useState('');
+  const [apiToken, setApiToken] = useState('');
+  const [webhookToken, setWebhookToken] = useState('');
+  const [expiry, setExpiry] = useState('');
+  const [busy, setBusy] = useState<'load' | 'save' | 'test' | null>('load');
+  const [note, setNote] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await api.coolify();
+      setView(res);
+      setUrl(res.url ?? '');
+      setExpiry(res.tokenExpiresAt ? res.tokenExpiresAt.slice(0, 10) : '');
+      setNote(null);
+    } catch (e) {
+      setNote({ tone: 'error', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function save(): Promise<void> {
+    setBusy('save');
+    setNote(null);
+    try {
+      const saved = await api.saveCoolify({
+        url,
+        ...(apiToken.trim() ? { apiToken: apiToken.trim() } : {}),
+        ...(webhookToken.trim() ? { webhookToken: webhookToken.trim() } : {}),
+        tokenExpiresAt: expiry,
+      });
+      setView(saved);
+      setApiToken('');
+      setWebhookToken('');
+      setNote({ tone: 'ok', text: 'Đã lưu kết nối Coolify' });
+    } catch (e) {
+      setNote({ tone: 'error', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function test(): Promise<void> {
+    setBusy('test');
+    setNote(null);
+    try {
+      const result = await api.testCoolify();
+      setNote({ tone: 'ok', text: `Kết nối OK · Coolify ${result.version ?? ''}`.trim() });
+    } catch (e) {
+      setNote({ tone: 'error', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <section className="space-y-4">
+      <SectionHead title="Coolify connection" />
+      <p className="text-xs text-ink-dim">
+        Kết nối dùng chung cho mọi dự án bật <code className="font-mono text-ink">coolify:</code>. Token nằm trong{' '}
+        <code className="font-mono text-ink">~/.config/intec/coolify.json</code> (0600) và không bao giờ được trả về API.
+      </p>
+
+      <div className="space-y-4 rounded-lg border border-line bg-panel p-4">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label htmlFor="coolify-url" className="block text-xs text-ink-dim">
+            URL Coolify
+            <Input
+              id="coolify-url"
+              className="mt-1"
+              value={url}
+              placeholder="http://192.168.1.75:8000"
+              onChange={(event) => setUrl(event.target.value)}
+            />
+          </label>
+          <label htmlFor="coolify-api-token" className="block text-xs text-ink-dim">
+            API token
+            <Input
+              id="coolify-api-token"
+              className="mt-1"
+              type="password"
+              value={apiToken}
+              placeholder={view?.apiTokenMasked || 'Bearer token'}
+              onChange={(event) => setApiToken(event.target.value)}
+            />
+          </label>
+          <label htmlFor="coolify-webhook-token" className="block text-xs text-ink-dim">
+            Webhook token
+            <Input
+              id="coolify-webhook-token"
+              className="mt-1"
+              type="password"
+              value={webhookToken}
+              placeholder={view?.webhookTokenMasked || 'tuỳ chọn, dùng cho /hooks/coolify/<token>'}
+              onChange={(event) => setWebhookToken(event.target.value)}
+            />
+          </label>
+          <label htmlFor="coolify-token-expiry" className="block text-xs text-ink-dim">
+            Token hết hạn (nếu biết)
+            <Input
+              id="coolify-token-expiry"
+              className="mt-1"
+              type="date"
+              value={expiry}
+              onChange={(event) => setExpiry(event.target.value)}
+            />
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {view?.configured ? <Badge tone="accent">Đã cấu hình</Badge> : <Badge tone="neutral">Chưa cấu hình</Badge>}
+          {view?.expiringSoon ? (
+            <span className="flex items-center gap-1.5 font-medium text-attention">
+              <AlertTriangle size={14} /> Token sắp hết hạn
+            </span>
+          ) : null}
+          {view?.webhookPathTemplate ? (
+            <span className="text-ink-faint">
+              Webhook: <code className="font-mono text-ink">{view.webhookPathTemplate}</code>
+            </span>
+          ) : null}
+        </div>
+
+        {view?.error ? <p className="text-xs text-danger">{view.error}</p> : null}
+        {note ? <p className={note.tone === 'ok' ? 'text-xs text-accent' : 'text-xs text-danger'}>{note.text}</p> : null}
+
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-4">
+          <Button variant="ghost" size="md" disabled={busy !== null} onClick={() => void test()}>
+            {busy === 'test' ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+            Test connection
+          </Button>
+          <Button variant="primary" size="md" disabled={busy !== null || !url.trim()} onClick={() => void save()}>
+            {busy === 'save' ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
+            {busy === 'save' ? 'Đang lưu…' : 'Lưu kết nối'}
+          </Button>
+        </div>
+      </div>
+    </section>
   );
 }
 

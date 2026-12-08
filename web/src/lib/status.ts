@@ -36,6 +36,20 @@ const ICONS = {
  * comes from `attentionReason()` in dashboard.ts so the badge, the cards and the chips all
  * count the same rows; this function only picks the icon, label and wording.
  */
+/** The substate labels the queue and the notify texts share (R14). */
+export function previewStatusLabel(preview: NonNullable<TodoView['preview']>): string {
+  const round = Math.min(preview.round + 1, preview.maxRounds);
+  switch (preview.phase) {
+    case 'pr-draft': return 'Chuẩn bị PR';
+    case 'preview-building': return 'Đang build preview';
+    case 'ai-testing': return `AI test ${round}/${preview.maxRounds}`;
+    case 'fixing': return `Worker sửa ${Math.min(preview.round, preview.maxRounds)}/${preview.maxRounds}`;
+    case 'reviewing': return 'Đang review';
+    case 'pr-ready': return 'PR sẵn sàng';
+    default: return 'Preview';
+  }
+}
+
 export function statusOf(todo: TodoView): UiStatus {
   const run = todo.run;
   const attention = attentionReason(todo);
@@ -59,6 +73,18 @@ export function statusOf(todo: TodoView): UiStatus {
       tone: 'muted',
       Icon: ICONS.ready,
       hint: todo.after.length ? `sau ${todo.after.map((id) => `#${id}`).join(', ')}` : undefined,
+    };
+  }
+  // A Coolify todo waits in work-done while its preview is built and tested.
+  if (todo.preview) {
+    const label = previewStatusLabel(todo.preview);
+    return {
+      attention,
+      key: `preview-${todo.preview.phase}`,
+      label,
+      tone: 'progress',
+      Icon: ICONS.done,
+      hint: todo.preview.previewUrl ?? undefined,
     };
   }
   // The agent stopped; the project's own verify commands have not concluded yet.

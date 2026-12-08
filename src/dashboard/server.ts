@@ -12,6 +12,10 @@ import {
 import {
   listOrcaRepos, loadRegistry, orcaCommand, type OrcaRepo, type OrcaRun,
 } from '../projects.js';
+import {
+  connectionView, httpCoolifyAdapter, loadCoolifyConnection, parseCoolifyWebhook, recordCoolifyEvent,
+  saveCoolifyConnection, webhookTokenMatches,
+} from '../coolify.js';
 import { clearRun, listRuns, isStale, minutesSince, type RunState } from './runs.js';
 import { loadModels, type ModelCache, type ModelRun } from './models.js';
 import {
@@ -47,6 +51,10 @@ export const DEFAULT_PORT = 4317;
 export const DEFAULT_HOST = '127.0.0.1';
 export const POLL_MS = 5000;
 const MAX_BODY_BYTES = 1024 * 1024;
+/** The one unauthenticated write route: Coolify's deployment webhook (R5/D6). */
+export const COOLIFY_HOOK_PREFIX = '/hooks/coolify/';
+export const COOLIFY_HOOK_MAX_BYTES = 64 * 1024;
+export const COOLIFY_HOOK_RATE_PER_MIN = 120;
 
 /** Back-compat re-exports; the implementations live in ports.ts. */
 export { describePortInUse, portOwner };
@@ -865,6 +873,34 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     res.end(fs.readFileSync(file));
   }
 
+  class BodyTooLarge extends Error {}
+
+  /** Same shape as readText, but a public route gets its own (smaller) ceiling. */
+  function readCapped(req: http.IncomingMessage, limit: number): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      let tooLarge = false;
+      req.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > limit) {
+          // Keep reading to the end so the 413 can still be written; stop buffering.
+          tooLarge = true;
+          chunks.length = 0;
+          // A runaway body is cut off instead of being streamed forever.
+          if (size > limit * 8) req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (tooLarge) reject(new BodyTooLarge('request body is too large'));
+        else resolve(Buffer.concat(chunks).toString('utf-8'));
+      });
+      req.on('error', reject);
+    });
+  }
+
   function readText(req: http.IncomingMessage): Promise<string> {
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
@@ -1009,6 +1045,49 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
         sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
       }
     },
+    '/api/coolify': async ({ res, body }) => {
+      try {
+        const current = loadCoolifyConnection(options.home).connection;
+        const rawUrl = typeof body.url === 'string' ? body.url.trim() : current?.url ?? '';
+        const apiToken = typeof body.apiToken === 'string' && body.apiToken.trim()
+          ? body.apiToken.trim()
+          : current?.apiToken ?? '';
+        // An explicit empty string clears the webhook token; an absent key keeps the current one.
+        let webhookToken = current?.webhookToken ?? '';
+        if ('webhookToken' in body) {
+          webhookToken = typeof body.webhookToken === 'string' ? body.webhookToken.trim() : '';
+        }
+        const tokenExpiresAt = typeof body.tokenExpiresAt === 'string' && body.tokenExpiresAt.trim()
+          ? body.tokenExpiresAt.trim()
+          : null;
+        if (!/^https?:\/\//.test(rawUrl)) throw new Error('URL phải bắt đầu bằng http:// hoặc https://');
+        if (!apiToken) throw new Error('API token không được để trống');
+        saveCoolifyConnection(options.home, {
+          url: rawUrl,
+          apiToken,
+          ...(webhookToken ? { webhookToken } : {}),
+          tokenExpiresAt,
+        });
+        const view = connectionView(loadCoolifyConnection(options.home), now());
+        sendJson(res, 200, { ok: true, ...view });
+        broadcast(true);
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+    '/api/coolify/test': async ({ res }) => {
+      const read = loadCoolifyConnection(options.home);
+      if (!read.connection) {
+        sendJson(res, 400, { ok: false, error: read.error ?? 'chưa cấu hình kết nối Coolify' });
+        return;
+      }
+      try {
+        const version = await httpCoolifyAdapter(read.connection).version();
+        sendJson(res, 200, { ok: true, version });
+      } catch (e) {
+        sendJson(res, 502, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+    },
     '/api/models/refresh': async ({ res }) => {
       try {
         const cache = loadModels({ home: options.home, command: options.piCommand, run: options.modelRun, refresh: true });
@@ -1018,6 +1097,102 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
       }
     },
   };
+
+  /** A per-IP ceiling on the public hook; a burst of retries must not exhaust this process. */
+  const hookHits = new Map<string, number[]>();
+  function hookAllowed(ip: string): boolean {
+    const at = now();
+    const list = (hookHits.get(ip) ?? []).filter((hit) => at - hit < 60_000);
+    if (list.length >= COOLIFY_HOOK_RATE_PER_MIN) {
+      hookHits.set(ip, list);
+      return false;
+    }
+    list.push(at);
+    hookHits.set(ip, list);
+    return true;
+  }
+
+  function knownCoolifyApps(): Set<string> {
+    try {
+      const registry = loadRegistry(options.home);
+      return new Set((registry?.sessions ?? [])
+        .map((entry) => entry.coolify?.appUuid)
+        .filter((uuid): uuid is string => Boolean(uuid)));
+    } catch {
+      return new Set();
+    }
+  }
+
+  /**
+   * `POST /hooks/coolify/<token>`: the only route that skips the session. It never touches the
+   * queue file, only a bounded event store that the next `todo run` consumes under its own lock.
+   */
+  async function handleCoolifyHook(req: http.IncomingMessage, res: http.ServerResponse, token: string): Promise<void> {
+    const plain = (status: number, text: string, extra: Record<string, string> = {}): void => {
+      res.writeHead(status, {
+        ...STATIC_SECURITY_HEADERS, 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...extra,
+      }).end(text);
+    };
+    if ((req.method ?? 'GET') !== 'POST') {
+      plain(405, 'method not allowed', { allow: 'POST' });
+      return;
+    }
+    // A wrong token and an endpoint with no token configured must be indistinguishable.
+    if (!webhookTokenMatches(loadCoolifyConnection(options.home).connection?.webhookToken ?? null, token)) {
+      plain(404, 'not found');
+      return;
+    }
+    const type = String(req.headers['content-type'] ?? '').toLowerCase();
+    if (!type.startsWith('application/json')) {
+      plain(415, 'unsupported media type');
+      return;
+    }
+    const ip = req.socket.remoteAddress ?? 'unknown';
+    if (!hookAllowed(ip)) {
+      plain(429, 'too many requests');
+      return;
+    }
+    let text: string;
+    try {
+      text = await readCapped(req, COOLIFY_HOOK_MAX_BYTES);
+    } catch (e) {
+      plain(e instanceof BodyTooLarge ? 413 : 400, 'request body rejected');
+      return;
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      plain(400, 'body must be JSON');
+      return;
+    }
+    let event: ReturnType<typeof parseCoolifyWebhook>;
+    try {
+      event = parseCoolifyWebhook(payload);
+    } catch (e) {
+      plain(400, e instanceof Error ? e.message : 'unusable payload');
+      return;
+    }
+    const known = knownCoolifyApps();
+    if (event.applicationUuid && known.size > 0 && !known.has(event.applicationUuid)) {
+      // An event for an application this machine does not own is ignored, and never logged with a URL.
+      log(`coolify hook: bỏ qua application ${event.applicationUuid} (không có trong projects.yaml)`);
+      sendJson(res, 200, { ok: true, ignored: true });
+      return;
+    }
+    const recorded = recordCoolifyEvent(options.home, {
+      applicationUuid: event.applicationUuid,
+      deploymentUuid: event.deploymentUuid,
+      pullRequestId: event.pullRequestId,
+      status: event.status,
+      commit: event.commit,
+      deploymentUrl: event.deploymentUrl,
+    });
+    log(`coolify hook: ${event.status} deployment ${event.deploymentUuid}${recorded ? '' : ' (trùng, bỏ qua)'}`);
+    // Wake the queue pass instead of waiting up to 90s; it consumes the event under its own lock.
+    todoRunner?.tick();
+    sendJson(res, 200, { ok: true });
+  }
 
   async function handleLogin(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     // The login form is the only page a stranger can reach, so the Host is checked first.
@@ -1107,6 +1282,12 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
       return;
     }
 
+    if (url.pathname.startsWith(COOLIFY_HOOK_PREFIX)) {
+      const token = decodeURIComponent(url.pathname.slice(COOLIFY_HOOK_PREFIX.length));
+      await handleCoolifyHook(req, res, token);
+      return;
+    }
+
     // The control key only reaches the same user, because the state file is 0600.
     if (method === 'POST' && url.pathname === CONTROL_SHUTDOWN_PATH) {
       if (!isLocalRequest(req)) {
@@ -1183,6 +1364,17 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
       } catch (e) {
         sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
       }
+      return;
+    }
+
+    if ((req.method ?? 'GET') === 'GET' && url.pathname === '/api/coolify') {
+      const view = connectionView(loadCoolifyConnection(options.home), now());
+      sendJson(res, 200, {
+        ok: true,
+        ...view,
+        // The token itself is never returned; the URL shape lets a person paste it into Coolify.
+        webhookPathTemplate: `${COOLIFY_HOOK_PREFIX}<token>`,
+      });
       return;
     }
 

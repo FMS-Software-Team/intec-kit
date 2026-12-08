@@ -1,4 +1,4 @@
-import type { ModelCache, Snapshot } from './types';
+import type { CoolifyView, ModelCache, Snapshot } from './types';
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
@@ -52,6 +52,9 @@ export const api = {
   removeProject: (name: string) => request<{ ok: true }>('/api/projects/remove', { method: 'POST', body: JSON.stringify({ name }) }),
   saveSettings: (body: Record<string, unknown>) => request<{ ok: true }>('/api/settings', { method: 'POST', body: JSON.stringify(body) }),
   refreshModels: () => request<ModelCache>('/api/models/refresh', { method: 'POST', body: '{}' }),
+  coolify: () => request<CoolifyView & { ok: true }>('/api/coolify'),
+  saveCoolify: (body: Record<string, unknown>) => request<CoolifyView & { ok: true }>('/api/coolify', { method: 'POST', body: JSON.stringify(body) }),
+  testCoolify: () => request<{ ok: boolean; version?: string; error?: string }>('/api/coolify/test', { method: 'POST', body: '{}' }),
 };
 
 /**
