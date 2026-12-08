@@ -12,10 +12,15 @@ export interface ManifestResource {
   installAs?: string;
 }
 
+/** `pi install` source; the object form pins per-machine extension filters. */
+export type PiPackageEntry = string | { source: string; extensions?: string[] };
+
 export interface KitManifest {
   name: string;
   version: string;
   resources: ManifestResource[];
+  /** pi npm packages this kit expects on a machine; only pi has a package surface. */
+  piPackages?: PiPackageEntry[];
 }
 
 export interface LockEntry {

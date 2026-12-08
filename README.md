@@ -41,6 +41,20 @@ Cập nhật: `intec update` cài bản `latest` từ GitHub Packages (cùng npm
 
 CLI tìm kit theo thứ tự: checkout chứa thư mục hiện tại, rồi tới thư mục package của chính CLI. `intec list` in ra đang dùng `checkout` hay `package`.
 
+## Dựng máy mới từ đầu
+
+Thứ tự dưới đây lấy đủ kit, extension và gói pi của team trong một lượt:
+
+```bash
+gh auth refresh -s read:packages
+npm config set @fms-software-team:registry https://npm.pkg.github.com
+npm config set //npm.pkg.github.com/:_authToken "$(gh auth token)"
+npm install -g @fms-software-team/intec-kit
+npm install -g @earendil-works/pi-coding-agent      # nếu máy chưa có pi
+intec setup                                          # kit + pi packages + projects + defaults + web service
+intec status --agent pi                              # mọi gói khai báo phải hiện installed
+```
+
 ## Cài đặt cho maintainer (checkout)
 
 ```bash
@@ -66,9 +80,9 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 |---|---|
 | `intec setup` | wizard một lần: doctor (Node/pi/orca-ide/harness) → kit (`init` + `install`) → dự án → model/effort mặc định → mật khẩu web → web service (gỡ luôn unit `intec-todo` cũ). Cờ: `--yes`, `--model`, `--effort`, `--password-stdin`, `--project <name>=<path>` (lặp được), `--reconfigure`, `--dry-run` |
 | `intec init` | detect 4 harness (`~/.pi/agent`, `~/.omp/agent`, `~/.codex`, `~/.claude`), ghi `intec.config.json` |
-| `intec list` | liệt kê resource trong `kit.manifest.json` |
-| `intec status` | bảng trạng thái per-agent: `applied` / `outdated` / `missing` / `local-modified` / `extra` |
-| `intec install` | copy kit vào từng agent + ghi `.intec-lock.json` vào harness root |
+| `intec list` | liệt kê resource trong `kit.manifest.json`, kèm các gói pi đã khai báo (`package`, `source`, `state`) |
+| `intec status` | bảng trạng thái per-agent: `applied` / `outdated` / `missing` / `local-modified` / `extra`; với pi in thêm bảng `pi packages` (`installed` / `missing` / `version-drift`) |
+| `intec install` | copy kit vào từng agent + ghi `.intec-lock.json` vào harness root; với pi cài thêm các gói pi còn thiếu |
 | `intec update` | package: cài bản `latest` từ registry rồi install · checkout: `git pull --ff-only` rồi install (fail sớm nếu file đã track có thay đổi chưa commit; file chưa track không chặn) |
 | `intec remove <name>` | gỡ khỏi manifest + xoá bản cài trên **mọi** agent detect được (chỉ khi hash khớp lockfile); match theo `installAs`/basename hoặc `path` — một `installAs` dùng chung nhiều variant (khác `targets`) gỡ hết các entry khớp; `--delete-source` xoá luôn thư mục trong kit |
 | `intec new <name>` | scaffold skill mới (SKILL.md + frontmatter) và đăng ký vào manifest |
@@ -687,6 +701,28 @@ intec install --dry-run --agent pi     # thấy dòng extension intec-status / i
 
 Hai extension này cần `INTEC_HOME` (không bắt buộc) khi bạn muốn chúng đọc/ghi ở home khác.
 
+## Gói pi
+
+Extension cài bằng npm không phải resource của kit (không có path trong kit, không có lockfile, không bao giờ bị prune), nên chúng được khai báo riêng ở khoá `piPackages` trong `kit.manifest.json`:
+
+```json
+"piPackages": [
+  "npm:pi-web-access",
+  { "source": "npm:pi-powerline-footer", "extensions": [] },
+  "npm:pi-smart-fetch@0.3.23"
+]
+```
+
+- Chuỗi thường: cài bản mới nhất, coi như đã cài khi máy có bất kỳ bản nào (so theo tên, bỏ version).
+- Object `{ source, extensions: [] }`: dạng pi ghi vào `settings.json` khi bạn tắt bớt extension của gói. Máy nào đã ở dạng này thì kit giữ nguyên, không so version, không ghi lại.
+- `@0.3.23`: ghim đúng bản. Bản cài khác đi → `version-drift`, lần `install` sau cài lại đúng bản ghim. `@^1` / `@latest` là range, bản nào cũng hợp lệ.
+
+`intec install` chỉ cài gói máy còn thiếu: mỗi gói một lần `pi install --agent-dir <harness root> <source>`, bỏ qua gói đã có, in bảng `pi packages` (`status` + `action` + `note`) trước khi cài. `--dry-run` chỉ in bảng với `would-install`, không gọi `pi`.
+
+intec **không bao giờ ghi `settings.json`**: chỉ `pi install` sửa file đó, nên theme, model, skill filter hay thinking budget của máy không bị kit ghi đè. Thiếu `pi` trên PATH thì bảng ghi `blocked` kèm lệnh cài và lần chạy đó không fail; gói cài lỗi thì ghi `failed` kèm dòng stderr cuối và `intec install` thoát khác 0.
+
+`intec status --agent pi` in đúng bảng đó ở dạng chỉ đọc, để thấy lệch trước khi cài; `intec list` in các gói đã khai báo cùng `state` (`plain`, `filtered`, `pinned <version>`).
+
 ## Eval live
 
 `npm run eval:live` chạy tay trên máy có Orca + pi thật: tạo git repo fixture trong thư mục tạm,
@@ -704,13 +740,15 @@ tự dọn worktree, repo, process web. Không chạy trong CI. Chi tiết: `eva
     { "type": "skill", "path": "skills/vt-git",
       "targets": ["pi", "omp", "codex", "claude"],
       "installAs": "vt-git" }
-  ]
+  ],
+  "piPackages": ["npm:pi-web-access"]
 }
 ```
 
 - `targets` vắng mặt = apply cho mọi agent.
 - `installAs` đổi tên thư mục đích (dùng khi agent cần tên khác source).
 - Resource `agent`/`rule` hiện chỉ map được vào harness có thư mục tương ứng (pi, omp; claude chỉ `agents/`); codex hiện chỉ hỗ trợ `skill` (sub-agent codex đăng ký qua TOML config, không phải file drop). Resource `extension` chỉ map vào pi/omp (`extensions/`); với codex/claude nó bị skip "unsupported", không phải lỗi.
+- `piPackages` (tuỳ chọn) chỉ áp cho pi — `omp`/`codex`/`claude` không có bề mặt npm tương ứng nên không có mục gói. Vắng khoá = không khai báo gói nào. Mục từng gói nhận chuỗi hoặc object `{ source, extensions }`; key lạ trong object bị từ chối để lỗi gõ `extensions` không bị bỏ qua im lặng.
 
 ## Semantics quan trọng
 

@@ -185,6 +185,50 @@
         "codex",
         "claude"
       ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/web-ax-backend",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "extension",
+      "path": "extensions/pi-footer-cache-tps.ts",
+      "targets": [
+        "pi"
+      ]
     }
+  ],
+  "piPackages": [
+    "npm:pi-web-access",
+    "npm:pi-subagents",
+    "npm:@juicesharp/rpiv-ask-user-question",
+    "npm:pi-goal-x",
+    "npm:pi-background-tasks",
+    "npm:@narumitw/pi-usage",
+    "npm:pi-simplify",
+    {
+      "source": "npm:pi-powerline-footer",
+      "extensions": []
+    },
+    "npm:pi-memory",
+    "npm:pi-worktree",
+    "npm:pi-footer",
+    "npm:@juicesharp/rpiv-btw",
+    "npm:pi-model-fallback",
+    "npm:pi-advisor-flow",
+    "npm:@tmustier/pi-session-recap",
+    "npm:pi-lens",
+    "npm:@99percentpeople/pi-todo",
+    "npm:pi-smart-fetch@0.3.23",
+    "npm:@injaneity/pi-computer-use",
+    "npm:pi-impeccable",
+    "npm:pi-provider-litellm",
+    "npm:modern-web-guidance"
   ]
 }
