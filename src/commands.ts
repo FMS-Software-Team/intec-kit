@@ -12,6 +12,7 @@ import { planAgent, applyPlan, type ApplyOptions, type Planned } from './sync.js
 import { applyPackages, packageSource, parseSource, planPackages, type PackageRow } from './packages.js';
 import { renderTable } from './table.js';
 import { previewLabel } from './preview.js';
+import { planCoolifyOnboarding, renderPlan } from './onboarding.js';
 import { LOCKFILE_NAME } from './lockfile.js';
 import {
   findOnPath, listOrcaRepos, loadRegistry, registryPath, resolveOrcaExecutable, resolveProjects,
@@ -1169,6 +1170,45 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
     default:
       throw new Error(TODO_USAGE);
   }
+}
+
+const COOLIFY_USAGE = `usage: intec coolify plan <repo> [--json]
+  plan <repo>           dry-run onboarding plan for Coolify PR previews: repo facts, external
+                        dependency inventory, secret warnings, test DB/account scripts, steps
+                        and the coolify block to add after a successful smoke test
+  --json                print the plan as JSON instead of the readable report
+  --tenant <label>      tenant code / first hostname label (must be a DNS label)
+  --preview-domain <d>  domain preview hosts live under (default: <preview-domain>)
+  --https-port <n>      HTTPS port behind Traefik (default 9443)
+  --app-name <name>     Coolify application name (default: the repo directory name)`;
+
+/** `intec coolify`: agent-side onboarding for the preview flow. Nothing is created here. */
+export function coolify(
+  _home: string,
+  flags: Record<string, string | boolean>,
+  positional: string[],
+): void {
+  const [sub, repo] = positional;
+  if (sub !== 'plan' || !repo) throw new Error(COOLIFY_USAGE);
+  if (!fs.existsSync(repo) || !fs.statSync(repo).isDirectory()) {
+    throw new Error(`not a directory: ${repo}`);
+  }
+  const tenant = optionalFlag(flags, 'tenant');
+  const domain = optionalFlag(flags, 'preview-domain');
+  const port = optionalFlag(flags, 'https-port');
+  const appName = optionalFlag(flags, 'app-name');
+  const plan = planCoolifyOnboarding(repo, {
+    ...(tenant ? { tenantHostPrefix: tenant } : {}),
+    ...(domain ? { previewDomain: domain } : {}),
+    ...(port ? { httpsPort: Number(port) } : {}),
+    ...(appName ? { appName } : {}),
+  });
+  if (flags.json === true) {
+    console.log(JSON.stringify(plan, null, 2));
+  } else {
+    console.log(renderPlan(plan));
+  }
+  if (plan.decision !== 'ok') process.exitCode = 1;
 }
 
 const WEB_USAGE = `usage: intec web [command] [options]

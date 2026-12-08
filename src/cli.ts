@@ -50,6 +50,8 @@ commands:
   todo wait <id[,id]>   block until todos finish (exit 0 done, 2 failed/cancelled/blocked, 3 timeout)
   todo timer show       print the dispatch schedule: seconds between passes and the run window
   todo timer set        [--interval <30-900>] [--window <HH:MM-HH:MM>|off]; off/blank = 24/7
+  coolify plan <repo>   dry-run onboarding plan for Coolify PR previews (repo facts,
+                        dependency inventory, secret warnings, test DB/account scripts)
   web                   dashboard for projects, todos and running pi tasks
   web start|stop|status|restart|logs   run it in the background and control that process
   web passwd            set/change the dashboard password (TTY or --password-stdin)
@@ -117,6 +119,7 @@ async function main(): Promise<void> {
     return;
   }
   // The dashboard is per-machine like `project`/`todo`; it only needs its built frontend.
+  if (cmd === 'coolify') return commands.coolify(home, flags, positional);
   if (cmd === 'web') {
     await commands.web(home, flags, positional, repeated);
     return;

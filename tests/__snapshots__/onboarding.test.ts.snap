@@ -1,0 +1,180 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`coolify onboarding dry-run plan > matches the dry-run snapshot for the sample repo 1`] = `
+{
+  "buildMeasurement": "Measure the first preview build, then set previewTimeoutMin ≈ 1.5x (minimum 10).",
+  "commands": [
+    {
+      "command": "coolify project create intec-onboard-YJfV3Q",
+      "dryRun": "# would create project intec-onboard-YJfV3Q",
+      "step": "Create the Coolify project",
+    },
+    {
+      "command": "coolify app create --project intec-onboard-YJfV3Q --repo <git-url>",
+      "dryRun": "# would create the app and pick the Dockerfile",
+      "step": "Create the application from the repo",
+    },
+    {
+      "command": "coolify app update --previews true",
+      "dryRun": "# would set preview host intectest.pr{{pr_id}}.example.test",
+      "step": "Enable PR previews with the host template",
+    },
+    {
+      "command": "coolify app webhook set --url <intec>/hooks/coolify/<token>",
+      "dryRun": "# would point the deployment webhook at intec web",
+      "step": "Configure the webhook notification",
+    },
+    {
+      "command": "bash <report-dir>/seed-test-account.sh",
+      "dryRun": "# dry-run lists the upsert; the password is written only to the account file",
+      "step": "Seed the test account (idempotent, random password never printed)",
+    },
+    {
+      "command": "bash <report-dir>/bootstrap-test-db.sh",
+      "dryRun": "# dry-run lists SQL and the target migration, then stops",
+      "step": "Bootstrap the test database",
+    },
+    {
+      "command": "coolify deployment list --app <uuid>",
+      "dryRun": "# record minutes, then set previewTimeoutMin ≈ 1.5x",
+      "step": "Measure the first build",
+    },
+    {
+      "command": "curl -fsS https://<preview-host>:<port><healthPath>",
+      "dryRun": "# exit condition: health 2xx, test login works, one page after login is 200",
+      "step": "Smoke test the preview",
+    },
+    {
+      "command": "mausbot send --thread <id> "<message>"",
+      "dryRun": "# would notify the project bot",
+      "step": "Notify the owning project bot before enabling",
+    },
+    {
+      "command": "intec project add ... (or edit projects.yaml by hand)",
+      "dryRun": "# only after the smoke test passes; no secret is written here",
+      "step": "Write the coolify block",
+    },
+  ],
+  "coolify": {
+    "appUuid": "<app-uuid-from-coolify>",
+    "base": "main",
+    "basePath": "/tms",
+    "fallbackPollMin": 5,
+    "forbiddenAreas": [
+      "real payment provider",
+      "production data",
+    ],
+    "healthPath": "/tms",
+    "httpsPort": 9443,
+    "loginPath": "/api/auth/callback/credentials",
+    "maxTestRounds": 3,
+    "previewHostTemplate": "intectest.pr{{pr_id}}.example.test",
+    "previewTimeoutMin": 45,
+    "testAccountFile": "~/.config/intec/test-accounts/intec-onboard-YJfV3Q.json",
+    "testBackend": "intectest",
+  },
+  "decision": "ok",
+  "dependencies": [
+    {
+      "classification": "stub-or-disable",
+      "kind": "submodule",
+      "name": "shared-ui",
+      "needsHumanDecision": true,
+      "note": "Private submodule at packages/shared-ui: Coolify cannot clone it with the deploy key. Plan: disable submodules on the app, warn, and require a successful test build before writing the block.",
+    },
+    {
+      "classification": "stub-or-disable",
+      "kind": "external-service",
+      "name": "DATABASE_URL",
+      "needsHumanDecision": true,
+      "note": "External service: default is stub-or-disable in the test build; keep-original needs a human decision.",
+    },
+    {
+      "classification": "stub-or-disable",
+      "kind": "external-service",
+      "name": "SMTP_HOST",
+      "needsHumanDecision": true,
+      "note": "External service: default is stub-or-disable in the test build; keep-original needs a human decision.",
+    },
+    {
+      "classification": "stub-or-disable",
+      "kind": "external-service",
+      "name": "STRIPE_SECRET_KEY",
+      "needsHumanDecision": true,
+      "note": "External service: default is stub-or-disable in the test build; keep-original needs a human decision.",
+    },
+  ],
+  "exitCondition": [
+    "Preview built for a draft PR at the branch head SHA",
+    "GET /tms returns 2xx over HTTPS on the preview host",
+    "The test account logs in and one page after login returns 200",
+  ],
+  "facts": {
+    "appName": "intec-onboard-YJfV3Q",
+    "basePath": "/tms",
+    "buildCommand": "next build",
+    "compose": null,
+    "dockerfile": "Dockerfile",
+    "envNames": [
+      "DATABASE_URL",
+      "NEXT_PUBLIC_API",
+      "SMTP_HOST",
+      "STRIPE_SECRET_KEY",
+    ],
+    "hasPrisma": true,
+    "healthPath": "/tms",
+    "loginPath": "/api/auth/callback/credentials",
+    "monorepoApps": [],
+    "multiTenantByHost": true,
+    "port": 3001,
+    "root": "<repo>",
+    "submodules": [
+      {
+        "name": "shared-ui",
+        "path": "packages/shared-ui",
+      },
+    ],
+    "targetMigration": "20260101000000_init",
+    "uiFramework": "next",
+  },
+  "notify": "Notify the intec-onboard-YJfV3Q project bot before enabling previews.",
+  "offboarding": [
+    "Remove the coolify block from the project entry",
+    "Delete the Coolify application and its previews",
+    "Keep the test database data unless a human explicitly confirms dropping it",
+  ],
+  "previewTimeoutMin": 45,
+  "projectsEntry": {
+    "buildCommand": "next build",
+    "dockerfile": "Dockerfile",
+    "envNames": "DATABASE_URL, NEXT_PUBLIC_API, SMTP_HOST, STRIPE_SECRET_KEY",
+    "port": 3001,
+    "submodules": [
+      "packages/shared-ui",
+    ],
+  },
+  "refusal": null,
+  "repo": "<repo>",
+  "secrets": [
+    {
+      "file": ".env",
+      "kind": "environment-file",
+      "line": 1,
+    },
+    {
+      "file": "src/config.ts",
+      "kind": "stripe-live-key",
+      "line": 1,
+    },
+  ],
+  "testAccount": {
+    "note": "Idempotent upsert with a random password that is never printed; only the account file gets it.",
+    "seed": "<report-dir>/seed-test-account.sh",
+  },
+  "testDb": {
+    "dryRun": "# re-runnable; lists SQL and target migration 20260101000000_init then exits",
+    "script": "<report-dir>/bootstrap-test-db.sh",
+    "targetMigration": "20260101000000_init",
+  },
+}
+`;
