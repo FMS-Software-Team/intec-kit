@@ -3,12 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import type { AgentId } from './types.js';
+import type { AgentId, KitManifest, PiPackageEntry } from './types.js';
 import { adapters, ALL_AGENTS } from './agents.js';
 import { csvFlag } from './args.js';
 import { loadManifest, saveManifest, destName } from './manifest.js';
 import { configPath, loadConfig } from './config.js';
 import { planAgent, applyPlan, type ApplyOptions, type Planned } from './sync.js';
+import { applyPackages, packageSource, parseSource, planPackages, type PackageRow } from './packages.js';
 import { renderTable } from './table.js';
 import { LOCKFILE_NAME } from './lockfile.js';
 import {
@@ -115,6 +116,58 @@ function printPlan(agent: string, plan: Planned[], dryRun: boolean): { applied: 
   };
 }
 
+interface PackageSummary {
+  installed: number;
+  blocked: number;
+  failed: number;
+}
+
+function packageState(entry: PiPackageEntry): string {
+  const ref = packageSource(entry);
+  if (ref.extensions !== undefined) return 'filtered';
+  const parsed = parseSource(ref.source);
+  return parsed.version === undefined ? 'plain' : `pinned ${parsed.version}`;
+}
+
+function packageAction(row: PackageRow, dryRun: boolean): string {
+  if (row.action === 'skip') return 'skip';
+  return dryRun ? 'would-install' : 'install';
+}
+
+function printPackages(rows: PackageRow[], dryRun: boolean): void {
+  console.log('\npi packages');
+  console.log(renderTable(['type', 'name', 'status', 'action', 'note'], rows.map((row) => [
+    'package',
+    row.name,
+    row.status,
+    packageAction(row, dryRun),
+    row.note,
+  ])));
+}
+
+/** Read the machine's packages, print them and install the missing ones. */
+function syncPackages(
+  ctx: Ctx,
+  manifest: KitManifest,
+  agentRoot: string,
+  dryRun: boolean,
+): PackageSummary & { declared: number } {
+  const rows = planPackages({ home: ctx.home, manifest });
+  const summary = { installed: 0, blocked: 0, failed: 0, declared: rows.length };
+  if (rows.length === 0) return summary;
+  printPackages(rows, dryRun);
+  if (dryRun) return summary;
+  for (const result of applyPackages(rows, { agentRoot })) {
+    if (result.status === 'installed') summary.installed++;
+    else if (result.status === 'blocked') summary.blocked++;
+    else if (result.status === 'failed') summary.failed++;
+    if (result.status === 'blocked' || result.status === 'failed') {
+      console.log(`  ${result.status === 'failed' ? '✗' : '!'} ${result.name}: ${result.note}`);
+    }
+  }
+  return summary;
+}
+
 export function init(ctx: Ctx): void {
   const file = cfgFile(ctx);
   const config = loadConfig(file);
@@ -136,7 +189,9 @@ export function init(ctx: Ctx): void {
 
 export function list(ctx: Ctx): void {
   const m = loadManifest(ctx.kitRoot);
-  console.log(`${m.name} v${m.version} — ${m.resources.length} resources (${ctx.bundled ? 'package' : 'checkout'}: ${ctx.kitRoot})`);
+  const packages = m.piPackages ?? [];
+  const count = `${m.resources.length} resources${packages.length ? `, ${packages.length} pi packages` : ''}`;
+  console.log(`${m.name} v${m.version} — ${count} (${ctx.bundled ? 'package' : 'checkout'}: ${ctx.kitRoot})`);
   const rows = m.resources.map((r) => [
     r.type,
     r.path,
@@ -145,6 +200,12 @@ export function list(ctx: Ctx): void {
     fs.existsSync(path.join(ctx.kitRoot, r.path)) ? 'ok' : 'MISSING',
   ]);
   console.log(renderTable(['type', 'path', 'installAs', 'targets', 'source'], rows));
+  if (packages.length === 0) return;
+  console.log('\npi packages');
+  console.log(renderTable(['package', 'source', 'state'], packages.map((entry) => {
+    const ref = packageSource(entry);
+    return [parseSource(ref.source).name, ref.source, packageState(entry)];
+  })));
 }
 
 export function status(ctx: Ctx, flags: Record<string, string | boolean>): void {
@@ -153,6 +214,10 @@ export function status(ctx: Ctx, flags: Record<string, string | boolean>): void 
   for (const a of selectedAdapters(ctx, csvFlag(flags.agent))) {
     const { plan } = planAgent({ ...opts, manifest, adapter: a });
     printPlan(a.id, plan, true);
+    if (a.id === 'pi') {
+      const rows = planPackages({ home: ctx.home, manifest });
+      if (rows.length) printPackages(rows, true);
+    }
     const lock = path.join(a.lockDir(ctx.home), LOCKFILE_NAME);
     if (!fs.existsSync(lock)) console.log(`  (no ${LOCKFILE_NAME} yet)`);
   }
@@ -164,17 +229,32 @@ export function install(ctx: Ctx, flags: Record<string, string | boolean>): void
   const active = selectedAdapters(ctx, csvFlag(flags.agent));
   console.log(`${manifest.name} v${manifest.version}${opts.dryRun ? ' — DRY RUN' : ''}`);
   let totalApplied = 0, totalPruned = 0, totalSkipped = 0;
+  const packages = { installed: 0, blocked: 0, failed: 0, declared: 0 };
   for (const a of active) {
     const o = { ...opts, adapter: a };
     const { plan, lockEntries } = planAgent(o);
     printPlan(a.id, plan, !!opts.dryRun);
-    if (opts.dryRun) continue;
-    const r = applyPlan(o, plan, lockEntries);
-    totalApplied += r.applied; totalPruned += r.pruned; totalSkipped += r.skipped;
+    if (!opts.dryRun) {
+      const r = applyPlan(o, plan, lockEntries);
+      totalApplied += r.applied; totalPruned += r.pruned; totalSkipped += r.skipped;
+    }
+    // `--skill` filters resources, so it switches the package section off as well.
+    if (a.id === 'pi' && typeof flags.skill !== 'string') {
+      const summary = syncPackages(ctx, manifest, a.lockDir(ctx.home), !!opts.dryRun);
+      packages.installed += summary.installed;
+      packages.blocked += summary.blocked;
+      packages.failed += summary.failed;
+      packages.declared += summary.declared;
+    }
   }
   if (!opts.dryRun) {
-    console.log(`\n${totalApplied} applied, ${totalPruned} pruned, ${totalSkipped} skipped.`);
+    const parts = [`${totalApplied} applied`, `${totalPruned} pruned`, `${totalSkipped} skipped`];
+    if (packages.declared > 0) {
+      parts.push(`${packages.installed} packages installed`, `${packages.blocked} blocked`, `${packages.failed} failed`);
+    }
+    console.log(`\n${parts.join(', ')}.`);
   }
+  if (packages.failed > 0) process.exitCode = 1;
 }
 
 export function update(ctx: Ctx, flags: Record<string, string | boolean>): void {
@@ -1459,13 +1539,19 @@ function setupActions(ctx: Ctx): SetupActions {
   return {
     harnesses: () => detected().map((adapter) => adapter.id),
     kitState: () => {
+      const detectedNow = detected();
       const opts = baseOpts(ctx, {});
       let pending = 0;
-      for (const adapter of detected()) {
+      for (const adapter of detectedNow) {
         const { plan } = planAgent({ ...opts, adapter });
         pending += plan.filter((entry) => entry.action !== 'skip').length;
       }
-      return { agents: detected().map((adapter) => adapter.id), pending };
+      // Packages only exist on pi, so a machine without it never waits on them.
+      if (detectedNow.some((adapter) => adapter.id === 'pi')) {
+        pending += planPackages({ home: ctx.home, manifest: opts.manifest })
+          .filter((row) => row.action === 'install').length;
+      }
+      return { agents: detectedNow.map((adapter) => adapter.id), pending };
     },
     initKit: (dryRun) => {
       if (dryRun) {

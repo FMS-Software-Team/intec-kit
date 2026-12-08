@@ -13,6 +13,8 @@ let kitRoot: string;
 let binDir: string;
 let repoDir: string;
 
+const piCallsFile = () => path.join(home, 'pi-calls.log');
+
 /** A tiny kit: one skill is enough to prove init + install ran. */
 function makeKit(): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'intec-setup-kit-'));
@@ -35,7 +37,9 @@ function writeScript(dir: string, name: string, body: string): string {
 /** pi only has to answer `--list-models`; setup never runs an agent. */
 function fakePi(dir: string): string {
   return writeScript(dir, 'pi', `
+const fs = require('node:fs');
 const args = process.argv.slice(2);
+if (args[0] === 'install') fs.appendFileSync(${JSON.stringify(piCallsFile())}, args.join(' ') + '\\n');
 if (args.includes('--list-models')) {
   console.log('provider  model  context  max-out  thinking  images');
   console.log('fake      one    128K     8K       yes       no');
@@ -178,6 +182,48 @@ describe.skipIf(!built)('intec setup', () => {
     expect(fs.existsSync(configFile())).toBe(false);
     expect(fs.existsSync(webFile())).toBe(false);
   }, 60_000);
+
+  it('reports the kit step done when every declared package is already installed', () => {
+    const args = [
+      'setup', '--yes', '--home', home,
+      '--model', 'fake/one', '--password-stdin', '--project', `demo=${repoDir}`,
+    ];
+    expect(runSetup(args, { input: 'setup-password\n' }).status).toBe(0);
+
+    // A machine that already ran setup, now also declaring a package it already has.
+    const manifestFile = path.join(kitRoot, 'kit.manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf-8'));
+    manifest.piPackages = ['npm:pi-web-access'];
+    fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2));
+    fs.writeFileSync(statePath('.pi/agent/settings.json'), JSON.stringify({ packages: ['npm:pi-web-access'] }, null, 2));
+
+    const result = runSetup([
+      'setup', '--yes', '--home', home,
+      '--model', 'fake/one', '--project', `demo=${repoDir}`,
+    ], { input: '' });
+    expect(result.stderr).toBe('');
+    expect(result.status).toBe(0);
+    expect(result.stdout).toMatch(/✓ kit:/);
+    expect(fs.existsSync(piCallsFile())).toBe(false);
+  }, 180_000);
+
+  it('counts a missing declared package as pending kit work', () => {
+    const manifestFile = path.join(kitRoot, 'kit.manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf-8'));
+    manifest.piPackages = ['npm:pi-web-access'];
+    fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2));
+    fs.writeFileSync(statePath('.pi/agent/settings.json'), JSON.stringify({ packages: [] }, null, 2));
+
+    const result = runSetup([
+      'setup', '--yes', '--dry-run', '--home', home,
+      '--model', 'fake/one', '--password-stdin', '--project', `demo=${repoDir}`,
+    ], { input: '' });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('2 resource cần cài');
+    expect(result.stdout).toContain('pi packages');
+    expect(result.stdout).toContain('would-install');
+    expect(fs.existsSync(piCallsFile())).toBe(false);
+  }, 120_000);
 
   it('removes the units of the old todo timer while installing the service', () => {
     const systemd = statePath('.config/systemd/user');
