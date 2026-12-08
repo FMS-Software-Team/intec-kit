@@ -162,6 +162,13 @@ describe('planPackages', () => {
     expect(row.note).toBe('installed (per-machine extensions kept)');
   });
 
+  it('lets an installed object-form entry win over a manifest pin', () => {
+    writeSettings([{ source: 'npm:pi-smart-fetch', extensions: [] }]);
+    const [row] = planPackages({ home, manifest: manifest(['npm:pi-smart-fetch@0.3.23']) });
+    expect(row).toMatchObject({ status: 'installed', action: 'skip' });
+    expect(row.note).toBe('installed (per-machine extensions kept)');
+  });
+
   it('flags a filtered declaration that the machine installed as a plain string', () => {
     writeSettings(['npm:pi-powerline-footer']);
     const [row] = planPackages({
