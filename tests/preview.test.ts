@@ -34,7 +34,7 @@ let sha: string;
 const gitCalls: string[][] = [];
 const ghCalls: string[][] = [];
 let prState: 'OPEN' | 'CLOSED' | 'MERGED' = 'OPEN';
-let prExists = false;
+const prNumbers = new Map<string, number>();
 let pushedCount = 0;
 let spawned: { id: number; round: number; logPath: string }[] = [];
 let healthStatus = 200;
@@ -111,15 +111,18 @@ function ok(stdout: string): GitResult {
 const fakeGh: GhRun = (_cwd, args) => {
   ghCalls.push(args);
   if (args[0] === 'pr' && args[1] === 'view') {
-    if (!prExists) return { status: 1, stdout: '', stderr: 'no pull requests found' };
+    const number = prNumbers.get(String(args[2]));
+    if (!number) return { status: 1, stdout: '', stderr: 'no pull requests found' };
     return ok(JSON.stringify({
-      number: 210, url: 'https://github.test/o/r/pull/210', state: prState,
+      number, url: `https://github.test/o/r/pull/${number}`, state: prState,
       headRefOid: sha, isDraft: false,
     }));
   }
   if (args[0] === 'pr' && args[1] === 'create') {
-    prExists = true;
-    return ok('https://github.test/o/r/pull/210\n');
+    const head = String(args[args.indexOf('--head') + 1]);
+    const number = head === 'feat/ik-demo' ? 210 : 230 + prNumbers.size * 10;
+    prNumbers.set(head, number);
+    return ok(`https://github.test/o/r/pull/${number}\n`);
   }
   if (args[0] === 'pr' && args[1] === 'ready') return ok('');
   return { status: 1, stdout: '', stderr: 'unexpected gh call' };
@@ -247,7 +250,7 @@ beforeEach(async () => {
   ghCalls.length = 0;
   spawned = [];
   prState = 'OPEN';
-  prExists = false;
+  prNumbers.clear();
   pushedCount = 0;
   healthStatus = 200;
   loginStatus = 200;
@@ -373,7 +376,7 @@ describe('coolify preview substate', () => {
 
     // A second todo waits for the shared tester backend after its own build already finished.
     fs.rmSync(path.join(home, '.config', 'intec', 'todos.yaml'));
-    writeQueue([item(), item({ id: 2, name: 'ik-waiting' })]);
+    writeQueue([item(), item({ id: 2, name: 'ik-waiting', branch: 'feat/ik-waiting' })]);
     clock = Date.now();
     await pass();
     for (const deployment of server.deployments.values()) deployment.status = 'finished';

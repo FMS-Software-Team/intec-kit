@@ -2962,6 +2962,8 @@ export async function runPreviewPass(home: string, options: RunOptions = {}): Pr
       }
       const result = await drivePreview(previewStoreFor(home, id), {
         ...(options.preview ?? {}),
+        // A FAIL or a review asking for changes goes back to the worker through the one send path.
+        sendFix: options.preview?.sendFix ?? ((entry, text) => { sendTodo(home, entry.id, text, options); }),
         homeForRead: home,
         configOf: (entry) => coolifyConfigOf(read.registry, entry),
         reviewEnabled: (entry) => resolveReview(entry, queue).enabled,

@@ -5,12 +5,12 @@ exports[`coolify onboarding dry-run plan > matches the dry-run snapshot for the 
   "buildMeasurement": "Measure the first preview build, then set previewTimeoutMin ≈ 1.5x (minimum 10).",
   "commands": [
     {
-      "command": "coolify project create intec-onboard-YJfV3Q",
-      "dryRun": "# would create project intec-onboard-YJfV3Q",
+      "command": "coolify project create tms-web",
+      "dryRun": "# would create project tms-web",
       "step": "Create the Coolify project",
     },
     {
-      "command": "coolify app create --project intec-onboard-YJfV3Q --repo <git-url>",
+      "command": "coolify app create --project tms-web --repo <git-url>",
       "dryRun": "# would create the app and pick the Dockerfile",
       "step": "Create the application from the repo",
     },
@@ -70,7 +70,7 @@ exports[`coolify onboarding dry-run plan > matches the dry-run snapshot for the 
     "maxTestRounds": 3,
     "previewHostTemplate": "intectest.pr{{pr_id}}.example.test",
     "previewTimeoutMin": 45,
-    "testAccountFile": "~/.config/intec/test-accounts/intec-onboard-YJfV3Q.json",
+    "testAccountFile": "~/.config/intec/test-accounts/tms-web.json",
     "testBackend": "intectest",
   },
   "decision": "ok",
@@ -110,7 +110,7 @@ exports[`coolify onboarding dry-run plan > matches the dry-run snapshot for the 
     "The test account logs in and one page after login returns 200",
   ],
   "facts": {
-    "appName": "intec-onboard-YJfV3Q",
+    "appName": "tms-web",
     "basePath": "/tms",
     "buildCommand": "next build",
     "compose": null,
@@ -137,7 +137,7 @@ exports[`coolify onboarding dry-run plan > matches the dry-run snapshot for the 
     "targetMigration": "20260101000000_init",
     "uiFramework": "next",
   },
-  "notify": "Notify the intec-onboard-YJfV3Q project bot before enabling previews.",
+  "notify": "Notify the tms-web project bot before enabling previews.",
   "offboarding": [
     "Remove the coolify block from the project entry",
     "Delete the Coolify application and its previews",

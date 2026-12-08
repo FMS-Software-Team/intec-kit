@@ -530,6 +530,30 @@ function finishReview(ctx: MachineContext): PreviewAdvance {
   const reviewEnabled = ctx.reviewEnabled(item);
   const review = item.review;
   const agreed = review?.state === 'agreed';
+  if (reviewEnabled && review?.state === 'blocked') {
+    // R10: a review that asks for changes after a test pass returns to the fix loop and retests;
+    // the review's own rounds limit already decided it could not agree, and this is not a test round.
+    const findings = [...review.messages].reverse().find((mail) => mail.from === 'reviewer' && mail.kind === 'findings');
+    const request = [
+      `Reviewer yêu cầu sửa sau khi AI test đã pass (todo #${item.id}).`,
+      findings?.text ? findings.text : review.error ?? 'xem mail review trong intec todo show',
+      '',
+      'Sửa và commit; queue sẽ push SHA mới rồi test lại.',
+    ].join('\n');
+    try {
+      ctx.sendFix(item, request);
+    } catch (e) {
+      block(store, 'infrastructure', `không gửi được findings review: ${e instanceof Error ? e.message : String(e)}`, log);
+      return { item: store.read(), action: 'blocked-review-fix' };
+    }
+    return {
+      item: store.update((current) => {
+        if (!current.preview) return;
+        current.preview = { ...current.preview, phase: 'fixing' };
+      }),
+      action: 'review-fix',
+    };
+  }
   if (reviewEnabled && !agreed) return { item, action: 'review-pending' };
   const failure = markPrReady(gh, item.worktreePath as string, preview.prNumber);
   if (failure) {
@@ -554,12 +578,6 @@ async function beginPreview(ctx: MachineContext, sha: string): Promise<PreviewAd
     block(store, 'infrastructure', 'không đọc được branch của worktree', log);
     return { item: store.read(), action: 'blocked-no-branch' };
   }
-  const other = store.snapshot().items.find((entry) => entry.id !== item.id
-    && entry.preview?.prNumber && entry.preview.prNumber === item.preview?.prNumber);
-  if (other) {
-    block(store, 'pr-in-use', `PR #${String(item.preview?.prNumber)} đã thuộc todo #${other.id}`, log);
-    return { item: store.read(), action: 'blocked-pr-in-use' };
-  }
   const pushed = pushBranch(git, item.worktreePath as string, branch);
   if (pushed.status !== 0) {
     block(store, 'infrastructure', `git push failed: ${(pushed.stderr || pushed.stdout).trim().slice(0, 300)}`, log);
@@ -579,6 +597,12 @@ async function beginPreview(ctx: MachineContext, sha: string): Promise<PreviewAd
   if (pr.state !== 'OPEN') {
     block(store, 'PR closed', `PR #${pr.number} đang ${pr.state}`, log);
     return { item: store.read(), action: 'blocked-pr-closed' };
+  }
+  // One todo <-> one branch <-> one PR: a branch shared with another todo is refused (R12).
+  const other = store.snapshot().items.find((entry) => entry.id !== item.id && entry.preview?.prNumber === pr.number);
+  if (other) {
+    block(store, 'pr-in-use', `PR #${pr.number} đã thuộc todo #${other.id}`, log);
+    return { item: store.read(), action: 'blocked-pr-in-use' };
   }
   const saved = store.update((current) => {
     current.preview = {
@@ -664,8 +688,9 @@ async function requestBuild(
   try {
     created = await ctx.adapter.createPreview(config.appUuid, { pullRequestId: prNumber, commit: sha });
   } catch (e) {
-    block(store, 'infrastructure', `POST previews lỗi: ${e instanceof Error ? e.message : String(e)}`, log);
-    return { item: store.read(), action: 'blocked-api' };
+    const reason: PreviewBlockReason = e instanceof CoolifyApiError && e.kind === 'auth' ? 'auth' : 'infrastructure';
+    block(store, reason, `POST previews lỗi: ${e instanceof Error ? e.message : String(e)}`, log);
+    return { item: store.read(), action: reason === 'auth' ? 'blocked-auth' : 'blocked-api' };
   }
   const host = created.previewUrl ? safeHost(created.previewUrl) : previewHost(config, prNumber);
   const saved = store.update((current) => {

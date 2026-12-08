@@ -91,7 +91,9 @@ describe('coolify onboarding dry-run plan', () => {
 
   it('matches the dry-run snapshot for the sample repo', () => {
     webFixture();
-    const plan = planCoolifyOnboarding(root, { tenantHostPrefix: 'intectest', previewDomain: 'example.test' });
+    const plan = planCoolifyOnboarding(root, {
+      tenantHostPrefix: 'intectest', previewDomain: 'example.test', appName: 'tms-web',
+    });
     expect(stable(plan)).toMatchSnapshot();
   });
 
