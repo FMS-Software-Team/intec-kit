@@ -1776,3 +1776,121 @@ describe('PWA assets and headers', () => {
     expect(html).not.toContain('—');
   });
 });
+
+describe('capacity api', () => {
+  /** One running worker, so the monitor has a live agent with a process tree. */
+  function seedLiveQueue(): void {
+    const queue: TodoQueue = {
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', model: 'litellm/m', effort: 'high' },
+      items: [{
+        id: 1,
+        projects: ['alpha'],
+        agent: 'pi',
+        model: 'litellm/m',
+        effort: null,
+        name: 'job-one',
+        brief: 'Objective: x',
+        after: [],
+        state: 'running',
+        createdAt: '2026-11-30T00:00:00.000Z',
+        worktreePath: path.join(home, 'wt', 'job-one'),
+        orcaSessionId: 's-1',
+        operationId: 'op-1',
+        branch: 'feat/x',
+        error: null,
+      }],
+    };
+    saveTodos(home, queue);
+  }
+
+  function capacityRun(): OrcaRun {
+    return (_cmd, args) => {
+      if (args[0] === 'repo' && args[1] === 'list') return JSON.stringify({ ok: true, result: { repos: repos() } });
+      if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return JSON.stringify({
+          ok: true,
+          result: { terminals: [{ handle: 'term_pi', agentIdentity: 'pi', connected: true, writable: true }] },
+        });
+      }
+      throw new Error(`unexpected orca call: ${args.join(' ')}`);
+    };
+  }
+
+  async function startCapacity(options: Partial<Parameters<typeof startWebServer>[0]> = {}): Promise<WebServerHandle> {
+    seedProjects();
+    seedLiveQueue();
+    return start({
+      run: capacityRun(),
+      capacityIntervalMs: 20,
+      capacityPidsOf: () => [4242],
+      capacityRssMb: () => 512,
+      hostMemory: () => ({ totalMb: 16_000, availableMb: 4_000, psiSome10: 1.5 }),
+      ...options,
+    });
+  }
+
+  it('refuses an anonymous read of /api/capacity', async () => {
+    const handle = await startCapacity();
+    const res = await raw(handle, { pathname: '/api/capacity' });
+    expect(res.status).toBe(401);
+  });
+
+  it('answers the same shape as the SSE event names', async () => {
+    const handle = await startCapacity();
+    const res = await get(handle, '/api/capacity');
+    expect(res.status).toBe(200);
+    const payload = await res.json() as any;
+    expect(payload.schemaVersion).toBe('1');
+    expect(Object.keys(payload).sort()).toEqual(['agents', 'budget', 'generatedAt', 'host', 'schemaVersion']);
+    expect(payload.host).toEqual({ totalMb: 16_000, availableMb: 4_000, psiSome10: 1.5 });
+    expect(payload.agents).toEqual([{
+      todoId: 1,
+      agent: 'pi',
+      model: 'litellm/m',
+      rssMb: 512,
+      estimateMb: 700,
+      source: 'default',
+      state: 'running',
+    }]);
+    expect(payload.budget).toEqual({ agentMemoryBudgetMb: 8 * 1024, reservedMb: 700 });
+    expect(JSON.stringify(payload)).not.toContain(home);
+  });
+
+  it('drops the RSS to 0 when the agent vanishes between samples, without failing', async () => {
+    let pids: number[] = [4242];
+    const handle = await startCapacity({ capacityPidsOf: () => pids, capacityRssMb: (list) => list.length * 512 });
+    expect(((await (await get(handle, '/api/capacity')).json()) as any).agents[0].rssMb).toBe(512);
+
+    pids = [];
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const after = (await (await get(handle, '/api/capacity')).json()) as any;
+    expect(after.agents[0].rssMb).toBe(0);
+    expect(after.agents[0].state).toBe('running');
+  });
+
+  it('emits a capacity event on the existing stream within one tick', async () => {
+    const handle = await startCapacity();
+    const controller = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${handle.port}/api/events`, {
+      headers: { cookie: cookieHeader(handle) },
+      signal: controller.signal,
+    });
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let seen = '';
+    for (let i = 0; i < 20 && !seen.includes('event: capacity'); i += 1) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      seen += decoder.decode(value);
+    }
+    controller.abort();
+    expect(seen).toContain('event: capacity');
+    const frame = seen.slice(seen.indexOf('event: capacity'));
+    const data = JSON.parse(frame.slice(frame.indexOf('data: ') + 6).split('\n')[0]);
+    expect(data.schemaVersion).toBe('1');
+    expect(data.agents[0].todoId).toBe(1);
+  });
+});

@@ -103,6 +103,8 @@ describe('capacity and verify blocks', () => {
     expect(reg.capacity).toEqual({
       cpu_budget: 2, disk_floor_gb: 30, max_warm_stacks: 4,
       stack_idle_ttl_seconds: 7200, port_band: [3200, 3600],
+      // A capacity block that predates the key keeps the documented default.
+      agent_memory_budget_gb: 8,
     });
     const be = reg.sessions[0].verify!;
     expect(be.kind).toBe('compose');
@@ -122,6 +124,13 @@ describe('capacity and verify blocks', () => {
   it('names the failing key path for a bad capacity value', () => {
     writeRegistry('version: 1\ncapacity:\n  cpu_budget: many\nsessions: []\n');
     expect(() => loadRegistry(home)).toThrow(/capacity\.cpu_budget/);
+  });
+
+  it('accepts a fractional agent memory budget and rejects zero', () => {
+    writeRegistry('version: 1\ncapacity:\n  agent_memory_budget_gb: 2.5\nsessions: []\n');
+    expect(loadRegistry(home)!.capacity!.agent_memory_budget_gb).toBe(2.5);
+    writeRegistry('version: 1\ncapacity:\n  agent_memory_budget_gb: 0\nsessions: []\n');
+    expect(() => loadRegistry(home)).toThrow(/capacity\.agent_memory_budget_gb/);
   });
 });
 
