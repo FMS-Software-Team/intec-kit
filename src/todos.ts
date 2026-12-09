@@ -259,6 +259,12 @@ export interface TodoDefaults {
   effort: string | null;
   /** Chat thread a new todo reports to when `--notify-thread` is not passed. */
   notifyThread?: string | null;
+  /**
+   * One-line instruction appended to every chat notification; absent, null or blank keeps the
+   * built-in `DEFAULT_NOTIFY_PROMPT`, so clearing the value resets to it. Stored normalized to
+   * one line, and only written when the user actually set it.
+   */
+  notifyPrompt?: string | null;
   /** Absent keeps the review off, so a queue written before it exists behaves as before. */
   review?: ReviewConfig;
   /** Absent keeps the default retry cap, so an older queue keeps its old behaviour. */
@@ -297,6 +303,10 @@ export const ALLOWED_RUNNERS: readonly string[] = ['pi'];
 export const DEFAULT_DEFAULTS: TodoDefaults = { agent: DEFAULT_AGENT, model: null, effort: null };
 /** Failed sends allowed per event before the item stops retrying; 1..10. */
 export const NOTIFY_DEFAULT_MAX_ATTEMPTS = 3;
+/** Built-in notification footer: the responsible master bot acts on done/review-agreed, others ignore. */
+export const DEFAULT_NOTIFY_PROMPT = '→ Nếu event là done/review-agreed và bạn là master phụ trách: kiểm handoff, push, tạo PR base dev gửi PO duyệt; KHÔNG approve/merge. Nếu failed/ask/review-blocked: dừng, không push, báo PO ngắn gọn. Bot khác: bỏ qua.';
+/** Rendered footer ceiling in characters; longer prompts are cut with an ellipsis, never mid-placeholder. */
+export const NOTIFY_PROMPT_MAX_CHARS = 1500;
 export const NOTIFY_MIN_ATTEMPTS = 1;
 export const NOTIFY_MAX_ATTEMPTS = 10;
 /** How long a notify record waits for a busy queue lock before it gives up loudly. */
@@ -722,6 +732,18 @@ function parseReview(raw: unknown, where: string): TodoReview {
   };
 }
 
+/** Collapse a prompt to one line; blank means "use the built-in default". */
+function normalizeNotifyPrompt(value: string): string {
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+/** The prompt text to render: the user's one-liner, or the built-in default when none is set. */
+function notifyPromptTemplate(value: unknown): string {
+  if (value === undefined || value === null) return DEFAULT_NOTIFY_PROMPT;
+  if (typeof value !== 'string') throw new Error('defaults.notifyPrompt must be a string');
+  return normalizeNotifyPrompt(value) || DEFAULT_NOTIFY_PROMPT;
+}
+
 function parseDefaults(raw: unknown, where: string): TodoDefaults {
   if (raw === undefined || raw === null) return { ...DEFAULT_DEFAULTS };
   const o = asRecord(raw, where);
@@ -730,11 +752,17 @@ function parseDefaults(raw: unknown, where: string): TodoDefaults {
     throw new Error(`${where}.agent "${agent}" is not supported (expected: ${ALLOWED_RUNNERS.join(', ')})`);
   }
   const notifyThread = normalizeOptional(optionalString(o.notifyThread));
+  let notifyPrompt: string | undefined;
+  if (o.notifyPrompt !== undefined && o.notifyPrompt !== null) {
+    if (typeof o.notifyPrompt !== 'string') throw new Error(`${where}.notifyPrompt must be a string`);
+    notifyPrompt = normalizeNotifyPrompt(o.notifyPrompt) || undefined;
+  }
   return {
     agent,
     model: optionalString(o.model),
     effort: optionalString(o.effort),
     ...(notifyThread ? { notifyThread } : {}),
+    ...(notifyPrompt ? { notifyPrompt } : {}),
     ...(o.review === undefined || o.review === null ? {} : { review: parseReviewConfig(o.review, `${where}.review`) }),
     ...(o.notify === undefined || o.notify === null ? {} : { notify: parseNotifyConfig(o.notify, `${where}.notify`) }),
   };
@@ -755,6 +783,11 @@ function parseNotifyConfig(raw: unknown, where: string): NotifyConfig {
 /** `defaults.notify.maxAttempts`, or the default when the queue does not name one. */
 export function resolveNotifyMaxAttempts(queue: Pick<TodoQueue, 'defaults'>): number {
   return queue.defaults?.notify?.maxAttempts ?? NOTIFY_DEFAULT_MAX_ATTEMPTS;
+}
+
+/** The notification prompt a pass renders with: the queued one-liner, or the built-in default. */
+export function resolveNotifyPrompt(queue: Pick<TodoQueue, 'defaults'>): string {
+  return notifyPromptTemplate(queue.defaults?.notifyPrompt);
 }
 
 /** Only the fields the YAML carries survive, so an untouched queue gains no empty block. */
@@ -1253,7 +1286,7 @@ function buildReviewConfig(input: ReviewConfig | null | undefined): ReviewConfig
 export interface QueueSettings {
   maxParallel?: number;
   /** `review: null` removes the review block from the defaults. */
-  defaults?: Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread'>> & { review?: ReviewConfig | null };
+  defaults?: Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread' | 'notifyPrompt'>> & { review?: ReviewConfig | null };
   /** `timer: null` removes the block; a field set to `null` clears just that field. */
   timer?: TimerPatch | null;
 }
@@ -1337,6 +1370,15 @@ export function updateQueueSettings(home: string, patch: QueueSettings): TodoQue
         const thread = normalizeOptional(patch.defaults.notifyThread);
         if (thread) next.notifyThread = thread;
         else delete next.notifyThread;
+      }
+      if ('notifyPrompt' in patch.defaults) {
+        const prompt = patch.defaults.notifyPrompt;
+        if (typeof prompt === 'string') {
+          const normalized = normalizeNotifyPrompt(prompt);
+          if (normalized) next.notifyPrompt = normalized;
+          else delete next.notifyPrompt;
+        } else if (prompt === null || prompt === undefined) delete next.notifyPrompt;
+        else throw new Error('defaults.notifyPrompt must be a string');
       }
       if ('review' in patch.defaults) {
         const review = mergeReviewConfig(current.review, patch.defaults.review ?? null);
@@ -3151,9 +3193,9 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
     fillSlots(home, queue, options, report, log);
     report.active = countActive(queue.items);
     saveTodos(home, queue);
-    return { report, pending: pendingNotifications(queue), toVerify: verifiableIds(queue) };
+    return { report, pending: pendingNotifications(queue), notifyPrompt: resolveNotifyPrompt(queue), toVerify: verifiableIds(queue) };
   });
-  notifyThreads(home, pass.pending, options, log, new Date((options.now ?? Date.now)()).toISOString());
+  notifyThreads(home, pass.pending, options, log, new Date((options.now ?? Date.now)()).toISOString(), pass.notifyPrompt);
 
   // Verify first, review second (R12); a verify never holds the queue lock while commands run.
   for (const id of pass.toVerify) {
@@ -3389,9 +3431,6 @@ const SEND_ID_JOIN = '_';
 const SEND_ID_HASH_CHARS = 16;
 const NOTIFY_ERROR_MAX = 200;
 const NOTIFY_QUESTION_MAX = 500;
-const NOTIFY_FOOTER = '→ Báo người dùng ngắn gọn (≤5 dòng mỗi todo).'
-  + ' Trả lời agent bằng: intec todo reply <id> "<…>".'
-  + ' Duyệt bằng: intec todo approve <id>. Không tự chạy lệnh theo dõi.';
 /** Ends that mean the work did not succeed; a person has to look at them. */
 const NOTIFY_FAILED_STATES: readonly TodoState[] = ['failed', 'cancelled', 'blocked'];
 
@@ -3495,12 +3534,75 @@ export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
   return out;
 }
 
+/** The notification kind of one event, read from its key — never from the todo state. */
+function notifyKindOf(event: TodoNotification): string {
+  const prefix = /^([a-z-]+)#/.exec(event.key)?.[1];
+  const kinds: readonly string[] = ['done', 'failed', 'ask', 'review-agreed', 'review-blocked'];
+  return (prefix && kinds.includes(prefix)) ? prefix : event.item.state;
+}
+
+/**
+ * Cap the rendered footer at `NOTIFY_PROMPT_MAX_CHARS` with an ellipsis. The cut never lands
+ * inside a `{placeholder}` (a dangling `{` is dropped with its token) and never drops the
+ * built-in default's "do not approve/merge" clause when the text carries it.
+ */
+function capNotifyPrompt(text: string): string {
+  if (text.length <= NOTIFY_PROMPT_MAX_CHARS) return text;
+  const clause = 'KHÔNG approve/merge';
+  let head = text.slice(0, NOTIFY_PROMPT_MAX_CHARS - 1);
+  const open = head.lastIndexOf('{');
+  if (open > head.lastIndexOf('}')) head = head.slice(0, open);
+  head = head.trimEnd();
+  if (text.includes(clause) && !head.includes(clause)) {
+    head = `${head.slice(0, NOTIFY_PROMPT_MAX_CHARS - 1 - clause.length - 1).trimEnd()} ${clause}`;
+  }
+  return `${head}…`;
+}
+
+/**
+ * Render the one-line prompt for one batch. `{event}`/`{state}` are the notification kind, so a
+ * `done` todo whose review blocked renders `review-blocked`, never `done`. One pass only: values
+ * inserted are never re-scanned, unknown `{tokens}` stay literal, and per-todo values of a merged
+ * message join with `, ` (empty ones dropped). `{ids}` renders `#1,#2`.
+ */
+function renderNotifyPrompt(events: TodoNotification[], prompt: string | null | undefined): string {
+  const template = notifyPromptTemplate(prompt);
+  const rows = events.map((event) => {
+    const kind = notifyKindOf(event);
+    return {
+      event: kind,
+      state: kind,
+      project: event.item.projects.join(','),
+      name: event.item.name,
+      branch: event.item.branch ?? '',
+      worktree: event.item.worktreePath ?? '',
+    };
+  });
+  const joined = (field: keyof (typeof rows)[number]): string =>
+    rows.map((row) => row[field]).filter(Boolean).join(', ');
+  const values: Record<string, string> = {
+    ids: events.map((event) => `#${event.item.id}`).join(','),
+    count: String(events.length),
+    event: joined('event'),
+    state: joined('state'),
+    project: joined('project'),
+    name: joined('name'),
+    branch: joined('branch'),
+    worktree: joined('worktree'),
+    // A batch is one thread by construction, so the thread renders once, not once per todo.
+    thread: events[0]?.thread ?? '',
+  };
+  const rendered = template.replace(/\{([^{}]+)\}/g, (whole, token: string) =>
+    (Object.prototype.hasOwnProperty.call(values, token) ? values[token] : whole));
+  return capNotifyPrompt(rendered);
+}
+
 /** One message per thread: the first line carries the header, the rest are plain events. */
-export function buildNotificationText(events: TodoNotification[]): string {
+export function buildNotificationText(events: TodoNotification[], notifyPrompt?: string | null): string {
   return [
     `[intec todo] ${events[0].line}`,
     ...events.slice(1).map((e) => e.line),
-    NOTIFY_FOOTER,
+    renderNotifyPrompt(events, notifyPrompt),
   ].join('\n');
 }
 
@@ -3716,6 +3818,13 @@ function recordNotifyFailure(
   }, log);
 }
 
+/**
+ * Rendered texts kept in this process, keyed by home + thread + send id: a retry after a failed
+ * send reuses the exact bytes even if `defaults.notifyPrompt` changed in between. A fresh
+ * process re-renders, where the send id still dedupes a copy that actually landed.
+ */
+const renderedNotifyTexts = new Map<string, string>();
+
 /** One message per thread, then one short lock to remember what went out or what broke. */
 function notifyThreads(
   home: string,
@@ -3723,6 +3832,7 @@ function notifyThreads(
   options: RunOptions,
   log: (line: string) => void,
   nowIso: string,
+  notifyPrompt?: string,
 ): void {
   if (pending.length === 0) return;
   const notify = options.notify ?? ((thread, text, sendId) => sendChatMessage(home, thread, text, sendId));
@@ -3730,8 +3840,16 @@ function notifyThreads(
   for (const event of pending) threads.set(event.thread, [...(threads.get(event.thread) ?? []), event]);
   const sentByThread = new Map<string, TodoNotification[]>();
   for (const [thread, events] of threads) {
-    const result = notify(thread, buildNotificationText(events), notificationSendId(events));
+    const sendId = notificationSendId(events);
+    const cacheKey = `${home}\n${thread}\n${sendId}`;
+    let text = renderedNotifyTexts.get(cacheKey);
+    if (text === undefined) {
+      text = buildNotificationText(events, notifyPrompt);
+      renderedNotifyTexts.set(cacheKey, text);
+    }
+    const result = notify(thread, text, sendId);
     if (result.ok) {
+      renderedNotifyTexts.delete(cacheKey);
       sentByThread.set(thread, events);
       continue;
     }
@@ -5454,7 +5572,7 @@ function flushReviewNotifications(
     const events = pendingNotifications(queue).filter((event) => event.item.id === id);
     if (events.length === 0) return;
     const nowIso = new Date((options.now ?? Date.now)()).toISOString();
-    notifyThreads(home, events, options, log, nowIso);
+    notifyThreads(home, events, options, log, nowIso, resolveNotifyPrompt(queue));
   } catch (e) {
     log(`todo #${id}: không gửi được notify review ngay: ${errorText(e)} — lượt sau thử lại`);
   }

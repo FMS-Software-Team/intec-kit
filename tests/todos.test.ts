@@ -9,8 +9,9 @@ import { parseArgs } from '../src/args.js';
 import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
   defaultName,
+  buildNotificationText, DEFAULT_NOTIFY_PROMPT, NOTIFY_PROMPT_MAX_CHARS,
   findAgent, isEligible, isWithinWindow, listAgents, loadTodos, MISSING_MODEL_ERROR, notificationSendId,
-  parseWorktreeCreate, pendingNotifications, resolveTimer, SEND_ID_PATTERN, todosPath,
+  parseWorktreeCreate, pendingNotifications, resolveNotifyPrompt, resolveTimer, SEND_ID_PATTERN, todosPath,
   reconcileQueue, reconcileReviewChildren, retryLaunchId, retryTodo, reviewsToStart, reviewLockPath,
   runQueue, saveTodos, unblockTodo, resolveNotifyMaxAttempts,
   resolveRunner, resolveReviewer, maxParallelReviews, reviewLogPath, warnLegacyModelFields,
@@ -1666,8 +1667,9 @@ describe('report to the chat thread', () => {
     expect(sent[0].thread).toBe('thread-1');
     expect(sent[0].sendId).toBe('intec-todo-1-done-r0');
     expect(sent[0].text.split('\n')[0]).toBe(`[intec todo] #1 done · be · branch todo/1-x · worktree ${wt('job-1')}`);
-    expect(sent[0].text).toContain('intec todo reply <id>');
-    expect(sent[0].text).toContain('intec todo approve <id>');
+    expect(sent[0].text.split('\n')[1]).toBe(DEFAULT_NOTIFY_PROMPT);
+    expect(sent[0].text).toContain('KHÔNG approve/merge');
+    expect(sent[0].text).toContain('Bot khác: bỏ qua.');
     expect(loadTodos(home).items[0].notified).toEqual(['done#0']);
 
     runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify });
@@ -2131,6 +2133,151 @@ describe('report to the chat thread', () => {
       notifyAttempts: 3, notifyGaveUp: '2026-12-04T00:59:00.000Z',
     });
     expect(out.join('\n')).toContain('bỏ');
+  });
+
+  const footerOf = (text: string): string => text.split('\n').at(-1) ?? '';
+
+  it('renders the built-in one-line prompt by default and keeps its exact wording', () => {
+    seed([baseItem(1, { state: 'done', branch: 'feat/x', notifyThread: 'thread-1' })]);
+    const text = buildNotificationText(pendingNotifications(loadTodos(home)));
+    expect(DEFAULT_NOTIFY_PROMPT).toBe('→ Nếu event là done/review-agreed và bạn là master phụ trách: kiểm handoff, push, tạo PR base dev gửi PO duyệt; KHÔNG approve/merge. Nếu failed/ask/review-blocked: dừng, không push, báo PO ngắn gọn. Bot khác: bỏ qua.');
+    expect(DEFAULT_NOTIFY_PROMPT).not.toContain('\n');
+    expect(text).toBe(`[intec todo] #1 done · be · branch feat/x\n${DEFAULT_NOTIFY_PROMPT}`);
+  });
+
+  it('falls back to the default when notifyPrompt is absent, null, empty or blank', () => {
+    const base: TodoDefaults = { agent: 'pi', model: null, effort: null };
+    expect(resolveNotifyPrompt({})).toBe(DEFAULT_NOTIFY_PROMPT);
+    expect(resolveNotifyPrompt({ defaults: base })).toBe(DEFAULT_NOTIFY_PROMPT);
+    expect(resolveNotifyPrompt({ defaults: { ...base, notifyPrompt: null } })).toBe(DEFAULT_NOTIFY_PROMPT);
+    expect(resolveNotifyPrompt({ defaults: { ...base, notifyPrompt: '' } })).toBe(DEFAULT_NOTIFY_PROMPT);
+    expect(resolveNotifyPrompt({ defaults: { ...base, notifyPrompt: '  \n  ' } })).toBe(DEFAULT_NOTIFY_PROMPT);
+    seed([baseItem(1, { state: 'done', notifyThread: 'thread-1' })], 2, { ...base, notifyPrompt: '   ' });
+    const queue = loadTodos(home);
+    expect(queue.defaults?.notifyPrompt).toBeUndefined();
+    expect(footerOf(buildNotificationText(pendingNotifications(queue), resolveNotifyPrompt(queue)))).toBe(DEFAULT_NOTIFY_PROMPT);
+  });
+
+  it('renders a custom prompt and collapses a multiline value to one line', () => {
+    seed([baseItem(1, { state: 'done', notifyThread: 'thread-1' })], 2, {
+      agent: 'pi', model: 'litellm/m', effort: null,
+      notifyPrompt: 'dòng một\n  dòng hai\r\n\tdòng ba  ',
+    });
+    const queue = loadTodos(home);
+    expect(queue.defaults?.notifyPrompt).toBe('dòng một dòng hai dòng ba');
+    const events = pendingNotifications(queue);
+    expect(footerOf(buildNotificationText(events, resolveNotifyPrompt(queue)))).toBe('dòng một dòng hai dòng ba');
+    expect(footerOf(buildNotificationText(events, 'a\nb'))).toBe('a b');
+  });
+
+  it('rejects a non-string notifyPrompt in the queue file, a settings patch and the resolver', () => {
+    fs.writeFileSync(todosPath(home), 'version: 1\nmaxParallel: 2\ndefaults:\n  agent: pi\n  model: null\n  effort: null\n  notifyPrompt: 123\nitems: []\n');
+    expect(() => loadTodos(home)).toThrow(/defaults\.notifyPrompt must be a string/);
+    seed([baseItem(1)]);
+    expect(() => updateQueueSettings(home, { defaults: { notifyPrompt: 123 as unknown as string } }))
+      .toThrow(/defaults\.notifyPrompt must be a string/);
+    expect(() => resolveNotifyPrompt({ defaults: { agent: 'pi', model: null, effort: null, notifyPrompt: 123 as unknown as string } }))
+      .toThrow(/defaults\.notifyPrompt must be a string/);
+  });
+
+  it('renders known placeholders in one pass, keeps unknown tokens literal and empties blank fields', () => {
+    seed([baseItem(1, {
+      state: 'done', name: 'job-one', branch: 'feat/{event}', worktreePath: wt('job-1'), notifyThread: 'thread-1',
+    })]);
+    const events = pendingNotifications(loadTodos(home));
+    const text = buildNotificationText(events, '{ids}|{count}|{event}|{state}|{project}|{name}|{branch}|{worktree}|{thread}|{bogus}|{question}');
+    expect(text).toBe(`[intec todo] ${events[0].line}\n#1|1|done|done|be|job-one|feat/{event}|${wt('job-1')}|thread-1|{bogus}|{question}`);
+    // A value carrying a placeholder-shaped token is inserted literally, never re-scanned.
+    expect(footerOf(buildNotificationText(events, '[{branch}]'))).toBe('[feat/{event}]');
+    seed([baseItem(2, { state: 'done', notifyThread: 'thread-1' })]);
+    expect(footerOf(buildNotificationText(pendingNotifications(loadTodos(home)), 'a{branch}b{worktree}c'))).toBe('abc');
+  });
+
+  it('merges three events into one message with one footer and joined placeholders', () => {
+    seed([
+      baseItem(1, { state: 'done', branch: 'feat/one', notifyThread: 'thread-1' }),
+      baseItem(2, { state: 'failed', error: 'boom', notifyThread: 'thread-1' }),
+      baseItem(3, { state: 'running', needsInput: true, question: 'Postgres hay SQLite?', branch: 'feat/three', notifyThread: 'thread-1' }),
+    ]);
+    const events = pendingNotifications(loadTodos(home));
+    expect(events).toHaveLength(3);
+    const text = buildNotificationText(events, 'IDS={ids} COUNT={count} EVENTS={event} BR={branch} TH={thread}');
+    const lines = text.split('\n');
+    expect(lines).toHaveLength(4);
+    expect(lines[3]).toBe('IDS=#1,#2,#3 COUNT=3 EVENTS=done, failed, ask BR=feat/one, feat/three TH=thread-1');
+    expect(text.split('IDS=').length - 1).toBe(1);
+  });
+
+  it('renders review-blocked, never done, for a done todo whose review blocked', () => {
+    seed([baseItem(1, {
+      state: 'done', branch: 'feat/x', notifyThread: 'thread-1', reviewConfig: { enabled: true },
+      review: { state: 'blocked', round: 2, attempt: 1, messages: [], error: 'chưa đạt' },
+    })]);
+    let events = pendingNotifications(loadTodos(home));
+    expect(events.map((e) => e.key)).toEqual(['review-blocked#1']);
+    expect(footerOf(buildNotificationText(events, '{event}/{state}'))).toBe('review-blocked/review-blocked');
+    seed([baseItem(1, {
+      state: 'done', branch: 'feat/x', notifyThread: 'thread-1', reviewConfig: { enabled: true },
+      review: { state: 'agreed', round: 1, attempt: 1, messages: [] },
+    })]);
+    events = pendingNotifications(loadTodos(home));
+    expect(footerOf(buildNotificationText(events, '{event}/{state}'))).toBe('review-agreed/review-agreed');
+  });
+
+  it('caps the rendered footer at 1500 chars without cutting a placeholder or dropping the clause', () => {
+    seed([baseItem(1, { state: 'done', notifyThread: 'thread-1' })]);
+    const events = pendingNotifications(loadTodos(home));
+    const long = footerOf(buildNotificationText(events, 'x'.repeat(3000)));
+    expect(long.length).toBeLessThanOrEqual(NOTIFY_PROMPT_MAX_CHARS);
+    expect(long.endsWith('…')).toBe(true);
+    expect(footerOf(buildNotificationText(events, `${'a'.repeat(1495)}{unknown}${'b'.repeat(100)}`)))
+      .toBe(`${'a'.repeat(1495)}…`);
+    const clause = footerOf(buildNotificationText(events, `${'x'.repeat(3000)} KHÔNG approve/merge.`));
+    expect(clause.length).toBeLessThanOrEqual(NOTIFY_PROMPT_MAX_CHARS);
+    expect(clause).toContain('KHÔNG approve/merge');
+    expect(footerOf(buildNotificationText(events))).toContain('KHÔNG approve/merge');
+  });
+
+  it('keeps the send id when notifyPrompt changes, and clearing it resets to the default', () => {
+    seed([baseItem(1, { state: 'done', notifyThread: 'thread-1' })]);
+    const before = notificationSendId(pendingNotifications(loadTodos(home)));
+    updateQueueSettings(home, { defaults: { notifyPrompt: 'Custom {event}' } });
+    expect(loadTodos(home).defaults?.notifyPrompt).toBe('Custom {event}');
+    expect(notificationSendId(pendingNotifications(loadTodos(home)))).toBe(before);
+    updateQueueSettings(home, { defaults: { notifyPrompt: '  ' } });
+    expect(loadTodos(home).defaults?.notifyPrompt).toBeUndefined();
+    expect(resolveNotifyPrompt(loadTodos(home))).toBe(DEFAULT_NOTIFY_PROMPT);
+    updateQueueSettings(home, { defaults: { notifyPrompt: 'Custom' } });
+    updateQueueSettings(home, { defaults: { notifyPrompt: null } });
+    expect(loadTodos(home).defaults?.notifyPrompt).toBeUndefined();
+  });
+
+  it('sends identical bytes on retry even after notifyPrompt changes', () => {
+    seed([baseItem(1, {
+      state: 'running', worktreePath: wt('job-1'), branch: 'feat/x', notifyThread: 'thread-1',
+    })]);
+    const texts: string[] = [];
+    runQueue(home, {
+      run: noAgents(), cmd: 'orca-ide', log: (line) => logs.push(line),
+      notify: (_thread, text) => { texts.push(text); return { ok: false, error: 'boom' } as const; },
+    });
+    updateQueueSettings(home, { defaults: { notifyPrompt: 'CHANGED {event}' } });
+    const { sent, notify } = recorder();
+    runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify });
+    expect(texts).toHaveLength(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toBe(texts[0]);
+    expect(sent[0].text.endsWith(DEFAULT_NOTIFY_PROMPT)).toBe(true);
+  });
+
+  it('loads an old queue file without notifyPrompt and writes it back without the key', () => {
+    const file = todosPath(home);
+    fs.writeFileSync(file, 'version: 1\nmaxParallel: 2\ndefaults:\n  agent: pi\n  model: litellm/m\n  effort: null\nitems: []\n');
+    const queue = loadTodos(home);
+    expect(queue.defaults).toEqual({ agent: 'pi', model: 'litellm/m', effort: null });
+    saveTodos(home, queue);
+    expect(fs.readFileSync(file, 'utf-8')).not.toContain('notifyPrompt');
+    expect(loadTodos(home).defaults).toEqual({ agent: 'pi', model: 'litellm/m', effort: null });
   });
 });
 
