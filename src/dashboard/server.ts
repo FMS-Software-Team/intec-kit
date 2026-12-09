@@ -10,7 +10,7 @@ import {
   type AgentRow, type ReviewConfig, type TimerPatch, type TodoDefaults, type TodoItem, type TodoQueue,
 } from '../todos.js';
 import {
-  listOrcaRepos, loadRegistry, orcaCommand, type OrcaRepo, type OrcaRun,
+  listOrcaRepos, loadRegistry, orcaCommand, resolvePiExecutable, type OrcaRepo, type OrcaRun,
 } from '../projects.js';
 import { clearRun, listRuns, isStale, minutesSince, type RunState } from './runs.js';
 import { loadModels, type ModelCache, type ModelRun } from './models.js';
@@ -592,6 +592,8 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
   // Port 0 asks the OS for a free port (tests); every Host check then uses the bound one.
   let port = requestedPort;
   const cmd = options.cmd ?? orcaCommand();
+  // A service PATH often lacks ~/.bun/bin; the unit pins INTEC_PI_COMMAND, this resolver is the fallback.
+  const piCommand = options.piCommand || process.env.INTEC_PI_COMMAND || resolvePiExecutable() || 'pi';
   const run = options.run;
   const log = options.log ?? (() => {});
   const pollMs = options.pollMs ?? POLL_MS;
@@ -1011,7 +1013,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     },
     '/api/models/refresh': async ({ res }) => {
       try {
-        const cache = loadModels({ home: options.home, command: options.piCommand, run: options.modelRun, refresh: true });
+        const cache = loadModels({ home: options.home, command: piCommand, run: options.modelRun, refresh: true });
         sendJson(res, 200, { ok: true, ...cache });
       } catch (e) {
         sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
@@ -1222,7 +1224,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
 
     if ((req.method ?? 'GET') === 'GET' && url.pathname === '/api/models') {
       const cache: ModelCache = loadModels({
-        home: options.home, command: options.piCommand, run: options.modelRun,
+        home: options.home, command: piCommand, run: options.modelRun,
         refresh: url.searchParams.get('refresh') === '1',
       });
       sendJson(res, 200, cache);

@@ -552,7 +552,12 @@ pid + `/healthz` nên không báo "đang chạy" cho state file cũ.
 `intec web service install|uninstall|status [--dry-run]`; unit/plist/task đều chạy `intec web`
 foreground, ghi `INTEC_WEB_MODE=service`, kèm log vào `web.log` và chu kỳ 90 giây `intec todo run`
 chạy như tiến trình con. Khi tìm thấy `orca-ide` lúc cài, unit/plist ghi thêm
-`ORCA_CLI_COMMAND=<đường dẫn tuyệt đối>` vì PATH của service thường thiếu `~/.local/bin`:
+`ORCA_CLI_COMMAND=<đường dẫn tuyệt đối>` vì PATH của service thường thiếu `~/.local/bin`.
+Tương tự, khi tìm thấy `pi` lúc cài (trên PATH hoặc ở `~/.bun/bin`, `~/.local/bin`), unit/plist
+ghi thêm `INTEC_PI_COMMAND=<đường dẫn tuyệt đối>` để combobox model refresh được; task Windows
+không đặt được biến môi trường nên dashboard tự tìm pi ở các thư mục trên khi khởi động.
+Unit đã cài trước bản này không tự đổi: chạy `intec web service install` (hoặc `intec setup`)
+lại một lần để ghi `INTEC_PI_COMMAND` vào unit đang sống:
 
 - **Linux**: `~/.config/systemd/user/intec-web.service`, `Restart=on-failure`, `RestartSec=5`,
   `KillMode=process`, `systemctl --user enable --now`. Cần `loginctl enable-linger $USER` nếu muốn sống sau logout.

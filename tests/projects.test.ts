@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadRegistry, saveRegistry, registryPath, resolveProjects, listOrcaRepos } from '../src/projects.js';
+import { loadRegistry, saveRegistry, registryPath, resolveProjects, listOrcaRepos, resolvePiExecutable } from '../src/projects.js';
 import { project as projectCommand } from '../src/commands.js';
 import { DEFAULT_CAPACITY } from '../src/verify.js';
 
@@ -247,6 +247,28 @@ describe('resolveProjects', () => {
     expect(() => resolveProjects(reg, ['lms'], home, repos())).toThrow(/does not exist/);
     expect(() => resolveProjects(reg, ['nope'], home, repos())).toThrow(/not in the registry/);
     expect(() => resolveProjects(reg, ['fms-be', 'fms-web'], home, [])).toThrow(/fms-be[\s\S]*fms-web/);
+  });
+});
+
+describe('resolvePiExecutable', () => {
+  const noFind = () => null;
+
+  it('returns the executable found on PATH', () => {
+    expect(resolvePiExecutable(null, { find: () => '/usr/local/bin/pi', executable: () => false })).toBe('/usr/local/bin/pi');
+  });
+
+  it('falls back to the usual install dirs when PATH misses', () => {
+    const hit = path.join(home, '.bun', 'bin', 'pi');
+    expect(resolvePiExecutable(null, { find: noFind, home, executable: (p) => p === hit })).toBe(hit);
+  });
+
+  it('returns null when pi is nowhere to be found', () => {
+    expect(resolvePiExecutable(null, { find: noFind, home, executable: () => false })).toBeNull();
+  });
+
+  it('returns an explicit absolute path as-is and resolves a relative one on PATH', () => {
+    expect(resolvePiExecutable('/opt/pi/bin/pi', { find: noFind })).toBe('/opt/pi/bin/pi');
+    expect(resolvePiExecutable('pi', { find: () => '/x/pi' })).toBe('/x/pi');
   });
 });
 

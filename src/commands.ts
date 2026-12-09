@@ -13,7 +13,7 @@ import { applyPackages, packageSource, parseSource, planPackages, type PackageRo
 import { renderTable } from './table.js';
 import { LOCKFILE_NAME } from './lockfile.js';
 import {
-  findOnPath, listOrcaRepos, loadRegistry, registryPath, resolveOrcaExecutable, resolveProjects,
+  findOnPath, listOrcaRepos, loadRegistry, registryPath, resolveOrcaExecutable, resolvePiExecutable, resolveProjects,
   saveRegistry, validateName, type ProjectRegistry,
 } from './projects.js';
 import { expandHome, globalPrefix } from './paths.js';
@@ -1262,7 +1262,7 @@ async function webForeground(home: string, port: number, host: string, publicHos
 
 function serviceContextFor(home: string, port: number, host: string, publicHosts: string[] = []) {
   // The service environment often lacks ~/.local/bin, so pin the Orca CLI when we can find it.
-  return serviceContext({ home, cli: cliEntryPath(), port, host, publicHosts, orca: resolveOrcaExecutable() });
+  return serviceContext({ home, cli: cliEntryPath(), port, host, publicHosts, orca: resolveOrcaExecutable(), pi: resolvePiExecutable() });
 }
 
 /**
