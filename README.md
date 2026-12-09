@@ -167,6 +167,73 @@ intec **không bao giờ** ghi `~/.pi/agent/settings.json` và không đọc/hi�
 `auth.json`; danh sách model chỉ lấy từ `pi --list-models` và cache ở
 `~/.local/state/intec/models.json`.
 
+### Vòng đời agent: dừng khi xong, resume khi giao thêm việc
+
+Mặc định tắt: không dự án nào khai `stopAfterDone` thì queue chạy y như trước, JSON của `todo
+send/reply/show/list` giữ nguyên từng byte. Bật theo từng dự án trong `projects.yaml`:
+
+```yaml
+sessions:
+  - name: intec-kit
+    cwd: ~/tuan-vu/intec-kit
+    role: dev
+    runner:
+      agent: pi
+      model: litellm/opencode_go/deepseek-v4.1-flash
+      effort: high
+      stopAfterDone: true   # mặc định false
+      idleGraceSec: 120     # mặc định 120, số nguyên >= 0
+```
+
+Khi bật, intec ghi lại **phiên pi của worker** (không phải reviewer) ngay sau lần giao việc đầu
+tiên: prompt có thêm dòng `[intec todo <id> nonce <nonce>]`, và intec tìm file phiên có **tin nhắn
+đầu tiên** mang đúng nonce đó trong `~/.pi/agent/sessions/--<cwd>--/`. Không bao giờ chọn "file mới
+nhất", vì worktree có thể chứa cả phiên worker, reviewer và fixer. Kết quả nằm ở `session:` của item
+trong `todos.yaml`.
+
+Agent chỉ bị dừng khi **tất cả** điều kiện sau đúng, và đúng liên tục suốt `idleGraceSec`:
+
+- todo ở `done` và review không ở `queued`/`running` (review đang chạy gõ vào terminal của worker,
+  nên dừng lúc đó là cắt ngang review);
+- agent không `working` theo `orca agent list`, không có `needsInput` và không có request chờ gửi;
+- `git status --porcelain` sạch trong worktree (chỉ cho phép `?? plans/`);
+- chỉ có **một** terminal agent của todo đó, để không đóng nhầm reviewer cùng worktree.
+
+Không đạt điều kiện nào thì intec giữ agent và ghi một dòng journal nêu lý do; grace bị huỷ và
+đếm lại từ đầu. Khi dừng, intec đóng terminal bằng `orca terminal close`, chờ 2 giây, rồi gửi
+`SIGTERM` và sau 10 giây `SIGKILL` cho tiến trình còn sống (MCP server hoặc build con), và ghi lại
+số pid/RAM đã giải phóng. Nhận diện tiến trình dựa trên biến `ORCA_TERMINAL_HANDLE` mà Orca export
+cho tiến trình agent và các con của nó, nên không cần pid từ Orca và không nhầm terminal khác.
+
+`todo send` sau khi agent đã dừng sẽ **resume đúng phiên đó** (`via: "resume"`) bằng
+`orca terminal create --worktree path:<worktree> --command "pi --session <file> [--model …] [--thinking …]"`
+rồi gõ request vào terminal mới. Nếu không resume được — file phiên đã mất, agent không sẵn sàng
+trong 60 giây, hay agent là codex/claude (không đọc lại được id lúc launch) — intec quay về hành vi
+cũ: launch một phiên mới và ghi journal `resume-fallback` kèm lý do; người gọi không thấy lỗi.
+
+Sửa/xoá file phiên là mất khả năng resume; `intec todo retry` xoá `session`/`stoppedAt` để lần chạy
+sau bắt đầu sạch. `stopAfterDone` chỉ thêm khoá vào JSON khi bật: `session`, `stoppedAt`,
+`stopEligibleAt`, và `followUps[].via` có thêm giá trị `resume`.
+
+### Trần RAM cho agent: `capacity.agent_memory_budget_gb`
+
+`maxParallel` đếm slot, không đo RAM. Thêm trần RAM cho **agent** (worker và reviewer) để một máy
+nhỏ không bị OOM khi nhiều phiên pi cùng chạy:
+
+```yaml
+capacity:
+  agent_memory_budget_gb: 8   # mặc định 8, cho phép số lẻ, phải > 0
+```
+
+intec ước lượng RAM một agent từ lịch sử thật ở `~/.config/intec/capacity-stats.jsonl` (quyền
+`0600`; giữ 500 mẫu mỗi khoá `{kind, agent, model, project}`): p90 của 20 mẫu gần nhất cùng nguồn,
+mặc định pi 700MB / codex 400MB / claude 400MB / agent khác 700MB khi chưa đủ mẫu, và lấy luôn giá
+trị thật nếu lần chạy vừa rồi vượt ước lượng hơn 30% (ghi journal `estimate-miss`). Không đủ RAM thì
+todo ở lại `verify-queued` với lý do `RAM agent ước tính …`, review không được claim (`review chờ bộ
+nhớ`), và `todo send` chờ tối đa 60 giây rồi báo lỗi rõ thay vì xếp request vào hàng đợi.
+
+Số liệu sống xem ở `GET /api/capacity` (xem bảng API bên dưới).
+
 ### Lịch chạy (`timer`)
 
 Mặc định `intec web` giao việc mỗi 90 giây và chạy 24/7. Thêm khối `timer` cạnh `maxParallel` khi
@@ -253,6 +320,7 @@ capacity:                 # trần của cả máy; thiếu khối này thì dù
   max_warm_stacks: 6      # >= 1, mặc định 6
   stack_idle_ttl: 90m     # 90m / 2h / số giây, mặc định 90m
   port_band: [3100, 3999] # start < end, mặc định [3100, 3999]
+  agent_memory_budget_gb: 8  # trần RAM cho agent, mặc định 8, cho phép số lẻ
 sessions:
   - name: fms-be
     cwd: /path/to/FMS.Application
@@ -648,7 +716,8 @@ HTML hay `/api/*`).
 | `GET /api/todos/<id>.md` | Markdown một todo: trạng thái (kèm lý do cần chú ý), nhánh/worktree, model/effort/agent, mốc tạo–bắt đầu–kết thúc, notify, mail review, handoff trong worktree, lỗi (cắt ≤500 ký tự); `404` khi không có todo |
 | `GET /?format=md` | Markdown bảng todo theo đúng `filter`/`project`/`q`/`sort`/`dir` của trang (không cần JS); `?format=json` trả `{ generatedAt, todos }` rút gọn cùng bộ lọc |
 | `GET /llms.txt` | mô tả endpoint cho agent: Endpoints, Actions, Events, Formats |
-| `GET /api/events` | SSE; chỉ poll `orca agent list` (~5 giây) khi còn client, đẩy snapshot khi đổi |
+| `GET /api/events` | SSE; chỉ poll `orca agent list` (~5 giây) khi còn client, đẩy snapshot khi đổi; stream này phát thêm event có tên `capacity` (tối đa mỗi 5 giây) |
+| `GET /api/capacity` | RAM của máy và của từng agent: `{ schemaVersion: "1", generatedAt, host {totalMb, availableMb, psiSome10}, agents [{todoId, agent, model, rssMb, estimateMb, source, state}], budget {agentMemoryBudgetMb, reservedMb} }`; chỉ đọc, không lộ đường dẫn hay command line |
 | `GET /api/models[?refresh=1]`, `POST /api/models/refresh` | catalogue từ `pi --list-models`, cache 6 giờ |
 | `POST /api/projects` | `{mode:"orca"}` hoặc `{mode:"path"}`: kiểm git repo, `orca repo add` nếu Orca chưa biết, rồi ghi `projects.yaml` |
 | `POST /api/projects/remove` | xoá alias khỏi registry (không đụng queue/worktree) |
@@ -658,7 +727,8 @@ HTML hay `/api/*`).
 
 Cho agent đọc: `/llms.txt` liệt kê cả bốn action `POST /api/todos/<id>/approve|cancel|retry|send`
 (kèm body `{text}` của `send`), schema `GET /api/events` (SSE, event mặc định `message`, mỗi khung
-một snapshot JSON) và các format ở trên. `?fields=` trả `400 { ok:false, error, allowed }` khi không có
+một snapshot JSON, thêm event `capacity`) và các format ở trên. `?fields=` trả `400 { ok:false,
+error, allowed }` khi không có
 tên nào khớp, để agent biết ngay thay vì nhận `{}`; gửi cả `view=todos` và `fields` thì `view=todos`
 thắng. `/api/todos/<id>.md` là đường ngắn nhất để một agent hiểu
 một todo: đọc xong là biết trạng thái, chỗ worktree, model đang chạy, mail review và handoff đã có.

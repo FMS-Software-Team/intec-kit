@@ -101,6 +101,21 @@ function readTail(file: string, maxBytes: number): string {
   }
 }
 
+/** The first `maxBytes` of a file; a prompt is at the head, and the head is what identifies it. */
+function readHead(file: string, maxBytes: number): string {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buffer = Buffer.alloc(maxBytes);
+    const read = fs.readSync(fd, buffer, 0, maxBytes, 0);
+    return buffer.subarray(0, read).toString('utf-8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Enough of a session file to hold its opening prompt, which is written before any tool call. */
+export const PI_SESSION_HEAD_BYTES = 512 * 1024;
+
 /** The text of one message body: a plain string, or the text parts of an array. */
 function textOf(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -300,8 +315,7 @@ export function piAssistantText(file: string, options: PiSessionOptions = {}): s
   return piSessionSnapshot(file, options).text;
 }
 
-/**
- * Whether one session file carries `needle` as something intec typed into that terminal. Only user
+/** Whether one session file carries `needle` as something intec typed into that terminal. Only user
  * entries count: an assistant turn or a tool result that merely quotes the same text (a worker
  * reading `src/todos.ts`, for example) must never identify a file as the other party's session.
  */
@@ -310,6 +324,61 @@ export function piSessionHasText(file: string, needle: string, options: PiSessio
   if (!wanted) return false;
   return piSessionMessages(file, options)
     .some((message) => message.role === 'user' && normalizeText(message.text).includes(wanted));
+}
+
+/**
+ * The text of the first user entry of one session file, which for a worker is the prompt Orca typed
+ * at launch. Only the head of the file is read: that entry is written before any tool call, and a
+ * later entry of another session must never answer for this one.
+ */
+export function piSessionFirstUserText(file: string, maxBytes = PI_SESSION_HEAD_BYTES): string | null {
+  let head: string;
+  try {
+    head = readHead(file, maxBytes);
+  } catch {
+    return null;
+  }
+  for (const line of head.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      // The last line may be half written while pi appends; it is not the first user entry.
+      continue;
+    }
+    if (!entry || typeof entry !== 'object') continue;
+    const record = entry as Record<string, unknown>;
+    if (record.type !== 'message') continue;
+    const message = record.message;
+    if (!message || typeof message !== 'object') continue;
+    const body = message as Record<string, unknown>;
+    if (body.role !== 'user') continue;
+    return textOf(body.content);
+  }
+  return null;
+}
+
+/**
+ * The session file of a worker whose opening prompt carried `nonce`. Reviewers and fixers share the
+ * worktree and write their own files, so matching the first prompt is the only safe identification:
+ * "newest file" would pick a reviewer.
+ */
+export function findPiSessionByFirstPrompt(
+  home: string,
+  worktreePath: string | null | undefined,
+  nonce: string,
+): string | null {
+  const wanted = normalizeText(nonce);
+  if (!wanted) return null;
+  const dir = piSessionDir(home, worktreePath);
+  if (!dir) return null;
+  for (const file of piSessionFiles(dir)) {
+    const first = piSessionFirstUserText(file);
+    if (first && normalizeText(first).includes(wanted)) return file;
+  }
+  return null;
 }
 
 /** What one poll can say about the turn that followed a prompt intec typed. */
