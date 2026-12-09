@@ -23,6 +23,8 @@ export interface ServiceContext {
   logPath: string;
   /** Absolute Orca CLI, pinned because a service PATH often lacks ~/.local/bin. */
   orca?: string | null;
+  /** Absolute pi CLI, pinned because a service PATH often lacks ~/.bun/bin. */
+  pi?: string | null;
   /** Windows account the task runs as; ignored by systemd and launchd. */
   user?: string;
 }
@@ -74,6 +76,7 @@ export function serviceContext(options: {
   user?: string;
   publicHosts?: string[];
   orca?: string | null;
+  pi?: string | null;
 }): ServiceContext {
   return {
     home: options.home,
@@ -84,6 +87,7 @@ export function serviceContext(options: {
     publicHosts: options.publicHosts,
     logPath: webLogPath(options.home),
     orca: options.orca ?? null,
+    pi: options.pi ?? null,
     user: options.user ?? windowsUser(),
   };
 }
@@ -146,6 +150,7 @@ export function renderSystemdUnit(ctx: ServiceContext): string {
     'Type=simple',
     'Environment=INTEC_WEB_MODE=service',
     ...(ctx.orca ? [`Environment=${quoteSystemd(`ORCA_CLI_COMMAND=${ctx.orca}`)}`] : []),
+    ...(ctx.pi ? [`Environment=${quoteSystemd(`INTEC_PI_COMMAND=${ctx.pi}`)}`] : []),
     `ExecStart=${exec}`,
     'Restart=on-failure',
     'RestartSec=5',
@@ -182,6 +187,9 @@ export function renderLaunchAgent(ctx: ServiceContext): string {
     '    <string>service</string>',
     ...(ctx.orca
       ? ['    <key>ORCA_CLI_COMMAND</key>', `    <string>${xmlEscape(ctx.orca)}</string>`]
+      : []),
+    ...(ctx.pi
+      ? ['    <key>INTEC_PI_COMMAND</key>', `    <string>${xmlEscape(ctx.pi)}</string>`]
       : []),
     '  </dict>',
     '  <key>RunAtLoad</key>',
@@ -293,7 +301,7 @@ export function servicePlan(ctx: ServiceContext, platform: NodeJS.Platform = pro
       limitations: [
         'RestartOnFailure của Task Scheduler tối thiểu 1 phút, nên kill tay có thể mất tới ~1 phút mới chạy lại.',
         'Task chạy với LogonType InteractiveToken: chỉ khởi động khi user đăng nhập, và schtasks /create /xml có thể cần shell Administrator tuỳ chính sách máy.',
-        'Task Scheduler không đặt được biến môi trường, nên ORCA_CLI_COMMAND không ghi vào task; Orca CLI phải có trên PATH của user.',
+        'Task Scheduler không đặt được biến môi trường, nên ORCA_CLI_COMMAND và INTEC_PI_COMMAND không ghi vào task; Orca CLI phải có trên PATH của user, pi thì dashboard tự tìm ở ~/.bun/bin và ~/.local/bin lúc khởi động.',
         'Windows không có tuỳ chọn tương đương KillMode=process; schtasks /end kết thúc task cùng các tiến trình con trong job object của nó.',
       ],
     };

@@ -1186,6 +1186,29 @@ describe('models catalogue', () => {
     expect(failing.models).toHaveLength(1);
     expect(failing.error).toMatch(/pi not found/);
   });
+
+  it('runs pi through INTEC_PI_COMMAND when the server has no explicit command', async () => {
+    const previous = process.env.INTEC_PI_COMMAND;
+    process.env.INTEC_PI_COMMAND = '/fake/bin/pi';
+    const seen: string[] = [];
+    try {
+      const handle = await start({
+        piCommand: undefined,
+        modelRun: (cmd) => {
+          seen.push(cmd);
+          return 'provider  model  context  max-out  thinking  images\nfake  m  1M  64K  yes  no\n';
+        },
+      });
+      const res = await get(handle, '/api/models?refresh=1');
+      expect(res.status).toBe(200);
+      expect(seen).toEqual(['/fake/bin/pi']);
+      const body = await res.json() as { models: unknown[] };
+      expect(body.models).toHaveLength(1);
+    } finally {
+      if (previous === undefined) delete process.env.INTEC_PI_COMMAND;
+      else process.env.INTEC_PI_COMMAND = previous;
+    }
+  });
 });
 
 describe('project registry behind the web UI', () => {

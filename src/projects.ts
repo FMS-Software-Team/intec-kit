@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import YAML from 'yaml';
@@ -186,6 +187,52 @@ export function findOnPath(name: string): string | null {
 export function resolveOrcaExecutable(explicit?: string | null): string | null {
   const wanted = explicit ?? orcaCommand();
   return path.isAbsolute(wanted) ? wanted : findOnPath(wanted);
+}
+
+export interface PiResolveDeps {
+  find?: (name: string) => string | null;
+  home?: string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  /** Test seam: report whether a fallback candidate is an executable file. */
+  executable?: (candidate: string) => boolean;
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Like {@link resolveOrcaExecutable}, plus the usual pi install dirs (~/.bun/bin, ~/.local/bin,
+ * ~/.npm-global/bin, $BUN_INSTALL/bin) for when a service PATH lacks them. Null when not found.
+ */
+export function resolvePiExecutable(explicit?: string | null, deps: PiResolveDeps = {}): string | null {
+  const find = deps.find ?? findOnPath;
+  const wanted = explicit?.trim();
+  if (wanted) return path.isAbsolute(wanted) ? wanted : find(wanted);
+  const onPath = find('pi');
+  if (onPath) return onPath;
+  const home = deps.home ?? os.homedir();
+  const env = deps.env ?? process.env;
+  const executable = deps.executable ?? isExecutableFile;
+  const name = (deps.platform ?? process.platform) === 'win32' ? 'pi.exe' : 'pi';
+  const dirs = [
+    env.BUN_INSTALL ? path.join(env.BUN_INSTALL, 'bin') : null,
+    path.join(home, '.bun', 'bin'),
+    path.join(home, '.local', 'bin'),
+    path.join(home, '.npm-global', 'bin'),
+  ];
+  for (const dir of dirs) {
+    if (!dir) continue;
+    const candidate = path.join(dir, name);
+    if (executable(candidate)) return candidate;
+  }
+  return null;
 }
 
 /** One place that shells out to Orca, so tests can inject a runner instead. */

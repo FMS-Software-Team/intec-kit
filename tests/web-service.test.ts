@@ -105,6 +105,26 @@ describe('rendered service files', () => {
     expect(renderSystemdUnit(ctx)).not.toContain('ORCA_CLI_COMMAND');
   });
 
+  it('pins INTEC_PI_COMMAND when the installer resolved a pi executable', () => {
+    const pinned = serviceContext({
+      home, node: '/usr/bin/node', cli: '/cli.js', port: 4317, host: '127.0.0.1', pi: '/home/me/.bun/bin/pi',
+    });
+    expect(renderSystemdUnit(pinned)).toContain('Environment=INTEC_PI_COMMAND=/home/me/.bun/bin/pi');
+    expect(renderLaunchAgent(pinned)).toContain('<key>INTEC_PI_COMMAND</key>');
+    expect(renderLaunchAgent(pinned)).toContain('<string>/home/me/.bun/bin/pi</string>');
+    // Without a resolved executable nothing extra is emitted on either manager.
+    expect(renderSystemdUnit(ctx)).not.toContain('INTEC_PI_COMMAND');
+    expect(renderLaunchAgent(ctx)).not.toContain('INTEC_PI_COMMAND');
+  });
+
+  it('says on Windows that the task cannot pin INTEC_PI_COMMAND, so the server resolves pi itself', () => {
+    const pinned = serviceContext({
+      home, node: '/usr/bin/node', cli: '/cli.js', port: 4317, host: '127.0.0.1', pi: '/home/me/.bun/bin/pi',
+    });
+    expect(renderWindowsTask(pinned)).not.toContain('INTEC_PI_COMMAND');
+    expect(servicePlan(pinned, 'win32').limitations.join(' ')).toContain('INTEC_PI_COMMAND');
+  });
+
   it('adds --home only when the service runs for another home', () => {
     const custom = serviceContext({ home, node: '/usr/bin/node', cli: '/cli.js', port: 4400, host: '0.0.0.0' });
     if (path.resolve(home) === path.resolve(os.homedir())) return;
