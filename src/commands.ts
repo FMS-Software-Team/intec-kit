@@ -939,9 +939,10 @@ function todoSend(home: string, flags: Record<string, string | boolean>, args: s
     console.log(`  lượt todo run kế tiếp gửi nó; xem hàng chờ: intec todo show ${result.item.id}`);
     return;
   }
-  const where = result.via === 'terminal'
-    ? `typed into its agent (${result.terminal})`
-    : `started a new ${result.item.agent} agent in ${result.item.worktreePath ?? '(no worktree)'}`;
+  let where: string;
+  if (result.via === 'terminal') where = `typed into its agent (${result.terminal})`;
+  else if (result.via === 'resume') where = `resumed its recorded session in ${result.terminal}`;
+  else where = `started a new ${result.item.agent} agent in ${result.item.worktreePath ?? '(no worktree)'}`;
   console.log(`sent to #${result.item.id} (${result.item.name}) — ${where}`);
   console.log(`  state → ${result.item.state}`);
   if (result.item.review?.reopen) {

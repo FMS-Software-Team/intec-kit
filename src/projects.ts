@@ -13,6 +13,30 @@ export interface AgentModelConfig {
   agent?: string;
   model?: string;
   effort?: string;
+  /** Worker only: stop the agent once its work and review have concluded. Absent means off. */
+  stopAfterDone?: boolean;
+  /** Seconds a finished agent is left alone before it is stopped; defaults to 120. */
+  idleGraceSec?: number;
+}
+
+/** How long a finished worker may sit idle before it is stopped; absent keeps 120 seconds. */
+export const DEFAULT_IDLE_GRACE_SEC = 120;
+
+export interface StopPolicy {
+  stopAfterDone: boolean;
+  idleGraceSec: number;
+}
+
+/**
+ * The lifecycle policy of one project's worker. It lives beside `runner:` in the registry and is
+ * off unless a person turns it on, so an existing registry keeps the old behaviour byte for byte.
+ */
+export function stopPolicyOf(registry: ProjectRegistry | null, project: string | undefined): StopPolicy {
+  const runner = registry?.sessions.find((entry) => entry.name === project)?.runner;
+  return {
+    stopAfterDone: runner?.stopAfterDone === true,
+    idleGraceSec: runner?.idleGraceSec ?? DEFAULT_IDLE_GRACE_SEC,
+  };
 }
 
 export interface ProjectEntry {
@@ -62,6 +86,17 @@ function parseAgentModelConfig(raw: unknown, where: string): AgentModelConfig {
       throw new Error(`${where}.${key} must be a non-empty string`);
     }
     out[key] = value.trim();
+  }
+  if (o.stopAfterDone !== undefined) {
+    if (typeof o.stopAfterDone !== 'boolean') throw new Error(`${where}.stopAfterDone must be true or false`);
+    out.stopAfterDone = o.stopAfterDone;
+  }
+  if (o.idleGraceSec !== undefined) {
+    const grace = o.idleGraceSec;
+    if (typeof grace !== 'number' || !Number.isInteger(grace) || grace < 0) {
+      throw new Error(`${where}.idleGraceSec must be an integer >= 0`);
+    }
+    out.idleGraceSec = grace;
   }
   return out;
 }

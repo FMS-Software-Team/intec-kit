@@ -22,6 +22,8 @@ export interface Capacity {
   stack_idle_ttl_seconds: number;
   /** Inclusive port range stacks are placed in. */
   port_band: [number, number];
+  /** Ceiling of the RAM every live agent's estimated peak may add up to; defaults to 8 GB. */
+  agent_memory_budget_gb: number;
 }
 
 export const DEFAULT_CAPACITY: Capacity = {
@@ -30,6 +32,7 @@ export const DEFAULT_CAPACITY: Capacity = {
   max_warm_stacks: 6,
   stack_idle_ttl_seconds: 90 * 60,
   port_band: [3100, 3999],
+  agent_memory_budget_gb: 8,
 };
 
 function errorText(e: unknown): string {
@@ -44,6 +47,14 @@ function asMapping(value: unknown, where: string): Record<string, unknown> {
 function integerAtLeast(value: unknown, where: string, min: number): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < min) {
     throw new Error(`${where} must be an integer >= ${min}`);
+  }
+  return value;
+}
+
+/** A budget may be fractional (`1.5` GB), but it must be a positive, finite number. */
+function positiveNumber(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`${where} must be a positive number`);
   }
   return value;
 }
@@ -79,6 +90,9 @@ export function parseCapacity(raw: unknown, where: string): Capacity {
     const end = integerAtLeast(band[1], `${where}.port_band[1]`, 1);
     if (start >= end) throw new Error(`${where}.port_band must have start < end`);
     out.port_band = [start, end];
+  }
+  if (o.agent_memory_budget_gb !== undefined) {
+    out.agent_memory_budget_gb = positiveNumber(o.agent_memory_budget_gb, `${where}.agent_memory_budget_gb`);
   }
   return out;
 }

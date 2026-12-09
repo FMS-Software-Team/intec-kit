@@ -8,11 +8,19 @@ import { expandHome } from './paths.js';
 import { acquireFileLock } from './flock.js';
 import { clearRun, patchReviewerRun, resetWorkerRun, writeReviewerRun } from './dashboard/runs.js';
 import {
-  piSessionDir, piSessionFiles, piTurnAfter, readPiSessionMail, upstreamFailure,
+  piSessionDir, piSessionFiles, piTurnAfter, findPiSessionByFirstPrompt, readPiSessionMail, upstreamFailure,
   type PiSessionMessage,
 } from './pi-session.js';
+import { resumeCommand } from './agent-resume.js';
+import {
+  defaultProcDeps, pidsForTerminal, rssMbOfPids, stopProcessTree, type ProcDeps,
+} from './proc-tree.js';
+import {
+  memoryEstimator, type AgentMemoryKey, type MemoryEstimate,
+} from './memory.js';
 import {
   execOrca, findOnPath, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolveProjects,
+  stopPolicyOf,
   type OrcaRepo, type OrcaRun, type ProjectEntry, type ProjectRegistry,
 } from './projects.js';
 import {
@@ -63,7 +71,19 @@ export interface TodoVerifyResult {
 export interface TodoFollowUp {
   at: string;
   text: string;
-  via: 'terminal' | 'launch';
+  via: 'terminal' | 'launch' | 'resume';
+}
+
+/**
+ * The worker session a todo was launched in, recorded once so a stopped agent can be resumed.
+ * pi identifies a session by its transcript file; codex and claude by an id, when they report one.
+ */
+export interface TodoAgentSession {
+  agent: string;
+  sessionFile?: string;
+  sessionId?: string;
+  worktree: string;
+  recordedAt: string;
 }
 
 /** Where one review conversation stands; `idle` only appears on a queue that names it explicitly. */
@@ -198,6 +218,12 @@ export interface TodoItem {
   reviewConfig?: ReviewConfig;
   /** The review sub-process, absent until a review has run. */
   review?: TodoReview;
+  /** The worker session, recorded once so a stopped agent can be resumed on `todo send`. */
+  session?: TodoAgentSession;
+  /** When the stop conditions first held, so the idle grace is measured from one place. */
+  stopEligibleAt?: string;
+  /** When the worker was stopped to free its RAM; cleared when it runs again. */
+  stoppedAt?: string;
   /** Channel that delivered the last review reply, so `todo show` names it instead of guessing. */
   reviewChannel?: ReviewChannel;
   /** Outcome of the project's `verify:` step; absent means the project declares none. */
@@ -571,8 +597,8 @@ function parseFollowUps(value: unknown, where: string): TodoFollowUp[] {
   return value.map((entry, i) => {
     const o = asRecord(entry, `${where}[${i}]`);
     const via = requiredString(o.via, `${where}[${i}].via`);
-    if (via !== 'terminal' && via !== 'launch') {
-      throw new Error(`${where}[${i}].via "${via}" is unknown (expected: terminal, launch)`);
+    if (via !== 'terminal' && via !== 'launch' && via !== 'resume') {
+      throw new Error(`${where}[${i}].via "${via}" is unknown (expected: terminal, launch, resume)`);
     }
     return {
       at: requiredString(o.at, `${where}[${i}].at`),
@@ -731,6 +757,24 @@ export function resolveNotifyMaxAttempts(queue: Pick<TodoQueue, 'defaults'>): nu
   return queue.defaults?.notify?.maxAttempts ?? NOTIFY_DEFAULT_MAX_ATTEMPTS;
 }
 
+/** Only the fields the YAML carries survive, so an untouched queue gains no empty block. */
+function parseAgentSession(raw: unknown, where: string): TodoAgentSession {
+  const o = asRecord(raw, where);
+  const agent = requiredString(o.agent, `${where}.agent`);
+  const worktree = requiredString(o.worktree, `${where}.worktree`);
+  const recordedAt = requiredString(o.recordedAt, `${where}.recordedAt`);
+  const sessionFile = optionalString(o.sessionFile);
+  const sessionId = optionalString(o.sessionId);
+  if (!sessionFile && !sessionId) throw new Error(`${where} needs a sessionFile or a sessionId`);
+  return {
+    agent,
+    worktree,
+    recordedAt,
+    ...(sessionFile ? { sessionFile } : {}),
+    ...(sessionId ? { sessionId } : {}),
+  };
+}
+
 function parseItem(raw: unknown, where: string): TodoItem {
   const o = asRecord(raw, where);
   const id = o.id;
@@ -752,6 +796,9 @@ function parseItem(raw: unknown, where: string): TodoItem {
   const verify = o.verify === undefined ? null : parseVerifyResult(o.verify, `${where}.verify`);
   const verifySlot = o.verifySlot === undefined ? undefined : optionalCount(o.verifySlot, `${where}.verifySlot`);
   const verifyOut = optionalString(o.verifyOut);
+  const session = o.session === undefined ? null : parseAgentSession(o.session, `${where}.session`);
+  const stopEligibleAt = optionalString(o.stopEligibleAt);
+  const stoppedAt = optionalString(o.stoppedAt);
   return {
     id,
     projects: stringList(o.projects, `${where}.projects`),
@@ -786,6 +833,9 @@ function parseItem(raw: unknown, where: string): TodoItem {
     ...(verify ? { verify } : {}),
     ...(verifySlot === undefined ? {} : { verifySlot }),
     ...(verifyOut ? { verifyOut } : {}),
+    ...(session ? { session } : {}),
+    ...(stopEligibleAt ? { stopEligibleAt } : {}),
+    ...(stoppedAt ? { stoppedAt } : {}),
   };
 }
 
@@ -925,6 +975,9 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.verify ? { verify: item.verify } : {}),
     ...(item.verifySlot === undefined ? {} : { verifySlot: item.verifySlot }),
     ...(item.verifyOut ? { verifyOut: item.verifyOut } : {}),
+    ...(item.session ? { session: item.session } : {}),
+    ...(item.stopEligibleAt ? { stopEligibleAt: item.stopEligibleAt } : {}),
+    ...(item.stoppedAt ? { stoppedAt: item.stoppedAt } : {}),
   };
 }
 
@@ -1425,6 +1478,10 @@ export function retryTodo(home: string, id: number): TodoItem {
     item.branch = null;
     // A fresh attempt starts from the brief, and the old worktree a queued request needs is gone.
     item.pendingSend = undefined;
+    // The old session belongs to the old worktree; a resume must never reopen it for this attempt.
+    item.session = undefined;
+    item.stoppedAt = undefined;
+    item.stopEligibleAt = undefined;
     clearVerifyResult(item);
     // A new attempt gets a fresh notify budget; otherwise a gave-up item never reports again.
     item.notifyGaveUp = undefined;
@@ -1590,8 +1647,12 @@ export const UNATTENDED_NOTE = [
 ].join('\n');
 
 /** `/ak-cook` first, the unattended-run note, then the brief and the extra worktrees the agent may edit. */
-export function buildStartPrompt(brief: string, extras: ExtraRepo[]): string {
-  const parts = ['/ak-cook', '', UNATTENDED_NOTE, '', brief.trim()];
+export function buildStartPrompt(brief: string, extras: ExtraRepo[], marker?: string): string {
+  const parts = ['/ak-cook', '', UNATTENDED_NOTE];
+  // Only a project that stops finished workers needs a marker: it is how the worker's own session
+  // is later told apart from every reviewer and fixer that shares the worktree.
+  if (marker) parts.push('', marker);
+  parts.push('', brief.trim());
   if (extras.length) {
     parts.push(
       '',
@@ -1601,6 +1662,20 @@ export function buildStartPrompt(brief: string, extras: ExtraRepo[]): string {
     );
   }
   return parts.join('\n');
+}
+
+/**
+ * The nonce that names one todo's worker session. It is derived from the todo itself, so every pass
+ * computes the same value without storing it and a queue written before this field existed still
+ * gets a stable marker.
+ */
+export function sessionNonceOf(item: Pick<TodoItem, 'id' | 'createdAt'>): string {
+  return createHash('sha1').update(`intec-todo-${item.id}-${item.createdAt}`).digest('hex').slice(0, 16);
+}
+
+/** The line intec puts in the dispatched prompt, and later matches in the session's first message. */
+export function sessionMarkerOf(item: Pick<TodoItem, 'id' | 'createdAt'>): string {
+  return `[intec todo ${item.id} nonce ${sessionNonceOf(item)}]`;
 }
 
 export interface DispatchContext {
@@ -1618,6 +1693,16 @@ export interface RunOptions {
   now?: () => number;
   /** Test seam: replace the chat CLI that reports todo changes to openmausbot. */
   notify?: Notify;
+  /** Test seam: the per-agent peak-RAM estimator, instead of the capacity stats file. */
+  estimateMemory?: (key: AgentMemoryKey) => MemoryEstimate;
+  /** Test seam: the process tree of one Orca terminal, and its signals. */
+  proc?: ProcDeps;
+  /** Test seam: waits while a resumed agent starts and between SIGTERM and SIGKILL. */
+  resumeSleep?: (ms: number) => void;
+  resumePollMs?: number;
+  resumeTimeoutMs?: number;
+  /** Test seam: how long a resume may wait for RAM before it fails with a clear error. */
+  resumeMemoryWaitMs?: number;
   /** Test seam: the review loop's blocking wait between reads, and its clock limits. */
   reviewSleep?: (ms: number) => void;
   reviewPollMs?: number;
@@ -1651,7 +1736,7 @@ function makeContext(home: string, options: RunOptions): DispatchContext {
 // ---------------------------------------------------------------------------
 // capacity: one admission decision shared by every path that fills a slot
 
-export type AdmissionReason = 'over-slot' | 'over-cpu' | 'over-disk';
+export type AdmissionReason = 'over-slot' | 'over-cpu' | 'over-disk' | 'over-memory';
 
 export interface AdmissionSnapshot {
   /** Items holding a worker slot right now. */
@@ -1660,6 +1745,8 @@ export interface AdmissionSnapshot {
   cpuUsed: number;
   /** Free GB on the filesystem that holds DockerRootDir; null when it cannot be measured. */
   freeDiskGb: number | null;
+  /** Sum of the memory estimates of every live agent; a stopped agent counts as 0. */
+  agentMemoryMb?: number;
 }
 
 export type Admission = { ok: true } | { ok: false; reason: AdmissionReason; detail: string };
@@ -1711,17 +1798,22 @@ function cpuCostInUse(
  */
 function admissionFor(
   capacity: CapacityContext,
-  queue: Pick<TodoQueue, 'maxParallel' | 'items'>,
+  queue: Pick<TodoQueue, 'maxParallel' | 'items'> & Partial<Pick<TodoQueue, 'defaults'>>,
   item: TodoItem,
   mode: 'dispatch' | 'verify' = 'dispatch',
+  kind: 'worker' | 'reviewer' = 'worker',
 ): Admission {
+  const needMb = mode === 'verify'
+    ? 0
+    : estimateForAgent(queue, item, capacity.registry, capacity.estimate, kind).mb;
   const config = capacity.configOf(item);
   if (!config) {
     return canDispatch(queue, capacity.capacity, {
       active: countActive(queue.items), cpuUsed: 0, freeDiskGb: null,
-    }, { cpu: 0, ram_mb: 0, disk_mb: 0 }, mode);
+      agentMemoryMb: liveAgentMemoryMb(queue, capacity.registry, capacity.estimate, item.id),
+    }, { cpu: 0, ram_mb: 0, disk_mb: 0 }, mode, needMb);
   }
-  return canDispatch(queue, capacity.capacity, capacity.snapshot(queue, item.id), config.cost, mode);
+  return canDispatch(queue, capacity.capacity, capacity.snapshot(queue, item.id), config.cost, mode, needMb);
 }
 
 /** Sum of the declared ceilings plus a margin: longer than this and the marker is a leftover. */
@@ -1764,6 +1856,8 @@ export function canDispatch(
   snapshot: AdmissionSnapshot,
   cost: VerifyCost = VERIFY_COST_DEFAULTS,
   mode: 'dispatch' | 'verify' = 'dispatch',
+  /** Estimated peak of the agent that is about to start; 0 for a verify, which starts none. */
+  needMemoryMb = 0,
 ): Admission {
   if (mode === 'dispatch' && snapshot.active >= queue.maxParallel) {
     return { ok: false, reason: 'over-slot', detail: `${snapshot.active}/${queue.maxParallel} slot đang chạy` };
@@ -1781,6 +1875,14 @@ export function canDispatch(
       detail: `đĩa docker còn ${free}GB < floor ${capacity.disk_floor_gb}GB`,
     };
   }
+  const inUse = snapshot.agentMemoryMb ?? 0;
+  const budget = Math.round(capacity.agent_memory_budget_gb * 1024);
+  if (needMemoryMb > 0 && inUse + needMemoryMb > budget) {
+    return {
+      ok: false, reason: 'over-memory',
+      detail: `RAM agent ước tính ${inUse}MB + ${needMemoryMb}MB > ngân sách ${budget}MB`,
+    };
+  }
   return { ok: true };
 }
 
@@ -1789,27 +1891,78 @@ export interface CapacityContext {
   registry: ProjectRegistry | null;
   configOf: (item: TodoItem) => VerifyConfig | null;
   /** Free disk is measured at most once per pass, and the detail line is logged every time. */
-  snapshot: (queue: Pick<TodoQueue, 'items'>, excludeId?: number) => AdmissionSnapshot;
+  snapshot: (
+    queue: Pick<TodoQueue, 'items'> & Partial<Pick<TodoQueue, 'defaults'>>,
+    excludeId?: number,
+  ) => AdmissionSnapshot;
+  /** Peak-RAM estimate of one agent run, learned from the finished runs on this machine. */
+  estimate: (key: AgentMemoryKey) => MemoryEstimate;
+}
+
+/**
+ * The memory an agent of this todo is expected to peak at: the worker when dispatching a worker,
+ * the reviewer when a review starts. A verify starts no agent and therefore needs nothing.
+ */
+export function estimateForAgent(
+  queue: Pick<TodoQueue, 'items'> & Partial<Pick<TodoQueue, 'defaults'>>,
+  item: TodoItem,
+  registry: ProjectRegistry | null,
+  estimate: (key: AgentMemoryKey) => MemoryEstimate,
+  kind: 'worker' | 'reviewer' = 'worker',
+): MemoryEstimate {
+  const project = item.projects[0] ?? null;
+  if (kind === 'reviewer') {
+    const reviewer = resolveReviewer(registry, item, queue);
+    return estimate({ kind: 'reviewer', agent: reviewer.agent, model: reviewer.model, project });
+  }
+  const runner = resolveRunner(registry, item, queue);
+  return estimate({ kind: 'worker', agent: runner.agent, model: runner.model, project });
+}
+
+/** Estimated RAM of every agent that is alive right now; a stopped worker counts as zero. */
+export function liveAgentMemoryMb(
+  queue: Pick<TodoQueue, 'items' | 'defaults'>,
+  registry: ProjectRegistry | null,
+  estimate: (key: AgentMemoryKey) => MemoryEstimate,
+  excludeId?: number,
+): number {
+  const estimator = (key: AgentMemoryKey): MemoryEstimate => estimate(key);
+  let total = 0;
+  for (const item of queue.items) {
+    if (excludeId !== undefined && item.id === excludeId) continue;
+    if (item.state === 'running' || item.state === 'dispatching') {
+      total += estimateForAgent(queue, item, registry, estimator, 'worker').mb;
+    }
+    if (item.review?.state === 'running' || item.review?.state === 'queued') {
+      total += estimateForAgent(queue, item, registry, estimator, 'reviewer').mb;
+    }
+  }
+  return total;
 }
 
 function capacityContext(home: string, options: RunOptions, log: (line: string) => void): CapacityContext {
   const read = registryFor(home, log);
   const registry = read.registry;
   const capacity = capacityOf(registry ?? {});
+  const estimate = options.estimateMemory ?? memoryEstimator(home);
   let gate: DiskGate | null = null;
   const configOf = (item: TodoItem): VerifyConfig | null => verifyConfigOf(registry, item);
+  let queueForMemory: Pick<TodoQueue, 'items' | 'defaults'> = { items: [] };
   return {
     capacity,
     registry,
     configOf,
+    estimate,
     snapshot: (queue, excludeId) => {
       gate ??= diskGate(capacity.disk_floor_gb, { docker: options.docker, statfs: options.statfs });
       log(gate.detail);
       const others = excludeId === undefined ? queue.items : queue.items.filter((i) => i.id !== excludeId);
+      queueForMemory = { items: others, ...(queue.defaults ? { defaults: queue.defaults } : {}) };
       return {
         active: countActive(queue.items),
         cpuUsed: cpuCostInUse({ items: others }, configOf, Date.now()),
         freeDiskGb: gate.skipped ? null : gate.freeGb,
+        agentMemoryMb: liveAgentMemoryMb(queueForMemory, registry, estimate),
       };
     },
   };
@@ -1933,7 +2086,10 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
       '--model', model,
     ];
     if (effective.effort) args.push('--effort', effective.effort);
-    args.push('--prompt', buildStartPrompt(item.brief, extras), '--json');
+    // A project that stops finished workers gets a marker in the prompt, so the worker's own
+    // session can be told apart from every reviewer and fixer sharing the worktree.
+    const marker = stopPolicyOf(ctx.registry, item.projects[0]).stopAfterDone ? sessionMarkerOf(item) : undefined;
+    args.push('--prompt', buildStartPrompt(item.brief, extras, marker), '--json');
 
     const launched = launchWithReplay(ctx, args, 'worktree create');
     item.worktrees = extras.map((e) => e.path);
@@ -1979,9 +2135,204 @@ function withinSendGrace(item: TodoItem, now: number): boolean {
   return Number.isFinite(at) && now - at < SEND_GRACE_MS;
 }
 
+// ---------------------------------------------------------------------------
+// agent lifecycle: record the worker session, stop it when the work is over, resume it on send
+
+/** How long a resumed agent may take to become ready before the launch path takes over. */
+export const RESUME_READY_TIMEOUT_MS = 60_000;
+export const RESUME_READY_POLL_MS = 1_000;
+/** How long a child may outlive Orca's close before it is signalled. */
+export const STOP_TREE_GRACE_MS = 10_000;
+
+/** The per-todo lock that serializes a stop, a resume and a launch of the same todo. */
+export function todoLockPath(home: string, id: number): string {
+  return path.join(home, '.config', 'intec', `todo-${id}.lock`);
+}
+
+function acquireTodoLock(home: string, id: number, log: (line: string) => void): () => void {
+  return acquireFileLock(todoLockPath(home, id), {
+    label: `intec todo #${id}`,
+    hint: 'delete the file only if that command crashed',
+    stealIfDead: true,
+    log,
+  });
+}
+
+/**
+ * Records the worker's own session once, matched by the marker in its opening prompt. A reviewer or
+ * fixer writes its own transcript in the same worktree, so "newest file" is never used: only the
+ * file whose first user entry carries this todo's nonce can be the worker.
+ *
+ * pi writes that transcript; codex/claude report no id intec can read back at launch time, so they
+ * record nothing and a later `todo send` uses the documented launch fallback.
+ */
+export function recordWorkerSession(
+  home: string,
+  item: TodoItem,
+  now: number,
+  log: (line: string) => void,
+): boolean {
+  if (item.session || !item.worktreePath) return false;
+  if (item.agent !== 'pi') return false;
+  const sessionFile = findPiSessionByFirstPrompt(home, item.worktreePath, sessionNonceOf(item));
+  if (!sessionFile) return false;
+  item.session = {
+    agent: item.agent,
+    sessionFile,
+    worktree: item.worktreePath,
+    recordedAt: new Date(now).toISOString(),
+  };
+  log(`todo #${item.id}: đã ghi phiên worker (${path.basename(sessionFile)}) để resume sau`);
+  return true;
+}
+
+/** One reason the finished worker must stay alive; null when every stop condition holds. */
+function stopBlocker(
+  item: TodoItem,
+  queue: Pick<TodoQueue, 'defaults'>,
+  agent: AgentRow | undefined,
+  gitStatus: (worktree: string) => string,
+): string | null {
+  if (item.needsInput) return 'agent đang chờ người trả lời';
+  if (item.pendingSend) return 'còn request chờ gửi';
+  if (reviewEnabled(item, queue)) {
+    // An enabled review with no record yet is about to start and types into the worker's terminal,
+    // so it counts as "not concluded". `blockUnstartableReviews` turns it into `blocked` first.
+    if (!item.review) return 'review chưa bắt đầu';
+    if (item.review.state === 'queued' || item.review.state === 'running') {
+      return `review đang ${item.review.state}`;
+    }
+  }
+  if (agent?.state === 'working') return 'agent vẫn đang làm việc';
+  const changes = worktreeChanges(item.worktreePath, gitStatus);
+  if (!changes.clean) return changes.error ?? `worktree còn ${changes.count} file chưa commit`;
+  return null;
+}
+
+export interface StopContext {
+  home: string;
+  cmd: string;
+  run: OrcaRun;
+  now: number;
+  gitStatus: (worktree: string) => string;
+  log: (line: string) => void;
+  proc?: ProcDeps;
+  sleep?: (ms: number) => void;
+}
+
+/**
+ * Stops the agent of every `done` todo whose project asks for it, once every condition holds for
+ * the idle grace. Each stop is re-checked under the per-todo lock right before the close, because
+ * a person can answer, a review can start, or a file can appear during the grace.
+ */
+function stopFinishedWorkers(
+  queue: TodoQueue,
+  registry: ProjectRegistry | null,
+  ctx: StopContext,
+): number[] {
+  const candidates = queue.items.filter((item) => item.state === 'done'
+    && stopPolicyOf(registry, item.projects[0]).stopAfterDone);
+  if (candidates.length === 0) return [];
+  let agents: AgentRow[];
+  try {
+    agents = listAgents(ctx.cmd, ctx.run);
+  } catch (e) {
+    // Without the agent list the "is it working" condition cannot be checked, so nothing stops.
+    ctx.log(`không đọc được orca agent list, giữ agent đã xong: ${errorText(e)}`);
+    return [];
+  }
+  const stopped: number[] = [];
+  for (const item of candidates) {
+    const policy = stopPolicyOf(registry, item.projects[0]);
+    const blocker = stopBlocker(item, queue, findAgent(agents, item.worktreePath ?? ''), ctx.gitStatus);
+    if (blocker) {
+      item.stopEligibleAt = undefined;
+      ctx.log(`todo #${item.id}: giữ agent — ${blocker}`);
+      continue;
+    }
+    item.stopEligibleAt ??= new Date(ctx.now).toISOString();
+    const eligibleAt = Date.parse(item.stopEligibleAt);
+    const waited = Number.isFinite(eligibleAt) ? Math.max(0, (ctx.now - eligibleAt) / 1000) : 0;
+    if (waited < policy.idleGraceSec) {
+      ctx.log(`todo #${item.id}: agent đã xong, còn grace ${Math.round(waited)}s/${policy.idleGraceSec}s`);
+      continue;
+    }
+    const release = acquireTodoLock(ctx.home, item.id, ctx.log);
+    try {
+      let fresh: AgentRow[];
+      try {
+        fresh = listAgents(ctx.cmd, ctx.run);
+      } catch (e) {
+        ctx.log(`todo #${item.id}: không đọc lại được orca agent list, chưa dừng: ${errorText(e)}`);
+        continue;
+      }
+      const again = stopBlocker(item, queue, findAgent(fresh, item.worktreePath ?? ''), ctx.gitStatus);
+      if (again) {
+        item.stopEligibleAt = undefined;
+        ctx.log(`todo #${item.id}: giữ agent — ${again}`);
+        continue;
+      }
+      if (stopOneWorker(item, ctx)) stopped.push(item.id);
+    } finally {
+      release();
+    }
+  }
+  return stopped;
+}
+
+/** Closes one worker terminal and proves its whole process tree is gone. */
+function stopOneWorker(item: TodoItem, ctx: StopContext): boolean {
+  const terminals = ownAgentTerminals(item, ctx.cmd, ctx.run);
+  if (terminals.length > 1) {
+    ctx.log(`todo #${item.id}: ${terminals.length} terminal agent trong worktree, không dừng để tránh đóng nhầm`);
+    return false;
+  }
+  const handle = terminals[0];
+  if (!handle) {
+    // No agent is left: remember that, so a later pass does not look for it again.
+    item.stoppedAt ??= new Date(ctx.now).toISOString();
+    item.stopEligibleAt = undefined;
+    clearNeedsInput(item);
+    ctx.log(`todo #${item.id}: agent đã không còn chạy, không cần dừng`);
+    return false;
+  }
+  const proc = ctx.proc ?? defaultProcDeps();
+  const pids = pidsForTerminal(handle, proc);
+  const freed = rssMbOfPids(pids, proc);
+  try {
+    ctx.run(ctx.cmd, ['terminal', 'close', '--terminal', handle, '--json']);
+  } catch (e) {
+    ctx.log(`todo #${item.id}: không đóng được terminal ${handle}: ${errorText(e)}`);
+    return false;
+  }
+  // Orca closes the pane; an MCP server or a build child may outlive it and keep the RAM.
+  const tree = stopProcessTree(pids, {
+    deps: proc,
+    sleep: ctx.sleep ?? sleepSync,
+    graceMs: STOP_TREE_GRACE_MS,
+  });
+  if (tree.escalated) {
+    ctx.log(`todo #${item.id}: cây tiến trình còn sống sau khi đóng (${tree.pids.length} pid), đã SIGTERM${tree.killed ? ' + SIGKILL' : ''}`);
+  }
+  if (tree.survivors.length) {
+    ctx.log(`todo #${item.id}: ${tree.survivors.length} pid vẫn sống sau SIGKILL: ${tree.survivors.join(', ')}`);
+  }
+  item.stoppedAt = new Date(ctx.now).toISOString();
+  item.stopEligibleAt = undefined;
+  clearNeedsInput(item);
+  ctx.log(`todo #${item.id}: dừng agent (đóng ${handle}, ${pids.length} pid, ~${freed}MB)`);
+  if (!item.session) {
+    ctx.log(`todo #${item.id}: chưa ghi được phiên worker; lần gửi sau sẽ launch phiên mới`);
+  }
+  return true;
+}
+
+
 export interface FinishContext {
   verifyOf: (item: TodoItem) => VerifyConfig | null;
   gitStatus: (worktree: string) => string;
+  /** The registry as this pass read it, so the lifecycle policy comes from the same snapshot. */
+  registry: ProjectRegistry | null;
   /** Set when the registry itself is broken: nothing can be decided, so nothing counts as done. */
   registryError?: string | null;
 }
@@ -1991,6 +2342,7 @@ function finishContext(home: string, options: RunOptions, log: (line: string) =>
   return {
     verifyOf: (item) => verifyConfigOf(read.registry, item),
     gitStatus: options.gitStatus ?? defaultGitStatus,
+    registry: read.registry,
     registryError: read.error,
   };
 }
@@ -2163,6 +2515,9 @@ function flushPendingSends(
     registry: capacity.registry,
     now: (options.now ?? Date.now)(),
     log,
+    ...(options.resumeSleep ? { sleep: options.resumeSleep } : {}),
+    ...(options.resumePollMs === undefined ? {} : { resumePollMs: options.resumePollMs }),
+    ...(options.resumeTimeoutMs === undefined ? {} : { resumeTimeoutMs: options.resumeTimeoutMs }),
   };
   for (const item of waiting) {
     const pending = item.pendingSend;
@@ -2314,9 +2669,20 @@ function claimReviews(home: string, now: number, log: (line: string) => void): R
   if (reviewsToStart(loadTodos(home)).length === 0) return [];
   return withLock(home, () => {
     const queue = loadTodos(home);
+    const registry = registryFor(home, log).registry;
+    const estimator = memoryEstimator(home);
+    const budget = Math.round(capacityOf(registry ?? {}).agent_memory_budget_gb * 1024);
+    // Reviews hold RAM like workers do, so the same budget decides whether this one may start.
+    let inUse = liveAgentMemoryMb(queue, registry, estimator);
     const jobs: ReviewJob[] = [];
     for (const id of reviewsToStart(queue)) {
       const item = requireTodo(queue, id);
+      const needMb = estimateForAgent(queue, item, registry, estimator, 'reviewer').mb;
+      if (inUse + needMb > budget) {
+        log(`todo #${id}: review chờ bộ nhớ (${inUse}MB + ${needMb}MB > ngân sách ${budget}MB)`);
+        continue;
+      }
+      inUse += needMb;
       const attempt = (item.review?.attempt ?? 0) + 1;
       const logPath = reviewLogPath(home, id, attempt);
       item.review = {
@@ -2763,6 +3129,23 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
     const unstartable = blockUnstartableReviews(home, queue, now, log);
     for (const id of unstartable) if (!report.blocked.includes(id)) report.blocked.push(id);
     blockDependents(queue, report);
+    // A worker that finished keeps its agent only until its project says it may go: record which
+    // session it is, then stop it once the grace, the review and the worktree all agree.
+    for (const item of queue.items) {
+      if (item.state !== 'running') continue;
+      if (!stopPolicyOf(finish.registry, item.projects[0]).stopAfterDone) continue;
+      recordWorkerSession(home, item, now, log);
+    }
+    stopFinishedWorkers(queue, finish.registry, {
+      home,
+      cmd: options.cmd ?? orcaCommand(),
+      run: options.run ?? execOrca,
+      now,
+      gitStatus: finish.gitStatus,
+      log,
+      ...(options.proc ? { proc: options.proc } : {}),
+      ...(options.resumeSleep ? { sleep: options.resumeSleep } : {}),
+    });
     saveTodos(home, queue);
     flushPendingSends(home, queue, options, report, log);
     fillSlots(home, queue, options, report, log);
@@ -3656,7 +4039,7 @@ export function buildContinuePrompt(item: TodoItem, request: string): string {
 export interface SendResult {
   item: TodoItem;
   /** `queued`: no slot was free, so the request waits in the todo instead of failing. */
-  via: 'terminal' | 'launch' | 'queued';
+  via: 'terminal' | 'launch' | 'resume' | 'queued';
   /** The agent terminal that was typed into; null when a new agent was launched or the send queued. */
   terminal: string | null;
   agentHandle: string | null;
@@ -3673,6 +4056,10 @@ export interface SendContext {
   registry: ProjectRegistry | null;
   now: number;
   log: (line: string) => void;
+  /** Test seam: waits while a resumed agent starts. */
+  sleep?: (ms: number) => void;
+  resumePollMs?: number;
+  resumeTimeoutMs?: number;
 }
 
 /** `done` always qualifies; a `failed` todo only when it still has the worktree to continue in. */
@@ -3700,9 +4087,11 @@ function clearVerifyResult(item: TodoItem): void {
   item.verifyOut = undefined;
 }
 
-function recordSend(item: TodoItem, text: string, via: 'terminal' | 'launch', now: number): void {
+function recordSend(item: TodoItem, text: string, via: 'terminal' | 'launch' | 'resume', now: number): void {
   item.state = 'running';
   item.error = null;
+  // The typed request is newer than any pending stop decision, so the grace starts over.
+  item.stopEligibleAt = undefined;
   clearVerifyResult(item);
   clearNeedsInput(item);
   item.followUps = [...(item.followUps ?? []), { at: new Date(now).toISOString(), text, via }];
@@ -3718,10 +4107,141 @@ function reopenBlockedReview(item: TodoItem): void {
 }
 
 /**
+ * Waits until the terminal this resume opened is running the todo's agent. The budget is counted in
+ * polls, not wall clock time, so an injected clock and an injected sleep still end the wait.
+ */
+function waitForResumedTerminal(
+  item: TodoItem,
+  handle: string | null,
+  before: ReadonlySet<unknown>,
+  ctx: SendContext,
+): string | null {
+  const pollMs = ctx.resumePollMs ?? RESUME_READY_POLL_MS;
+  const attempts = Math.max(1, Math.ceil((ctx.resumeTimeoutMs ?? RESUME_READY_TIMEOUT_MS) / pollMs));
+  const sleep = ctx.sleep ?? sleepSync;
+  const ready = (row: TerminalRow): boolean => {
+    const h = row.handle as string;
+    if (handle ? h !== handle : before.has(row.handle)) return false;
+    return row.agentIdentity === item.agent;
+  };
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    let rows: TerminalRow[] = [];
+    try {
+      rows = liveTerminals(item, ctx.cmd, ctx.run);
+    } catch {
+      rows = [];
+    }
+    const found = rows.find(ready);
+    if (found) return found.handle as string;
+    sleep(pollMs);
+  }
+  return null;
+}
+
+/** The terminal this resume opened, whether or not its agent ever became ready. */
+function newHandle(
+  before: ReadonlySet<unknown>,
+  item: TodoItem,
+  ctx: SendContext,
+): string | null {
+  try {
+    const fresh = liveTerminals(item, ctx.cmd, ctx.run)
+      .find((row) => !before.has(row.handle));
+    return (fresh?.handle as string | undefined) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Closes a terminal whose agent never became ready; best effort, never fatal. */
+function closeTerminalQuietly(handle: string, ctx: SendContext): void {
+  try {
+    ctx.run(ctx.cmd, ['terminal', 'close', '--terminal', handle, '--json']);
+  } catch {
+    // An already-dead terminal is the outcome we wanted.
+  }
+}
+
+interface ResumeContext extends SendContext {
+  model: string;
+  effort: string | null;
+}
+
+/**
+ * Resumes the recorded worker session in a new terminal of the same worktree, then types the
+ * request into it. Returns null (after logging `resume-fallback` with the reason) whenever the
+ * session cannot be brought back, so the caller can use the launch path instead of failing.
+ */
+function resumeWorker(
+  item: TodoItem,
+  text: string,
+  ctx: ResumeContext,
+): { handle: string } | null {
+  const session = item.session;
+  const fallback = (reason: string): null => {
+    ctx.log(`todo #${item.id}: resume-fallback — ${reason}`);
+    return null;
+  };
+  if (!session) return fallback('chưa ghi được phiên worker');
+  const command = resumeCommand({
+    agent: session.agent || item.agent,
+    sessionFile: session.sessionFile ?? null,
+    sessionId: session.sessionId ?? null,
+    model: ctx.model,
+    effort: ctx.effort,
+  });
+  if (!command) return fallback(`agent ${session.agent || item.agent} không có lệnh resume`);
+  if (session.sessionFile && !fs.existsSync(session.sessionFile)) {
+    return fallback(`file phiên đã mất: ${path.basename(session.sessionFile)}`);
+  }
+  if (!item.worktreePath) return fallback('không còn worktree');
+  let before: Set<unknown>;
+  try {
+    before = new Set(liveTerminals(item, ctx.cmd, ctx.run).map((row) => row.handle));
+  } catch (e) {
+    return fallback(`không đọc được terminal list: ${errorText(e)}`);
+  }
+  try {
+    const out = ctx.run(ctx.cmd, [
+      'terminal', 'create',
+      '--worktree', `path:${item.worktreePath}`,
+      '--title', `intec todo #${item.id}`,
+      '--command', command,
+      '--json',
+    ]);
+    // The shape of the create reply is not part of the resume contract; only a failure matters.
+    if (out.trim()) {
+      try {
+        const parsed = asRecord(JSON.parse(out), 'orca terminal create output');
+        if (parsed.ok === false) return fallback(`orca terminal create: ${errorMessageOf(parsed)}`);
+      } catch (e) {
+        if (!(e instanceof SyntaxError)) throw e;
+      }
+    }
+  } catch (e) {
+    return fallback(`orca terminal create lỗi: ${errorText(e)}`);
+  }
+  const handle = waitForResumedTerminal(item, null, before, ctx);
+  if (!handle) {
+    const stale = newHandle(before, item, ctx);
+    if (stale) closeTerminalQuietly(stale, ctx);
+    return fallback(`agent chưa sẵn sàng sau ${Math.round((ctx.resumeTimeoutMs ?? RESUME_READY_TIMEOUT_MS) / 1000)}s`);
+  }
+  try {
+    typeInto(item, handle, buildContinuePrompt(item, text), ctx.cmd, ctx.run, 'the request');
+  } catch (e) {
+    closeTerminalQuietly(handle, ctx);
+    return fallback(`không gửi được request vào terminal đã resume: ${errorText(e)}`);
+  }
+  ctx.log(`todo #${item.id}: resume phiên ${path.basename(session.sessionFile ?? session.sessionId ?? '')} trong ${handle}`);
+  return { handle };
+}
+
+/**
  * Hands one more request to a finished worker: types it into the agent's own terminal when it
- * still runs, otherwise starts a fresh agent in the existing worktree. The todo returns to
- * `running`, so the queue, the dashboard, `todo wait` and `todo ask` watch it like any other run.
- * The caller already holds the queue lock and already passed the admission gate.
+ * still runs, otherwise resumes the recorded session (or starts a fresh agent when it cannot).
+ * The todo returns to `running`, so the queue, the dashboard, `todo wait` and `todo ask` watch it
+ * like any other run. The caller already holds the queue lock and already passed the admission gate.
  */
 function deliverSend(
   home: string,
@@ -3752,6 +4272,27 @@ function deliverSend(
   const effective = resolveRunner(ctx.registry, item, queue);
   const model = effective.model;
   if (!model) throw new Error(`todo #${item.id}: ${missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model'])}`);
+
+  // The worker is stopped: bring the very same session back before considering a fresh agent.
+  const policy = stopPolicyOf(ctx.registry, item.projects[0]);
+  if (policy.stopAfterDone && item.session) {
+    const resumed = resumeWorker(item, text, {
+      ...ctx, model, effort: effective.effort ?? null,
+    });
+    if (resumed) {
+      item.model = model;
+      item.effort = effective.effort;
+      recordSend(item, text, 'resume', ctx.now);
+      reopenBlockedReview(item);
+      // The old conclusion is not this turn's answer; the recorded session stays untouched.
+      resetWorkerRun(home, item.id, ctx.now);
+      delete item.stoppedAt;
+      item.pendingSend = undefined;
+      saveTodos(home, queue);
+      return { via: 'resume', terminal: resumed.handle, agentHandle: resumed.handle };
+    }
+  }
+
   const args = [
     'agent', 'launch',
     '--agent', item.agent,
@@ -3781,6 +4322,39 @@ function deliverSend(
  * todo (`pendingSend`) and goes out on the next `todo run` that finds room, so nothing typed here
  * is ever dropped. One request may wait per todo; `replace` swaps it instead of refusing.
  */
+/**
+ * A resume keeps the todo's own worktree and session, so RAM pressure is something it waits for
+ * rather than something that turns the typed text into a queued request for a later pass.
+ */
+function waitForAgentMemory(
+  capacity: CapacityContext,
+  queue: TodoQueue,
+  item: TodoItem,
+  options: SendOptions,
+  log: (line: string) => void,
+): Admission {
+  const needMb = estimateForAgent(queue, item, capacity.registry, capacity.estimate).mb;
+  const budget = Math.round(capacity.capacity.agent_memory_budget_gb * 1024);
+  const inUse = (): number => liveAgentMemoryMb(queue, capacity.registry, capacity.estimate, item.id);
+  const waitMs = options.resumeMemoryWaitMs ?? RESUME_READY_TIMEOUT_MS;
+  const pollMs = options.resumePollMs ?? RESUME_READY_POLL_MS;
+  const sleep = options.resumeSleep ?? sleepSync;
+  const attempts = Math.max(1, Math.ceil(waitMs / pollMs));
+  let used = inUse();
+  if (used + needMb <= budget) return { ok: true };
+  log(`todo #${item.id}: chờ RAM cho lần resume (${used}MB + ${needMb}MB > ${budget}MB)`);
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    sleep(pollMs);
+    used = inUse();
+    if (used + needMb <= budget) return { ok: true };
+  }
+  return {
+    ok: false,
+    reason: 'over-memory',
+    detail: `RAM agent ước tính ${used}MB + ${needMb}MB > ngân sách ${budget}MB (đã chờ ${Math.round(waitMs / 1000)}s)`,
+  };
+}
+
 export function sendTodo(home: string, id: number, request: string, options: SendOptions = {}): SendResult {
   const text = request.trim();
   if (!text) throw new Error('the follow-up request is empty');
@@ -3803,7 +4377,12 @@ export function sendTodo(home: string, id: number, request: string, options: Sen
 
     // Running an item again costs a slot like any other dispatch, so it passes the same gate.
     const capacity = capacityContext(home, options, log);
-    const admission = admissionFor(capacity, queue, item);
+    const resumable = Boolean(item.session) && stopPolicyOf(capacity.registry, item.projects[0]).stopAfterDone;
+    let admission = admissionFor(capacity, queue, item);
+    if (!admission.ok && resumable && admission.reason === 'over-memory') {
+      admission = waitForAgentMemory(capacity, queue, item, options, log);
+      if (!admission.ok) throw new Error(`todo #${id}: ${admission.detail}`);
+    }
     if (!admission.ok) {
       // The text the caller just typed is kept on the todo; the item itself does not change state,
       // so the next pass can hand it over exactly like a fresh `send`.
@@ -3812,7 +4391,23 @@ export function sendTodo(home: string, id: number, request: string, options: Sen
       return { item, via: 'queued' as const, terminal: null, agentHandle: null };
     }
 
-    return { item, ...deliverSend(home, queue, item, text, { cmd, run, registry: capacity.registry, now, log }) };
+    const ctx: SendContext = {
+      cmd,
+      run,
+      registry: capacity.registry,
+      now,
+      log,
+      ...(options.resumeSleep ? { sleep: options.resumeSleep } : {}),
+      ...(options.resumePollMs === undefined ? {} : { resumePollMs: options.resumePollMs }),
+      ...(options.resumeTimeoutMs === undefined ? {} : { resumeTimeoutMs: options.resumeTimeoutMs }),
+    };
+    // ONE per-todo lock serializes a stop, a resume and a launch of the same todo.
+    const release = acquireTodoLock(home, id, log);
+    try {
+      return { item, ...deliverSend(home, queue, item, text, ctx) };
+    } finally {
+      release();
+    }
   });
 }
 
