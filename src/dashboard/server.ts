@@ -267,7 +267,7 @@ export function authorize(input: AuthorizeInput): AuthorizeResult {
 }
 
 /** Only the fields the browser actually sent are patched, so a partial save keeps the rest. */
-export type DefaultsPatch = Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread'>> & {
+export type DefaultsPatch = Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread' | 'notifyPrompt'>> & {
   /** `null` removes the review block from the queue defaults. */
   review?: ReviewConfig | null;
 };
@@ -291,6 +291,9 @@ export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?
   }
   if (defaults.notifyThread === null || typeof defaults.notifyThread === 'string') {
     next.notifyThread = normalizeOptional(defaults.notifyThread);
+  }
+  if (defaults.notifyPrompt === null || typeof defaults.notifyPrompt === 'string') {
+    next.notifyPrompt = defaults.notifyPrompt;
   }
   if (defaults.review === null) {
     next.review = null;
@@ -459,6 +462,7 @@ export interface SettingsSnapshot {
     model: string | null;
     effort: string | null;
     notifyThread?: string | null;
+    notifyPrompt?: string | null;
     review?: ReviewConfig;
   };
   /** Effective dispatch schedule: seconds between passes, and the window (`null` = 24/7). */
