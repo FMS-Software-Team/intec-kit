@@ -32,6 +32,8 @@ import {
 import { startTodoRunner, runTodoSend, type TodoRunnerSettings, type TodoSendSettings } from './runner.js';
 import { describePortInUse as describePortInUseImpl, portOwner as portOwnerImpl } from './ports.js';
 import { SseClient, responseSink } from './sse.js';
+import { CAPACITY_SAMPLE_INTERVAL_MS, CapacityMonitor, listTerminalsVia, type CapacityPayload } from '../capacity.js';
+import type { HostMemory } from '../memory.js';
 import {
   mdCell, parseFields, pickStateFields, readTodoQuery, renderTodoMarkdown, selectTodos, slimTodo,
   STATE_FIELDS, type TodoQuery,
@@ -417,6 +419,7 @@ export function renderLlmsTxt(snap: Snapshot): string {
     '- [State Markdown](/api/state.md): Machine-readable Markdown snapshot of queue and settings.',
     '- [Dashboard Index Markdown](/index.md): Markdown summary of the dashboard.',
     '- [Model Catalogue](/api/models): Cached list of available pi models from `pi --list-models`.',
+    '- [Capacity](/api/capacity): Host RAM, PSI, and the RSS/estimate of every live or stopped agent.',
     '',
     '## Actions',
     '',
@@ -431,6 +434,7 @@ export function renderLlmsTxt(snap: Snapshot): string {
     '## Events',
     '',
     '- `GET /api/events` — Server-Sent Events. Event mặc định `message` (không có `event:` riêng), mỗi khung là `data: <snapshot JSON đầy đủ>`; `retry: 2000` được gửi trước khung đầu.',
+    '- Cùng stream đó phát thêm event có tên `capacity` (tối đa mỗi 5 giây) với payload của `GET /api/capacity`.',
     '- Khung đầu tiên là snapshot ngay khi kết nối; sau đó server chỉ đẩy khi snapshot đổi (poll `orca agent list` mỗi ~5 giây khi còn client).',
     '- Cần cookie phiên như mọi endpoint; đóng kết nối khi client rời đi.',
     '',
@@ -441,6 +445,7 @@ export function renderLlmsTxt(snap: Snapshot): string {
     '- `GET /api/state?view=todos` — `{ generatedAt, todos }` rút gọn: `id, name, projects, state, attention, review.state, notify.error, updatedAt`.',
     '- Nếu gửi cả `view=todos` và `fields`, `view=todos` thắng; muốn giảm payload cho một lượt duyệt nhiều todo thì gọi `?view=todos` trước rồi mới lấy `/api/todos/<id>.md` cho vài id cần đọc kỹ (mỗi lần gọi đều chạy `orca repo list` + `orca agent list`).',
     '- `GET /api/state.md` và `GET /index.md` — Markdown của toàn bộ snapshot.',
+    '- `GET /api/capacity` — `{ schemaVersion: "1", generatedAt, host {totalMb, availableMb, psiSome10}, agents [{todoId, agent, model, rssMb, estimateMb, source, state}], budget {agentMemoryBudgetMb, reservedMb} }`; chỉ đọc, không lộ đường dẫn hay command line.',
     '- `GET /api/todos/<id>.md` — Markdown một todo: trạng thái, nhánh/worktree, model/effort/agent, mốc thời gian, notify, review (mail), handoff, lỗi; 404 khi không có todo.',
     '- `GET /?format=md` (và `/?view=todos&format=md`) — Markdown theo đúng `filter`, `project`, `q`, `sort`, `dir` của trang; `GET /?format=json` trả `{ generatedAt, todos }` rút gọn cùng bộ lọc.',
     '',
@@ -520,6 +525,13 @@ export interface ServerOptions {
   todoRunner?: TodoRunnerSettings | false;
   /** Test seam for the `intec todo send` child; absent spawns the real CLI. */
   todoSend?: TodoSendSettings;
+  /** How often the capacity monitor samples the machine; default 5 seconds. */
+  capacityIntervalMs?: number;
+  /** Test seam: the process tree of one Orca terminal, and its RSS. */
+  capacityPidsOf?: (handle: string) => number[];
+  capacityRssMb?: (pids: number[]) => number;
+  /** Test seam: host RAM and the memory pressure stall indicator. */
+  hostMemory?: () => HostMemory;
 }
 
 export interface WebServerHandle {
@@ -529,6 +541,8 @@ export interface WebServerHandle {
   state: WebState;
   /** Current snapshot without asking the browser. */
   snapshot(): Snapshot;
+  /** Latest capacity payload (sampled when the cached one is older than one tick). */
+  capacity(): CapacityPayload;
   close(): Promise<void>;
   /** Resolves once close() finished, whichever path asked for it. */
   closed: Promise<void>;
@@ -1160,6 +1174,15 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
       return;
     }
 
+    if ((req.method ?? 'GET') === 'GET' && url.pathname === '/api/capacity') {
+      try {
+        sendJson(res, 200, capacityMonitor.peek());
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
     if ((req.method ?? 'GET') === 'GET' && url.pathname === '/api/state') {
       try {
         const snap = snapshot();
@@ -1326,10 +1349,48 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     ? startTodoRunner({ home: options.home, log, settings: options.todoRunner })
     : null;
 
+  // The capacity monitor samples the machine on its own tick: the queue pass runs in a child
+  // process, so this is the only place that sees every live agent's process tree.
+  const capacityMonitor = new CapacityMonitor({
+    home: options.home,
+    now,
+    loadQueue: () => loadTodos(options.home),
+    terminalsOf: (worktreePath) => listTerminalsVia(cmd, run, worktreePath),
+    ...(options.capacityPidsOf ? { pidsOf: options.capacityPidsOf } : {}),
+    ...(options.capacityRssMb ? { rssMb: options.capacityRssMb } : {}),
+    ...(options.hostMemory ? { hostMemory: options.hostMemory } : {}),
+    log,
+  });
+  const capacityIntervalMs = options.capacityIntervalMs ?? CAPACITY_SAMPLE_INTERVAL_MS;
+  let capacityTimer: ReturnType<typeof setInterval> | null = null;
+
+  /** The capacity event is a named SSE frame, so the snapshot stream keeps its own message shape. */
+  function broadcastCapacity(payload: CapacityPayload): void {
+    if (clients.size === 0) return;
+    const frame = `event: capacity\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const client of [...clients]) client.send(frame);
+  }
+
+  function startCapacitySampling(): void {
+    if (capacityTimer !== null) return;
+    capacityTimer = setInterval(() => {
+      try {
+        broadcastCapacity(capacityMonitor.sample());
+      } catch (e) {
+        log(`capacity sample failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }, capacityIntervalMs);
+    if (typeof capacityTimer.unref === 'function') capacityTimer.unref();
+  }
+
   async function close(): Promise<void> {
     if (closing) return;
     closing = true;
     todoRunner?.stop();
+    if (capacityTimer !== null) {
+      clearInterval(capacityTimer);
+      capacityTimer = null;
+    }
     stopPolling();
     for (const client of [...clients]) client.close('closed');
     clients.clear();
@@ -1341,12 +1402,15 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     markClosed();
   }
 
+  startCapacitySampling();
+
   return {
     port,
     host,
     url: `http://${isLoopback(host) ? host : probeHost(host)}:${port}/`,
     state,
     snapshot,
+    capacity: () => capacityMonitor.peek(),
     close,
     closed,
   };
