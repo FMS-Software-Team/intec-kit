@@ -512,7 +512,7 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
           sendJson(res, 404, { ok: false, error: `todo #${id} not found` });
           return;
         }
-        sendText(res, 200, renderTodoMarkdown(todo), "text/markdown; charset=utf-8");
+        sendText(res, 200, renderTodoMarkdown(todo, ctx.home), "text/markdown; charset=utf-8");
       } catch (e) {
         sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
       }
