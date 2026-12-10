@@ -9,10 +9,10 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { kanbanColumnOf, stripUrlCredentials } from '../preview-view.js';
+import { KANBAN_COLUMNS, kanbanColumnOf, stripUrlCredentials } from '../preview-view.js';
 import type { Snapshot, TodoView } from './snapshot.js';
 
-export { kanbanColumnOf };
+export { KANBAN_COLUMNS, kanbanColumnOf };
 
 /** Why a row asks a person for something; the four buckets below are disjoint. */
 export type AttentionReason = 'approve' | 'waiting' | 'failed' | 'blocked' | 'report-missing' | 'stale';

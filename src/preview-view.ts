@@ -28,6 +28,17 @@ export type KanbanColumnId =
   | 'Blocked'
   | 'Archived';
 
+/** Seven active columns shown on the Kanban board; completed/cancelled items stay archived outside the board. */
+export const KANBAN_COLUMNS = [
+  'Queue',
+  'Running',
+  'Build/Test',
+  'Fixing',
+  'Review',
+  'Ready',
+  'Blocked',
+] as const satisfies readonly KanbanColumnId[];
+
 /** Maps the 13-state PreviewState projection to the 7 Kanban columns (GAP-07). */
 export function kanbanColumnOf(state: PreviewState): KanbanColumnId {
   switch (state) {

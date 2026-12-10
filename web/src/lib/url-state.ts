@@ -1,10 +1,12 @@
-export type ViewPage = 'overview' | 'todos' | 'projects' | 'settings';
+export type ViewPage = 'overview' | 'todos' | 'queue' | 'capacity' | 'projects' | 'settings';
+export type TodoMode = 'table' | 'kanban';
 export type TodoFilter = 'all' | 'running' | 'approve' | 'problem' | 'closed';
 export type TodoSort = 'id' | 'updated' | 'status';
 export type SortDir = 'asc' | 'desc';
 
 export interface UrlState {
   view: ViewPage;
+  mode: TodoMode;
   todo: number | null;
   filter: TodoFilter;
   project: string;
@@ -16,21 +18,30 @@ export interface UrlState {
 export const DEFAULT_SORT: TodoSort = 'id';
 export const DEFAULT_DIR: SortDir = 'desc';
 
-const VALID_VIEWS = new Set<ViewPage>(['overview', 'todos', 'projects', 'settings']);
+const VALID_VIEWS = new Set<ViewPage>(['overview', 'todos', 'queue', 'capacity', 'projects', 'settings']);
+const VALID_MODES = new Set<TodoMode>(['table', 'kanban']);
 const VALID_FILTERS = new Set<TodoFilter>(['all', 'running', 'approve', 'problem', 'closed']);
 const VALID_SORTS = new Set<TodoSort>(['id', 'updated', 'status']);
 const VALID_DIRS = new Set<SortDir>(['asc', 'desc']);
 
 export function readUrlState(search = window.location.search): UrlState {
   const params = new URLSearchParams(search);
-  const rawView = params.get('view') as ViewPage | null;
+  const rawView = params.get('view');
+  const rawMode = params.get('mode') as TodoMode | null;
   const rawFilter = params.get('filter') as TodoFilter | null;
   const rawSort = params.get('sort') as TodoSort | null;
   const rawDir = params.get('dir') as SortDir | null;
   const rawTodo = params.get('todo');
   const todoNum = rawTodo ? Number(rawTodo) : NaN;
+  const view: ViewPage = rawView === 'kanban'
+    ? 'todos'
+    : (rawView && VALID_VIEWS.has(rawView as ViewPage) ? (rawView as ViewPage) : 'overview');
+  const mode: TodoMode = rawView === 'kanban'
+    ? 'kanban'
+    : (rawMode && VALID_MODES.has(rawMode) ? rawMode : 'table');
   return {
-    view: rawView && VALID_VIEWS.has(rawView) ? rawView : 'overview',
+    view,
+    mode,
     todo: Number.isInteger(todoNum) && todoNum > 0 ? todoNum : null,
     filter: rawFilter && VALID_FILTERS.has(rawFilter) ? rawFilter : 'all',
     project: params.get('project') ?? '',
@@ -44,7 +55,11 @@ export function readUrlState(search = window.location.search): UrlState {
 export function buildUrlSearch(current: UrlState, patch: Partial<UrlState> = {}): string {
   const next = { ...current, ...patch };
   const params = new URLSearchParams();
-  if (next.view !== 'overview') params.set('view', next.view);
+  if (next.view === 'todos' && next.mode === 'kanban') {
+    params.set('view', 'kanban');
+  } else if (next.view !== 'overview') {
+    params.set('view', next.view);
+  }
   if (next.todo !== null) params.set('todo', String(next.todo));
   if (next.filter !== 'all') params.set('filter', next.filter);
   if (next.project) params.set('project', next.project);

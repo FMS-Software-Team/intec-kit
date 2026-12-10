@@ -1117,7 +1117,7 @@ commands:
   restart               stop rồi start
   logs                  in log nền (--lines <n>, --follow)
   passwd                đặt/đổi mật khẩu (TTY không echo, hoặc --password-stdin)
-  service install       cài service tự khởi động (systemd/launchd/Task Scheduler)
+  service install       cài service tự khởi động (systemd/Task Scheduler)
   service uninstall     gỡ service
   service status        trạng thái service đã cài
 

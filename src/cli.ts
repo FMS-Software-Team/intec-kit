@@ -57,7 +57,7 @@ commands:
   web                   dashboard for projects, todos and running pi tasks
   web start|stop|status|restart|logs   run it in the background and control that process
   web passwd            set/change the dashboard password (TTY or --password-stdin)
-  web service install|uninstall|status cài service tự khởi động (systemd/launchd/Task Scheduler)
+  web service install|uninstall|status cài service tự khởi động (systemd/Task Scheduler)
 
 options:
   --agent pi,omp,...    limit to these agents

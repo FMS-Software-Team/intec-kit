@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  LAUNCHD_LABEL, LINUX_UNIT, WINDOWS_TASK, installService, refreshService, renderLaunchAgent,
+  LINUX_UNIT, WINDOWS_TASK, installService, normalizePlatform, refreshService,
   renderSystemdUnit, renderWindowsTask, serviceArtifactPath, serviceContext, serviceInstalled,
   servicePlan, serviceStatus, uninstallService, type ServiceCommand, type ServiceContext,
 } from '../src/dashboard/service.js';
@@ -70,17 +70,6 @@ describe('rendered service files', () => {
     expect(portable(unit)).toMatchSnapshot();
   });
 
-  it('renders a LaunchAgent that keeps the process alive', () => {
-    const plist = renderLaunchAgent(ctx);
-    expect(plist).toContain(`<string>${LAUNCHD_LABEL}</string>`);
-    expect(plist).toContain('<key>KeepAlive</key>');
-    expect(plist).toContain('<key>RunAtLoad</key>');
-    expect(plist).toContain('<string>/usr/bin/node</string>');
-    expect(plist).toContain('<string>--port</string>');
-    expect(plist).toContain(`<string>${ctx.logPath}</string>`);
-    expect(portable(plist)).toMatchSnapshot();
-  });
-
   it('renders a Task Scheduler XML with logon trigger and restart-on-failure', () => {
     const xml = renderWindowsTask(ctx);
     expect(xml).toContain('<Task version="1.3"');
@@ -100,7 +89,6 @@ describe('rendered service files', () => {
       home, node: '/usr/bin/node', cli: '/cli.js', port: 4317, host: '127.0.0.1', orca: '/home/me/.local/bin/orca-ide',
     });
     expect(renderSystemdUnit(pinned)).toContain('Environment=ORCA_CLI_COMMAND=/home/me/.local/bin/orca-ide');
-    expect(renderLaunchAgent(pinned)).toContain('<key>ORCA_CLI_COMMAND</key>');
     // Without a resolved executable the unit stays clean and the child keeps normal PATH lookup.
     expect(renderSystemdUnit(ctx)).not.toContain('ORCA_CLI_COMMAND');
   });
@@ -110,11 +98,8 @@ describe('rendered service files', () => {
       home, node: '/usr/bin/node', cli: '/cli.js', port: 4317, host: '127.0.0.1', pi: '/home/me/.bun/bin/pi',
     });
     expect(renderSystemdUnit(pinned)).toContain('Environment=INTEC_PI_COMMAND=/home/me/.bun/bin/pi');
-    expect(renderLaunchAgent(pinned)).toContain('<key>INTEC_PI_COMMAND</key>');
-    expect(renderLaunchAgent(pinned)).toContain('<string>/home/me/.bun/bin/pi</string>');
-    // Without a resolved executable nothing extra is emitted on either manager.
+    // Without a resolved executable nothing extra is emitted.
     expect(renderSystemdUnit(ctx)).not.toContain('INTEC_PI_COMMAND');
-    expect(renderLaunchAgent(ctx)).not.toContain('INTEC_PI_COMMAND');
   });
 
   it('says on Windows that the task cannot pin INTEC_PI_COMMAND, so the server resolves pi itself', () => {
@@ -141,12 +126,10 @@ describe('rendered service files', () => {
     expect(commands(linux.stop)).toEqual([`systemctl --user stop ${LINUX_UNIT}`]);
     expect(linux.limitations.join(' ')).toMatch(/linger/);
 
-    const mac = servicePlan(ctx, 'darwin');
-    expect(mac.artifacts[0].path).toBe(path.join(home, 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`));
-    expect(mac.install[0].command).toBe('launchctl');
-    expect(mac.install[0].args[0]).toBe('bootstrap');
-    expect(commands(mac.stop)[0]).toContain(`bootout gui/${process.getuid?.() ?? 501}/${LAUNCHD_LABEL}`);
-    expect(mac.limitations.join(' ')).toMatch(/KeepAlive/);
+    expect(() => normalizePlatform('darwin')).toThrow(/macOS|darwin/i);
+    expect(() => serviceArtifactPath(home, 'darwin')).toThrow(/macOS|darwin/i);
+    expect(() => servicePlan(ctx, 'darwin')).toThrow(/macOS|darwin/i);
+    expect(() => installService({ context: ctx, platform: 'darwin' })).toThrow(/macOS|darwin/i);
 
     const win = servicePlan(ctx, 'win32');
     expect(win.artifacts[0].path).toBe(serviceArtifactPath(home, 'win32'));
@@ -403,16 +386,15 @@ describe('service status', () => {
   });
 
   it('cannot read another OS manager but still reports the artifact', () => {
-    installService({ context: ctx, platform: 'darwin', run: () => {} });
-    const status = serviceStatus({ context: ctx, platform: 'darwin', capture: () => ({ ok: true, output: '' }) });
-    if (process.platform !== 'darwin') {
-      expect(status).toMatchObject({ installed: true, active: null });
-    }
+    const other: NodeJS.Platform = process.platform === 'win32' ? 'linux' : 'win32';
+    installService({ context: ctx, platform: other, run: () => {} });
+    const status = serviceStatus({ context: ctx, platform: other, capture: () => ({ ok: true, output: '' }) });
+    expect(status).toMatchObject({ installed: true, active: null });
   });
 });
 
 describe('public hosts in the service file', () => {
-  it('renders one --public-host pair per authority, in order, for all three managers', () => {
+  it('renders one --public-host pair per authority, in order, for both managers', () => {
     const withHosts = serviceContext({
       home,
       node: '/usr/bin/node',
@@ -425,19 +407,12 @@ describe('public hosts in the service file', () => {
     const args = 'web --port 4317 --host 127.0.0.1 --public-host intec.example.com --public-host intec.example.com:8443';
     expect(renderSystemdUnit(withHosts)).toContain(`ExecStart=/usr/bin/node /opt/intec-kit/dist/cli.js ${args}`);
     expect(renderWindowsTask(withHosts)).toContain(args);
-    const plist = renderLaunchAgent(withHosts);
-    const first = plist.indexOf('<string>intec.example.com</string>');
-    const second = plist.indexOf('<string>intec.example.com:8443</string>');
-    expect(first).toBeGreaterThan(-1);
-    expect(second).toBeGreaterThan(first);
-    expect(plist.match(/<string>--public-host<\/string>/g)).toHaveLength(2);
   });
 
   it('adds nothing to the rendered files when no authority was given', () => {
     // The snapshot fixtures prove the bytes; this pins that nothing renders from an empty field.
     expect(ctx.publicHosts).toBeUndefined();
     expect(renderSystemdUnit(ctx)).not.toContain('--public-host');
-    expect(renderLaunchAgent(ctx)).not.toContain('--public-host');
     expect(renderWindowsTask(ctx)).not.toContain('--public-host');
   });
 
