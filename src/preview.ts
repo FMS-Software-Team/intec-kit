@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { tryPersistEvidenceBundle } from './evidence-bundle.js';
 import {
   buildPreviewImage, containerTailLogs, createArchiveContext, inspectPreviewContainer, isWorktreeDirty,
   listPreviewImages, previewContainerName, pruneBuildCacheIfIdle, realDockerPreviewRunner,
@@ -626,7 +627,11 @@ export async function drivePreview(store: PreviewStore, options: PreviewOptions 
 
   if (state === 'pr_open') {
     const ci = checkPrCiStatus({ home, item, gh, now: now(), sendFix: options.sendFix });
-    return { item: store.read(), action: `ci-${ci}` };
+    const fresh = store.read();
+    if (ci === 'ready' && fresh && fresh.state === 'done') {
+      tryPersistEvidenceBundle({ home, item: fresh, queue: store.snapshot() as TodoQueue, now: now() });
+    }
+    return { item: fresh, action: `ci-${ci}` };
   }
 
   if (state === 'reviewing') {
@@ -668,7 +673,11 @@ export async function drivePreview(store: PreviewStore, options: PreviewOptions 
       c.preview.phase = 'pr_open';
       c.state = 'done';
     });
-    return { item: store.read(), action: 'pr-open' };
+    const fresh = store.read();
+    if (fresh && fresh.state === 'done' && (!revOn || fresh.review?.state === 'agreed')) {
+      tryPersistEvidenceBundle({ home, item: fresh, queue: store.snapshot() as TodoQueue, now: now() });
+    }
+    return { item: fresh, action: 'pr-open' };
   }
 
   return runPreviewStep(home, item.id, options);

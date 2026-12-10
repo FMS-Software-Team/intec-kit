@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { CapacityPayload } from './capacity.js';
 import type { DockerPreviewRunner } from './docker-preview.js';
+import { loadEvidenceBundle, type EvidenceBundle } from './evidence-bundle.js';
 import {
   PREVIEW_DEFAULT_AUTH_USERNAME, loadBasicAuthCredentials, type PreviewProjectConfig,
 } from './preview-config.js';
@@ -151,6 +152,7 @@ export interface TodoDetailPayload extends TodoSummaryItem {
   phases: Record<string, PreviewPhaseTiming>;
   verdictSummary: VerdictSummaryView | null;
   journalTail: PreviewJournalEntry[];
+  evidenceBundle: EvidenceBundle | null;
 }
 
 function readVerdictSummary(item: TodoItemWithPreview): VerdictSummaryView | null {
@@ -273,6 +275,7 @@ export function serializeTodoDetail(opts: {
     phases: p?.phases ? { ...p.phases } : {},
     verdictSummary: readVerdictSummary(opts.item),
     journalTail: readJournalTail(opts.home, { todoId: opts.item.id, limit: 20 }),
+    evidenceBundle: loadEvidenceBundle(opts.home, opts.item.id),
   };
 }
 

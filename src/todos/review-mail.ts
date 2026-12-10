@@ -10,7 +10,7 @@ import {
   REVIEW_UPSTREAM_RETRIES, REVIEW_UPSTREAM_RETRY_BASE_MS, REVIEW_UPSTREAM_RETRY_CAP_MS,
   REVIEW_VIAS, TODO_MAIL_KINDS,
   type ReviewChannel, type ReviewState, type ReviewVia, type TodoItem, type TodoMail,
-  type TodoMailKind, type TodoQueue,
+  type TodoMailKind, type TodoQueue, type TodoReview,
 } from "./types.js";
 import {
   asRecord, errorMessageOf, errorText, obj, resolveNotifyMaxAttempts, resolveReview,
@@ -844,4 +844,33 @@ function notifyShowLine(item: TodoItem, queue?: Pick<TodoQueue, 'defaults'>): st
   if (item.notifyError) parts.push(`lỗi cuối: ${shorten(item.notifyError, 120)}`);
   if (item.notifyGaveUp) parts.push(`đã bỏ báo chat ${item.notifyGaveUp}`);
   return `     notify  ${parts.join(' · ')}`;
+}
+
+export interface ReviewBundleSummary {
+  enabled: boolean;
+  state: string;
+  attempt: number;
+  rounds: number;
+  summary: string;
+}
+
+/** Compact single-line summary of cross-review outcome for EvidenceBundle (WP-1.4). */
+export function summarizeReviewForBundle(review: TodoReview | undefined, enabled: boolean): ReviewBundleSummary {
+  if (!enabled) {
+    return {
+      enabled: false,
+      state: review?.state ?? 'off',
+      attempt: review?.attempt ?? 0,
+      rounds: review?.round ?? 0,
+      summary: 'Review disabled',
+    };
+  }
+  const state = review?.state ?? 'idle';
+  const attempt = review?.attempt ?? 0;
+  const rounds = review?.round ?? 0;
+  const mailCount = review?.messages.length ?? 0;
+  const summary = state === 'agreed'
+    ? `Agreed in ${rounds} round(s), attempt ${attempt} (${mailCount} mail)`
+    : `${state} at round ${rounds}, attempt ${attempt}`;
+  return { enabled: true, state, attempt, rounds, summary };
 }

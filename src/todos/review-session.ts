@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { patchReviewerRun, writeReviewerRun } from "../dashboard/runs.js";
+import { tryPersistEvidenceBundle } from "../evidence-bundle.js";
 import { acquireFileLock } from "../flock.js";
 import { execOrca, orcaCommand, type OrcaRun } from "../projects.js";
 import {
@@ -391,7 +392,10 @@ function runReview(
       if (answered) {
         // The conclusion is the only record of how this attempt ended, so a busy queue waits.
         patchReviewRetry(home, item.id, { state: 'agreed', round, error: null, attempt, lastSeenAt: null }, log);
-        return requireTodo(loadTodos(home), item.id);
+        const updatedQueue = loadTodos(home);
+        const agreed = requireTodo(updatedQueue, item.id);
+        tryPersistEvidenceBundle({ home, item: agreed, queue: updatedQueue });
+        return agreed;
       }
       continue;
     }

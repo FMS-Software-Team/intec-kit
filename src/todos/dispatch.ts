@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { persistBundlesForCompleted, tryPersistEvidenceBundle } from "../evidence-bundle.js";
 import type { PreviewProjectConfig } from "../preview-config.js";
 import { blankPreviewData, recordPhaseTransitionTiming } from "../preview-lifecycle.js";
 import { isQueuePausedFor, projectPreviewConfigOf, runPreviewPass } from "../preview.js";
@@ -629,6 +630,7 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
     fillSlots(home, queue, options, report, log);
     report.active = countActive(queue.items);
     saveTodos(home, queue);
+    persistBundlesForCompleted(home, queue, report.completed, now);
     return { report, pending: pendingNotifications(queue), notifyPrompt: resolveNotifyPrompt(queue), toVerify: verifiableIds(queue) };
   });
   notifyThreads(home, pass.pending, options, log, new Date((options.now ?? Date.now)()).toISOString(), pass.notifyPrompt);
@@ -813,6 +815,7 @@ export function verifyTodo(home: string, id: number, options: RunOptions = {}): 
       item.error = [item.error, 'cảnh báo: QA_OUT rỗng, không ghi được evidence'].filter(Boolean).join(' · ');
     }
     saveTodos(home, queue);
+    if (item.state === 'done' && !reviewEnabled(item, queue)) tryPersistEvidenceBundle({ home, item, queue });
     return item;
   });
   log(`todo #${id}: verify ${plan.state}${plan.reason ? ` — ${plan.reason}` : ''}`);
@@ -900,6 +903,7 @@ export function reconcileQueue(home: string, options: RunOptions = {}): RunRepor
     report.active = countActive(queue.items);
     // A waiter checks every few seconds; rewrite the queue only when a state actually moved.
     if (JSON.stringify(queue.items) !== before) saveTodos(home, queue);
+    persistBundlesForCompleted(home, queue, report.completed, (options.now ?? Date.now)());
     return report;
   } finally {
     release();

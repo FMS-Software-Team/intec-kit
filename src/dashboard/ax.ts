@@ -9,6 +9,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { loadEvidenceBundle, renderEvidenceBundleMarkdown } from '../evidence-bundle.js';
 import { KANBAN_COLUMNS, kanbanColumnOf, stripUrlCredentials } from '../preview-view.js';
 import type { Snapshot, TodoView } from './snapshot.js';
 
@@ -213,7 +214,7 @@ function indented(text: string, prefix = '  > '): string[] {
  * One todo as Markdown, for an agent that has the id and nothing else. Only queue/run
  * fields are printed: no cookie, no password and no environment ever reaches this text.
  */
-export function renderTodoMarkdown(todo: TodoView): string {
+export function renderTodoMarkdown(todo: TodoView, home?: string): string {
   const lines: string[] = [`# #${todo.id} ${todo.name}`, ''];
 
   lines.push(`- Dự án: ${todo.projects.join(', ') || '-'}`);
@@ -279,6 +280,11 @@ export function renderTodoMarkdown(todo: TodoView): string {
     const error = clip(todo.error);
     const fence = fenceFor(error);
     lines.push('', '## Lỗi', '', fence, error, fence);
+  }
+
+  const bundle = home ? loadEvidenceBundle(home, todo.id) : null;
+  if (bundle) {
+    lines.push('', renderEvidenceBundleMarkdown(bundle).trimEnd());
   }
 
   return `${lines.join('\n')}\n`;

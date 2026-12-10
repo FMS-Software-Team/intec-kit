@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { loadEvidenceBundle, renderEvidenceBundleNotifyLines } from "../evidence-bundle.js";
 import { previewLogPath, readTailLogLines, redactSecrets } from "../preview-redact.js";
 import { findOnPath } from "../projects.js";
 import {
@@ -223,10 +224,26 @@ function renderNotifyPrompt(events: TodoNotification[], prompt: string | null | 
 }
 
 /** One message per thread: the first line carries the header, the rest are plain events. */
-export function buildNotificationText(events: TodoNotification[], notifyPrompt?: string | null): string {
+export function buildNotificationText(
+  events: TodoNotification[],
+  notifyPrompt?: string | null,
+  home?: string,
+): string {
+  const bundleLines: string[] = [];
+  if (home) {
+    const seenIds = new Set<number>();
+    for (const event of events) {
+      if (!event.key.startsWith('done#') && !event.key.startsWith('review-agreed#')) continue;
+      if (seenIds.has(event.item.id)) continue;
+      seenIds.add(event.item.id);
+      const bundle = loadEvidenceBundle(home, event.item.id);
+      if (bundle) bundleLines.push(...renderEvidenceBundleNotifyLines(bundle));
+    }
+  }
   return [
     `[intec todo] ${events[0].line}`,
     ...events.slice(1).map((e) => e.line),
+    ...bundleLines,
     renderNotifyPrompt(events, notifyPrompt),
   ].join('\n');
 }
@@ -469,7 +486,7 @@ export function notifyThreads(
     const cacheKey = `${home}\n${thread}\n${sendId}`;
     let text = renderedNotifyTexts.get(cacheKey);
     if (text === undefined) {
-      text = buildNotificationText(events, notifyPrompt);
+      text = buildNotificationText(events, notifyPrompt, home);
       renderedNotifyTexts.set(cacheKey, text);
     }
     const result = notify(thread, text, sendId);
