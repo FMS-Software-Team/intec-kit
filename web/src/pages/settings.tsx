@@ -283,6 +283,8 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
       .join(' · '),
   }));
 
+  const pinnedProjects = snapshot.projects.filter((p) => Boolean(p.runner?.model || p.review?.model));
+
   return (
     <div className="max-w-2xl space-y-6">
       <div
@@ -327,6 +329,23 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
           Giá trị được lưu trong <code className="font-mono text-ink">~/.config/intec/todos.yaml</code>. File{' '}
           <code className="font-mono text-ink">~/.pi/agent/settings.json</code> không bị ghi đè.
         </p>
+        {pinnedProjects.length > 0 ? (
+          <div className="rounded-lg border border-attention/40 bg-attention/10 px-3.5 py-2.5 text-xs text-ink">
+            <p className="font-medium text-attention">
+              {pinnedProjects.length} project đang ghim model riêng trong{' '}
+              <code className="font-mono">~/.config/intec/projects.yaml</code> (ưu tiên cao hơn mặc định ở đây):
+            </p>
+            <ul className="mt-1.5 space-y-0.5 font-mono text-[11px] text-ink-dim">
+              {pinnedProjects.map((p) => (
+                <li key={p.name}>
+                  <span className="font-medium text-ink">{p.name}</span>
+                  {p.runner?.model ? ` · runner: ${p.runner.model}` : ''}
+                  {p.review?.model ? ` · review: ${p.review.model}` : ''}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
 
         <div className="space-y-5 rounded-lg border border-line bg-panel p-4">
           <div>

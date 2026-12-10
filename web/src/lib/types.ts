@@ -235,10 +235,18 @@ export interface TodoView {
   agentState: string | null;
 }
 
+export interface ProjectAgentConfig {
+  agent?: string;
+  model?: string;
+  effort?: string;
+}
+
 export interface ProjectView {
   name: string;
   cwd: string;
   role: string;
+  runner?: ProjectAgentConfig;
+  review?: ProjectAgentConfig;
   exists: boolean;
   inOrca: boolean;
   repoId: string | null;
