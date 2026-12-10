@@ -1,14 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { clearRun, resetWorkerRun } from "../dashboard/runs.js";
-import { memoryEstimator } from "../memory.js";
-import { findPiSessionByFirstPrompt, piSessionDir } from "../pi-session.js";
+import { findPiSessionByFirstPrompt, } from "../pi-session.js";
 import { defaultProcDeps, pidsForTerminal, rssMbOfPids, stopProcessTree, type ProcDeps } from "../proc-tree.js";
 import {
   execOrca, orcaCommand, resolveProjects, stopPolicyOf, type OrcaRun, type ProjectRegistry,
 } from "../projects.js";
-import {
-  capacityOf, pickVerifySlot, runVerifyPlan, verifyEnv, verifyOutDir, writeVerifyLog,
+import {pickVerifySlot, runVerifyPlan, verifyEnv, verifyOutDir, writeVerifyLog,
   type VerifyConfig, type VerifyPlanResult,
 } from "../verify.js";
 import {
@@ -16,15 +13,14 @@ import {
   type TodoItem, type TodoQueue, type TodoState,
 } from "./types.js";
 import {
-  acquireLock, acquireTodoLock, blockingDependency, clearNeedsInput, clearVerifyResult,
-  errorText, isEligible, isWithinWindow, loadTodos, missingModelError, normalizeOptional,
-  requireTodo, resolveNotifyPrompt, resolveRunner, resolveTimer, reviewEnabled, saveTodos,
+  acquireLock, acquireTodoLock, blockingDependency, clearNeedsInput, 
+  errorText, isEligible, loadTodos, missingModelError, normalizeOptional,
+  requireTodo, resolveNotifyPrompt, resolveRunner, reviewEnabled, saveTodos,
   sendableNow, sleepSync, todosPath, warnLegacyModelFields, withLock,
 } from "./store.js";
 import {
-  NEEDS_INPUT_AGENT_STATES, admissionFor, buildStartPrompt, canDispatch, capacityContext,
-  clearStaleVerifyMarkers, countActive, defaultGitStatus, findAgent, launchWithReplay, listAgents,
-  liveTerminals, makeContext, ownAgentTerminals, registryFor, requireDelivered, sessionMarkerOf,
+  NEEDS_INPUT_AGENT_STATES, admissionFor, buildStartPrompt, capacityContext,
+  clearStaleVerifyMarkers, countActive, defaultGitStatus, findAgent, launchWithReplay, listAgents,makeContext, ownAgentTerminals, registryFor, requireDelivered, sessionMarkerOf,
   sessionNonceOf, verifyConfigOf, verifyDeps, withinSendGrace,
   type AgentRow, type DispatchContext, type ExtraRepo, type WorktreeChanges, type WorktreeLaunch,
 } from "./orca.js";

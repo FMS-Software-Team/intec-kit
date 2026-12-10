@@ -1,8 +1,7 @@
-import { expandHome } from "../paths.js";
-import { loadRegistry, registryPath, resolveProjects } from "../projects.js";
+
+import { loadRegistry, registryPath, } from "../projects.js";
 import {
-  ALLOWED_RUNNERS, DEFAULT_AGENT, DEFAULT_DEFAULTS, DEFAULT_MAX_PARALLEL,
-  REVIEW_MAX_ROUNDS, REVIEW_MIN_ROUNDS,
+  ALLOWED_RUNNERS, DEFAULT_DEFAULTS, 
   type ReviewConfig, type TimerPatch, type TodoDefaults, type TodoItem, type TodoQueue, type TodoTimer,
 } from "./types.js";
 import {

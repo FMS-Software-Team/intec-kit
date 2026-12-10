@@ -22,6 +22,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.extensions.json && npm run build:web && npm run build:verify",
+    "lint": "biome lint src web/src extensions tests",
     "pretest": "npm run build",
     "test": "vitest run",
     "intec": "node dist/cli.js",
@@ -35,6 +36,7 @@
     "node": ">=20"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
     "@types/node": "^22.0.0",
     "typescript": "^5.6.0",
     "vitest": "^2.1.0"

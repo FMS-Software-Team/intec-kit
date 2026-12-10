@@ -19,7 +19,6 @@ import { SseClient, responseSink } from "./sse.js";
 export const DEFAULT_PORT = 4317;
 export const DEFAULT_HOST = '127.0.0.1';
 export const POLL_MS = 5000;
-const MAX_BODY_BYTES = 1024 * 1024;
 
 export type Log = (line: string) => void;
 

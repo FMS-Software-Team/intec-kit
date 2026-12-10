@@ -1,10 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import {
-  findPiSessionByFirstPrompt, piSessionDir, piSessionFiles, piTurnAfter, readPiSessionMail, upstreamFailure,
+import {piTurnAfter, readPiSessionMail, upstreamFailure,
   type PiSessionMessage,
 } from "../pi-session.js";
-import { execOrca, orcaCommand, type OrcaRun, type ProjectRegistry } from "../projects.js";
+import { type OrcaRun, type ProjectRegistry } from "../projects.js";
 import {
   NOTIFY_DEFAULT_MAX_ATTEMPTS, REVIEW_ERROR_MAX, REVIEW_HISTORY_BUDGET, REVIEW_PROTOCOL_REMINDERS,
   REVIEW_READ_RETRIES, REVIEW_TERMINAL_ROWS, REVIEW_TEXT_MAX, REVIEW_TRANSCRIPT_LIMIT,
@@ -15,11 +14,10 @@ import {
 } from "./types.js";
 import {
   asRecord, errorMessageOf, errorText, obj, resolveNotifyMaxAttempts, resolveReview,
-  resolveReviewer, resolveRunner, resolveTurnTimeoutSeconds, shorten, sleepSync, text,
+  resolveReviewer, resolveRunner, resolveTurnTimeoutSeconds, shorten, 
   type ResolvedReview,
 } from "./store.js";
-import {
-  buildStartPrompt, findAgentTerminal, liveTerminals, reviewerHandles, sessionMarkerOf, typeInto,
+import {liveTerminals, reviewerHandles, typeInto,
 } from "./orca.js";
 
 const REVIEW_MAIL_OPEN = '<intec-mail';

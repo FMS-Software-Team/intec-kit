@@ -37,9 +37,9 @@ npm --prefix web install
 ### 2.2 Live Web Eval
 - Kiểm thử end-to-end với dashboard đang chạy thực hiện qua `npm run eval:live` ([evals/intec-web/live.mjs](../evals/intec-web/live.mjs), tài liệu tại [evals/intec-web/README.md](../evals/intec-web/README.md)).
 
-### 2.3 Kiểm soát phiên bản & Khoảng trống công cụ hiện tại
+### 2.3 Kiểm soát phiên bản & Lint nội bộ
 - **Kiểm tra đồng bộ phiên bản:** `npm run version:check` ([scripts/kit-version.mjs](../scripts/kit-version.mjs)) bảo đảm `version` trong [package.json](../package.json) khớp với [kit.manifest.json](../kit.manifest.json). Khi nâng version, `npm run version` tự đồng bộ lại manifest và stage file.
-- **Lint nội bộ:** Hiện tại [package.json](../package.json) **chưa** có script lint/formatter (như ESLint); hạng mục bổ sung linter cho chính repo `intec-kit` đã được ghi nhận riêng ngoài scope preview hiện tại (xem [docs/specs/README.md](specs/README.md)).
+- **Lint nội bộ:** `npm run lint` chạy Biome ([biome.json](../biome.json)) trên `src/`, `web/src/`, `extensions/`, `tests/` và bắt buộc trong CI.
 
 ---
 
@@ -47,7 +47,7 @@ npm --prefix web install
 
 ### 3.1 Continuous Integration ([.github/workflows/ci.yml](../.github/workflows/ci.yml))
 Kích hoạt trên push vào `main`, `dev` và mọi Pull Request:
-- **Job `build` (Node 20 & 22):** `npm ci` + `npm --prefix web ci` → `npm run version:check` → `npm run build` → `npm test` → smoke test CLI (`help`, `list`, `project list`) → `npm pack` và cài thử gói đóng gói ra một prefix ngoài checkout để xác nhận gói hoạt động độc lập.
+- **Job `build` (Node 20 & 22):** `npm ci` + `npm --prefix web ci` → `npm run version:check` → `npm run lint` → `npm run build` → `npm test` → smoke test CLI (`help`, `list`, `project list`) → `npm pack` và cài thử gói đóng gói ra một prefix ngoài checkout để xác nhận gói hoạt động độc lập.
 - **Job `web-background` (Ubuntu, macOS, Windows):** Render file service (`web service install --dry-run`), chạy `web passwd --password-stdin`, `web start`, `web status`, probe `/healthz`, đọc `web logs` và `web stop` để bảo đảm vòng đời daemon/service hoạt động trên cả 3 hệ điều hành.
 
 ### 3.2 Phát hành ([.github/workflows/release.yml](../.github/workflows/release.yml))

@@ -2,14 +2,13 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { memoryEstimator, type AgentMemoryKey, type MemoryEstimate } from "../memory.js";
-import { type ProcDeps } from "../proc-tree.js";
 import {
-  execOrca, listOrcaRepos, loadRegistry, orcaCommand, registryPath, stopPolicyOf,
+  execOrca, listOrcaRepos, loadRegistry, orcaCommand, registryPath, 
   type OrcaRepo, type OrcaRun, type ProjectRegistry,
 } from "../projects.js";
 import {
   VERIFY_COST_DEFAULTS, capacityOf, defaultStatfs, diskGate, execDocker,
-  spawnCommandRunner, verifyOutDir,
+  spawnCommandRunner, 
   type Capacity, type CommandRunner, type DiskGate, type DockerRun, type StatfsFn,
   type VerifyConfig, type VerifyCost,
 } from "../verify.js";

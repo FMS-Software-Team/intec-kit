@@ -4,20 +4,20 @@ import { createHash } from "node:crypto";
 import YAML from "yaml";
 import { expandHome } from "../paths.js";
 import { acquireFileLock } from "../flock.js";
-import { loadRegistry, type ProjectEntry, type ProjectRegistry } from "../projects.js";
+import { type ProjectEntry, type ProjectRegistry } from "../projects.js";
 import {
   ALLOWED_RUNNERS, DEFAULT_AGENT, DEFAULT_DEFAULTS, DEFAULT_MAX_PARALLEL,
   DEFAULT_NOTIFY_PROMPT, MISSING_MODEL_ERROR, NOTIFY_DEFAULT_MAX_ATTEMPTS,
   NOTIFY_LOCK_RETRY_INTERVAL_MS, NOTIFY_LOCK_RETRY_MS, NOTIFY_MAX_ATTEMPTS,
-  NOTIFY_MIN_ATTEMPTS, NOTIFY_PROMPT_MAX_CHARS, REVIEW_DEFAULT_ROUNDS,
+  NOTIFY_MIN_ATTEMPTS, REVIEW_DEFAULT_ROUNDS,
   REVIEW_DEFAULT_TURN_TIMEOUT_S, REVIEW_HARD_CAP_MS, REVIEW_MAX_MAX_PARALLEL,
   REVIEW_MAX_ROUNDS, REVIEW_MAX_TURN_TIMEOUT_S, REVIEW_MIN_HARD_CAP_MS,
   REVIEW_MIN_MAX_PARALLEL, REVIEW_MIN_ROUNDS, REVIEW_MIN_TURN_TIMEOUT_S,
-  REVIEW_STATES, REVIEW_TEXT_MAX, REVIEW_TURN_TIMEOUT_MS, REVIEW_VIAS,
+  REVIEW_STATES, REVIEW_TEXT_MAX, REVIEW_VIAS,
   TIMER_INTERVAL_DEFAULT, TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
   TODO_MAIL_KINDS, TODO_STATES, VERIFY_RUN_STATES,
   type NotifyConfig, type ReviewChannel, type ReviewConfig, type ReviewState,
-  type ReviewVia, type TimerPatch, type TodoAgentSession, type TodoDefaults,
+  type ReviewVia, type TodoAgentSession, type TodoDefaults,
   type TodoFollowUp, type TodoItem, type TodoMail, type TodoMailKind, type TodoQueue,
   type TodoReview, type TodoState, type TodoTimer, type TodoVerifyResult, type VerifyRunState,
 } from "./types.js";

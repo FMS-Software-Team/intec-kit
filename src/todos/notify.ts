@@ -1,14 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { findOnPath } from "../projects.js";
 import {
-  NOTIFY_PROMPT_MAX_CHARS, type Notify, type NotifyResult, type RunOptions,
+  NOTIFY_PROMPT_MAX_CHARS, type NotifyResult, type RunOptions,
   type TodoItem, type TodoQueue, type TodoState,
 } from "./types.js";
 import {
-  errorText, loadTodos, normalizeOptional, notifyPromptTemplate, requireTodo,
+  errorText, loadTodos, normalizeOptional, notifyPromptTemplate, 
   resolveNotifyMaxAttempts, resolveNotifyPrompt, reviewEnabled, saveTodos, shortHash,
   shorten, withLockRetry,
 } from "./store.js";

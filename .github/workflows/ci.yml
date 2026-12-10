@@ -32,6 +32,8 @@ jobs:
       - run: npm --prefix web ci
       - name: Version consistency
         run: npm run version:check
+      - name: Lint
+        run: npm run lint
       - run: npm run build
       - run: npm test
       - name: Smoke-test CLI
