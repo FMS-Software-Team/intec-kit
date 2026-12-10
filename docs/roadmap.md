@@ -34,7 +34,7 @@ flowchart LR
 ## 3. Chi tiết các Giai đoạn & Mục tiêu đo được
 
 ### Phase 0 — Nền tảng kỹ thuật & Hợp nhất luồng Todo (2–3 tuần, tiên quyết trước `IK-25a`)
-- **Mục tiêu:** Giải phóng nút thắt hai file monolith ([src/todos.ts](../src/todos.ts) ~5.952 dòng và [src/dashboard/server.ts](../src/dashboard/server.ts) ~1.513 dòng), thiết lập cổng lint tự động trong CI và hợp nhất [packages/mausbot-orca/](../packages/mausbot-orca/) về một luồng `intec todo` duy nhất.
+- **Mục tiêu:** Giải phóng nút thắt hai file monolith ([src/todos.ts](../src/todos.ts) ~5.952 dòng và [src/dashboard/server.ts](../src/dashboard/server.ts) ~1.513 dòng), thiết lập cổng lint tự động trong CI và hợp nhất `packages/mausbot-orca/` về một luồng `intec todo` duy nhất.
 - **Kết quả đo được:**
   - Không còn file đơn lẻ nào trong `src/` vượt quá 1.000 dòng; hành vi và toàn bộ bộ test hiện tại bảo toàn 100%.
   - `npm run lint` chạy bắt buộc trong [.github/workflows/ci.yml](../.github/workflows/ci.yml).

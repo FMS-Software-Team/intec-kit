@@ -6,9 +6,9 @@
 
 ---
 
-## 1. Mục tiêu và 5 khối chức năng hiện hành
+## 1. Mục tiêu và 4 khối chức năng hiện hành
 
-Hiện trạng mã nguồn trên `dev` bao gồm 5 khối chức năng đã hoàn chỉnh:
+Hiện trạng mã nguồn bao gồm 4 khối chức năng chính:
 
 ### 1.1 Đồng bộ Kit & Quản lý Agent Harness
 - Đồng bộ `skills`, `agents`, `rules` và `extensions` từ repository (hoặc từ gói npm đã đóng gói) vào 4 harness trên máy: `pi` (`~/.pi/agent`), `omp` (`~/.omp/agent`), `codex` (`~/.codex`), `claude` (`~/.claude`).
@@ -34,9 +34,6 @@ Ba extension dành riêng cho harness `pi` (khai báo trong [kit.manifest.json](
 - **`intec-status`** ([extensions/intec-status/](../extensions/intec-status/)) — Ghi trạng thái phiên `pi` đang chạy vào `~/.local/state/intec/runs/<todoId>.json` (hoặc `<todoId>.review-<attempt>.json`) để dashboard và `todo show` đọc mà không cần gọi HTTP.
 - **`intec-guard`** ([extensions/intec-guard/](../extensions/intec-guard/)) — Khóa phạm vi ghi file của phiên `pi` trong worktree thuộc todo đó và nhắc nộp báo cáo kết thúc (`report`); tự động no-op khi `pi` chạy ngoài worktree của `intec`.
 - **`pi-footer-cache-tps`** ([extensions/pi-footer-cache-tps.ts](../extensions/pi-footer-cache-tps.ts)) — Xuất dữ liệu TTL của prompt-cache và tốc độ sinh token (TPS) lên widget của `pi-footer`.
-
-### 1.5 Bridge `mausbot-orca`
-Gói phụ độc lập tại [packages/mausbot-orca/](../packages/mausbot-orca/) đóng vai trò cầu nối watcher-first giữa chat bot **openmausbot** và **Orca** (`submit`, `answer`, `watch`, evidence gate, systemd user unit) cho luồng coordinator bot giao việc trực tiếp từ chat.
 
 ---
 
@@ -66,4 +63,4 @@ Các ràng buộc dưới đây là sự thật kiến trúc hiện có trong m�
 4. **Cô lập môi trường qua Worktree & Guard:** Mỗi todo chạy trên worktree riêng do Orca tạo; extension `intec-guard` ngăn phiên worker/reviewer ghi file ra ngoài các worktree được cấp cho todo đó.
 5. **Mô hình bảo mật đơn giản (Single-operator):** `intec web` không có hệ thống tài khoản đa người dùng hay RBAC; bảo mật dựa vào một mật khẩu dashboard (hash lưu quyền `0600`), session cookie HMAC, kiểm tra `Host`/`Origin` chặt chẽ (chỉ mở rộng khi khai báo `--public-host`) và chặn `/healthz` lẫn route shutdown nội bộ ngoài loopback.
 6. **Cổng dịch vụ xác định trước:** `intec web` mặc định bind `127.0.0.1:4317` và từ chối tự nhảy sang port khác khi port đang bận (để URL của PWA, service và tunnel không bị trôi).
-7. **Ngoài phạm vi hiện tại:** Hệ thống **chưa** có linter tích hợp trong repo (`package.json`), chưa có Docker Preview tự build và bảng Kanban/Queue chi tiết (đang được đặc tả tại [docs/specs/ik-25-preview/](specs/ik-25-preview/)).
+7. **Ngoài phạm vi hiện tại:** Hệ thống **chưa** có Docker Preview tự build và bảng Kanban/Queue chi tiết (đang được đặc tả tại [docs/specs/ik-25-preview/](specs/ik-25-preview/)).

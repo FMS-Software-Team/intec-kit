@@ -5,7 +5,6 @@ import type {
   EntryStatus,
   KitManifest,
   LockEntry,
-  ManifestResource,
   ResourceType,
 } from './types.js';
 import { contentHash } from './hashing.js';

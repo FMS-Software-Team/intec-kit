@@ -34,10 +34,6 @@ flowchart TB
         Verify["Layer-1 Verify & QA Stacks (src/verify.ts)"]
     end
 
-    subgraph Bridge["Bridge độc lập (packages/mausbot-orca)"]
-        MausBridge["mausbot-orca watcher"]
-    end
-
     User -->|"Lệnh CLI"| CLI
     User -->|"HTTP / SSE / PWA"| WebUI
     WebUI -->|"API & EventSource"| Web
@@ -58,9 +54,6 @@ flowchart TB
     Orca -->|"Mở terminal trong worktree"| Worker
     Worker -->|"Chạy cùng"| Ext
     Ext -->|"Ghi atomic run state (không gọi HTTP)"| Runs
-
-    Chat <-->|"Submit / Answer / Status"| MausBridge
-    MausBridge -->|"Orca Run/Task/Dispatch"| Orca
 ```
 
 ---
@@ -76,7 +69,7 @@ flowchart TB
 | Đồng bộ Harness & Packages | [src/agents.ts](../src/agents.ts), [src/sync.ts](../src/sync.ts), [src/hashing.ts](../src/hashing.ts), [src/lockfile.ts](../src/lockfile.ts), [src/packages.ts](../src/packages.ts) | Adapter cho 4 harness (`pi`, `omp`, `codex`, `claude`), hash thư mục, ghi `.intec-lock.json` và đồng bộ `piPackages`. |
 | Setup & Config | [src/setup.ts](../src/setup.ts), [src/config.ts](../src/config.ts), [src/table.ts](../src/table.ts) | Wizard `intec setup` (idempotent + non-interactive `--yes`), lưu override per-máy (`intec.config.json` hoặc `~/.config/intec/config.json`). |
 | Registry Dự án | [src/projects.ts](../src/projects.ts) | Quản lý `~/.config/intec/projects.yaml`, bảo toàn block `runner:`/`review:`/`verify:`/`capacity:` khi `add`/`remove`, resolve `orca-ide` và `pi` executable. |
-| Hàng đợi & Điều phối Todo | [src/todos.ts](../src/todos.ts) | Toàn bộ state machine hàng đợi (`todos.yaml`), dispatch qua Orca, reconcile, follow-up (`todo send`), review 2 phiên, notify **openmausbot** và stop-after-done. |
+| Hàng đợi & Điều phối Todo | [src/todos.ts](../src/todos.ts), [src/todos/](../src/todos/) | State machine hàng đợi (`todos.yaml`) tách theo domain (`types`, `store`, `mutations`, `orca`, `notify`, `review-*`, `interact`, `dispatch`). |
 | Vòng đời & Năng lực máy | [src/agent-resume.ts](../src/agent-resume.ts), [src/pi-session.ts](../src/pi-session.ts), [src/proc-tree.ts](../src/proc-tree.ts), [src/memory.ts](../src/memory.ts), [src/capacity.ts](../src/capacity.ts) | Dựng lệnh resume theo runner, tìm session `pi` theo nonce, gom/dừng cây tiến trình theo terminal handle, đo RSS/MemAvailable/PSI và tính ước lượng RAM `p90`. |
 | Verify lớp 1 & Reaper | [src/verify.ts](../src/verify.ts) | Kiểm tra ngưỡng CPU/disk/port band, thực thi 5 lệnh `verify:` của dự án trong worktree, liệt kê và dọn stack QA (`intec.qa=1`). |
 | Khóa đồng thời | [src/flock.ts](../src/flock.ts) | File lock độc quyền (`O_CREAT|O_EXCL`), hỗ trợ thu hồi lock nếu PID giữ lock đã chết (`stealIfDead`). |
@@ -85,18 +78,17 @@ flowchart TB
 
 | Thành phần | Chủ sở hữu | Trách nhiệm ranh giới |
 |---|---|---|
-| HTTP Server & Snapshot | [src/dashboard/server.ts](../src/dashboard/server.ts) | Phục vụ static/PWA, API REST, `/api/events` (SSE), `/api/capacity`, `/api/models`, `/api/settings`, `/api/projects`, `/api/todos/*`. |
+| HTTP Server & Snapshot | [src/dashboard/server.ts](../src/dashboard/server.ts), [routes.ts](../src/dashboard/routes.ts), [snapshot.ts](../src/dashboard/snapshot.ts), [login.ts](../src/dashboard/login.ts), [origin.ts](../src/dashboard/origin.ts), [markdown.ts](../src/dashboard/markdown.ts) | Phục vụ static/PWA, API REST, `/api/events` (SSE), `/api/capacity`, `/api/models`, `/api/settings`, `/api/projects`, `/api/todos/*`. |
 | Auth & Host Authority | [src/dashboard/auth.ts](../src/dashboard/auth.ts), [src/dashboard/authority.ts](../src/dashboard/authority.ts) | Password hash (`scrypt`), session cookie HMAC, rate limit đăng nhập, kiểm tra `Host`/`Origin` cho loopback, LAN và `--public-host`. |
 | AX Parity (Agent-facing) | [src/dashboard/ax.ts](../src/dashboard/ax.ts) | Chiếu snapshot sang bucket (`approve`, `problem`, `running`, `closed`), slim JSON (`?view=todos`), Markdown (`/api/state.md`, `/api/todos/:id.md`, `?format=md`) và `/llms.txt`. |
 | Background Runner & SSE | [src/dashboard/runner.ts](../src/dashboard/runner.ts), [src/dashboard/sse.ts](../src/dashboard/sse.ts), [src/dashboard/runs.ts](../src/dashboard/runs.ts), [src/dashboard/models.ts](../src/dashboard/models.ts) | Gọi `intec todo run` định kỳ (không chặn event loop HTTP), phát SSE khi queue/runs đổi, đọc `runs/*.json`, cache danh sách model từ `pi`. |
 | Daemon & OS Service | [src/dashboard/daemon.ts](../src/dashboard/daemon.ts), [src/dashboard/service.ts](../src/dashboard/service.ts), [src/dashboard/ports.ts](../src/dashboard/ports.ts), [src/dashboard/projects-api.ts](../src/dashboard/projects-api.ts) | Quản lý PID/log/shutdown (`web start|stop|status|logs`), sinh unit `systemd` / `launchd` / Windows Task Scheduler (ghim đường dẫn `orca` và `pi`). |
 
-### 2.3 Giao diện Web, Extensions, Skills & Bridge
+### 2.3 Giao diện Web, Extensions, Skills & Evals
 
 - **Frontend Control Room (`web/src/`):** Thiết kế theo [DESIGN.md](../DESIGN.md). Entry tại [web/src/App.tsx](../web/src/App.tsx) với 4 trang: `overview` (`Cần bạn xử lý`), `todos` (`Todos`), `projects` (`Dự án`), `settings` (`Cài đặt`), kèm `TodoDrawer`, `CommandPalette` (`Ctrl/Cmd+K`), `AddProjectDialog` và `PwaInstallBanner`. Logic lọc/bucket tại [web/src/lib/dashboard.ts](../web/src/lib/dashboard.ts) giữ đồng bộ hành vi với [src/dashboard/ax.ts](../src/dashboard/ax.ts) (được khóa bởi test parity).
 - **Pi Extensions (`extensions/`):** [intec-status](../extensions/intec-status/index.ts), [intec-guard](../extensions/intec-guard/index.ts), [pi-footer-cache-tps.ts](../extensions/pi-footer-cache-tps.ts).
 - **Skills (`skills/`):** Toàn bộ danh mục và target harness khai báo tại [kit.manifest.json](../kit.manifest.json).
-- **Bridge (`packages/mausbot-orca/`):** Xem [packages/mausbot-orca/README.md](../packages/mausbot-orca/README.md).
 - **Evals (`evals/`):** Live browser/API eval cho dashboard tại [evals/intec-web/live.mjs](../evals/intec-web/live.mjs) và bộ eval cho skill `vt-fastendpoint` tại [evals/vt-fastendpoint/](../evals/vt-fastendpoint/).
 
 ---
