@@ -297,7 +297,9 @@ export function mergeRun(file: string, next: RunRecord): RunRecord {
     configuredEffort: previous.configuredEffort ?? next.configuredEffort ?? null,
     report: next.report ?? (previous.report ?? null),
     reportMissing: next.reportMissing || previous.reportMissing === true,
-    violations: next.violations.length ? next.violations : previousViolations(previous.violations),
+    violations: previousViolations(previous.violations).length >= next.violations.length
+      ? previousViolations(previous.violations)
+      : next.violations,
     // A terminal phase (report, missing report) is the guard's answer; a later tick must not
     // downgrade it back to "working" just because the agent process is still alive.
     phase: terminalPhase(previous.phase) ? (previous.phase as RunPhase) : next.phase,

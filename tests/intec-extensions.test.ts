@@ -333,6 +333,97 @@ describe('intec-guard', () => {
     expect(blocked.reason).toMatch(/model-guard/);
     expect(readRun(home, 4)?.phase).toBe('failed');
   });
+
+  it('recovers via turn_start and tool_call when the runs file appears after before_agent_start', async () => {
+    const switched: unknown[] = [];
+    let activeModel = { provider: 'qwen', id: 'drifted-model' };
+    const guard = fakePi({
+      setModel: async (model) => {
+        switched.push(model);
+        activeModel = model as { provider: string; id: string };
+        return true;
+      },
+    });
+    intecGuard(guard.pi);
+
+    const liveCtx = {
+      ...ctx(),
+      get model() {
+        return activeModel;
+      },
+      modelRegistry: {
+        getAvailable: () => [{ provider: 'litellm', id: 'wanted-model' }],
+      },
+    };
+
+    // At session_start and before_agent_start the runs file does not exist yet.
+    await guard.emit('session_start', { reason: 'startup' }, liveCtx);
+    await guard.emit('before_agent_start', {}, liveCtx);
+    expect(switched).toEqual([]);
+
+    // intec-status creates the runs file afterwards.
+    seedTodo({ model: 'litellm/wanted-model', effort: 'high' });
+    const status = fakePi();
+    intecStatus(status.pi);
+    await status.emit('before_agent_start', {}, liveCtx);
+
+    // turn_start catches the new record and switches back before the turn runs.
+    await guard.emit('turn_start', {}, liveCtx);
+    expect(switched).toEqual([{ provider: 'litellm', id: 'wanted-model' }]);
+    expect(activeModel).toEqual({ provider: 'litellm', id: 'wanted-model' });
+
+    // Even if another extension drifts the model again before tool_call, tool_call restores it once.
+    activeModel = { provider: 'qwen', id: 'drifted-again' };
+    const allowed = await guard.emit('tool_call', {
+      toolName: 'write',
+      input: { path: path.join(worktree, 'src', 'ok.ts'), content: 'x' },
+    }, liveCtx);
+    expect(allowed).toBeUndefined();
+    expect(switched).toHaveLength(2);
+    expect(activeModel).toEqual({ provider: 'litellm', id: 'wanted-model' });
+  });
+
+  it('restores configuredModel on model_select drift and keeps new guard violations across status flushes', async () => {
+    seedTodo({ model: 'litellm/wanted-model', effort: 'high' });
+    let activeModel = { provider: 'litellm', id: 'wanted-model' };
+    const liveCtx = {
+      ...ctx(),
+      get model() {
+        return activeModel;
+      },
+      modelRegistry: {
+        getAvailable: () => [{ provider: 'litellm', id: 'wanted-model' }],
+      },
+    };
+
+    const status = fakePi();
+    intecStatus(status.pi);
+    await status.emit('session_start', { reason: 'startup' }, liveCtx);
+
+    const switched: unknown[] = [];
+    const guard = fakePi({
+      setModel: async (model) => {
+        switched.push(model);
+        activeModel = model as { provider: string; id: string };
+        // Re-emitting model_select during setModel must not recurse.
+        await guard.emit('model_select', { model }, liveCtx);
+        return true;
+      },
+    });
+    intecGuard(guard.pi);
+
+    activeModel = { provider: 'qwen', id: 'hijacked' };
+    await guard.emit('model_select', { model: activeModel }, liveCtx);
+    expect(switched).toEqual([{ provider: 'litellm', id: 'wanted-model' }]);
+    expect(activeModel).toEqual({ provider: 'litellm', id: 'wanted-model' });
+
+    // Violation 1 -> status flush -> Violation 2 -> status flush must keep both violations.
+    await guard.emit('tool_call', { toolName: 'write', input: { path: path.join(outside, 'a.txt') } }, liveCtx);
+    await status.emit('agent_end', {}, liveCtx);
+    await guard.emit('tool_call', { toolName: 'write', input: { path: path.join(outside, 'b.txt') } }, liveCtx);
+    await status.emit('agent_end', {}, liveCtx);
+    expect(readRun(home, 4)?.violations).toHaveLength(2);
+  });
 });
 describe('worker and reviewer roles', () => {
   const reviewerCtx = (overrides: Record<string, unknown> = {}) => ({
