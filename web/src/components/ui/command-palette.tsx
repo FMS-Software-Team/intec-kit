@@ -253,9 +253,9 @@ export function CommandPalette({
                     <Icon size={15} className={isSelected ? 'shrink-0 text-accent' : 'shrink-0 text-ink-faint'} />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-[13px] font-medium text-ink">{item.label}</span>
-                      {item.hint ? <span className="block truncate text-[11px] text-ink-faint">{item.hint}</span> : null}
+                      {item.hint ? <span className="block truncate text-xs text-ink-faint">{item.hint}</span> : null}
                     </span>
-                    <span className="shrink-0 rounded border border-line bg-sunken px-1.5 py-0.5 text-[10px] text-ink-faint">
+                    <span className="shrink-0 rounded border border-line bg-sunken px-1.5 py-0.5 text-[11px] text-ink-faint">
                       {item.group}
                     </span>
                   </button>

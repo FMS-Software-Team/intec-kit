@@ -292,7 +292,7 @@ export function TodosPage({
         />
       )}
 
-      <p className="text-[11px] text-ink-faint">
+      <p className="text-xs text-ink-faint">
         Web không tạo todo: dùng <code className="font-mono text-ink-dim">/advise-dispatch</code> trong pi, rồi duyệt, huỷ hoặc retry tại đây.
       </p>
     </section>

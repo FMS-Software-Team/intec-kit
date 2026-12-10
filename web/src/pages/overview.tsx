@@ -120,7 +120,7 @@ function Stat({
         'hover:border-line-strong hover:bg-panel-2/70',
       )}
     >
-      <div className={`flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider ${tone}`}>
+      <div className={`flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider ${tone}`}>
         {icon} <span className="truncate">{label}</span>
       </div>
       <div className="mt-1 text-2xl font-semibold tracking-tight text-ink num">{value}</div>
@@ -134,7 +134,7 @@ export function SectionHead({ title, count, action }: { title: string; count?: n
       <h2 className="flex items-center gap-2 text-sm font-semibold tracking-tight text-ink">
         {title}
         {count === undefined ? null : (
-          <span className="rounded bg-panel-2 px-1.5 py-0.5 text-[11px] font-medium text-ink-dim num">
+          <span className="rounded bg-panel-2 px-1.5 py-0.5 text-xs font-medium text-ink-dim num">
             {count}
           </span>
         )}

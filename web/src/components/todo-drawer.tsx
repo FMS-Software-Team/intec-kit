@@ -266,7 +266,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
                 <Copy size={12} /> Chép tóm tắt
               </Button>
             </div>
-            <span className="text-[11px] text-ink-faint num">
+            <span className="text-xs text-ink-faint num">
               Cập nhật {relative(run?.updatedAt ?? todo.createdAt)}
             </span>
           </div>
@@ -277,7 +277,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
             <status.Icon size={15} className={cn('mt-0.5 shrink-0', TONE_CLASS[status.tone])} />
             <div className="min-w-0">
               <div className={cn('text-xs font-semibold', TONE_CLASS[status.tone])}>{status.label}</div>
-              {status.hint ? <div className="mt-0.5 text-[11px] text-ink-dim">{status.hint}</div> : null}
+              {status.hint ? <div className="mt-0.5 text-xs text-ink-dim">{status.hint}</div> : null}
               {todo.error ? <div className="mt-1 text-xs text-danger">{todo.error}</div> : null}
             </div>
           </section>
@@ -289,13 +289,13 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
                 {todo.notifyGaveUp ? 'Đã bỏ báo chat openmausbot' : 'Không báo được chat openmausbot'}
               </div>
               <p className="mt-1 break-words text-ink-dim">{todo.notifyError}</p>
-              <p className="mt-1 text-[11px] text-ink-faint num">
+              <p className="mt-1 text-xs text-ink-faint num">
                 Đã thử {todo.notifyAttempts ?? 0} lần
                 {todo.lastNotifyAt ? ` · lần cuối ${relative(todo.lastNotifyAt)}` : ''}
                 {todo.notifyThread ? ` · thread ${todo.notifyThread}` : ''}
               </p>
               {todo.notifyGaveUp ? (
-                <p className="mt-1 text-[11px] text-ink-faint">
+                <p className="mt-1 text-xs text-ink-faint">
                   Hết lượt thử nên queue không gửi lại. Xử lý thread rồi xoá
                   {' '}<code className="font-mono">notifyGaveUp</code> khỏi todo trong
                   {' '}<code className="font-mono">~/.config/intec/todos.yaml</code> nếu muốn báo lại.
@@ -338,20 +338,20 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
 
           <section className="rounded-lg border border-line bg-sunken p-3">
             <div className="mb-2 flex items-center justify-between gap-2">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-ink-faint">
+              <span className="text-xs font-medium uppercase tracking-wider text-ink-faint">
                 Chính sách Model
               </span>
               {modelBadge()}
             </div>
             <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
               <div>
-                <div className="text-[11px] text-ink-faint">Model cấu hình</div>
+                <div className="text-xs text-ink-faint">Model cấu hình</div>
                 <div className="truncate font-mono text-ink" title={configuredModel ?? undefined}>
                   {configuredModel ?? 'Chưa cấu hình (sẽ bị chặn)'}
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-ink-faint">Model thực tế</div>
+                <div className="text-xs text-ink-faint">Model thực tế</div>
                 <div
                   className={cn('truncate font-mono', modelDrift ? 'text-attention' : 'text-ink-dim')}
                   title={actualModel ?? undefined}
@@ -368,13 +368,13 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
               <Badge tone="accent">{run?.runner ?? todo.agent}</Badge>
             </Field>
             <Field label="Orca session">
-              <span className="font-mono text-[11px]">{todo.orcaSessionId ?? 'Chưa có'}</span>
+              <span className="font-mono text-xs">{todo.orcaSessionId ?? 'Chưa có'}</span>
             </Field>
             <Field label="Bắt đầu">
               <span className="num">{relative(run?.startedAt ?? todo.createdAt)}</span>
             </Field>
             <div className="col-span-2">
-              <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-ink-faint">
+              <div className="flex items-center justify-between text-xs uppercase tracking-wider text-ink-faint">
                 <span>Token / context</span>
                 <span className="font-mono text-ink-dim num">{tokens ?? 'Chưa có'}</span>
               </div>
@@ -391,26 +391,26 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
               )}
             </div>
             <div className="col-span-2">
-              <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-ink-faint">
+              <div className="flex items-center justify-between text-xs uppercase tracking-wider text-ink-faint">
                 <span>Worktree chính</span>
                 {todo.worktreePath ? (
                   <button
                     type="button"
                     onClick={() => void copy('đường dẫn worktree', todo.worktreePath!)}
-                    className="inline-flex cursor-pointer items-center gap-1 text-[11px] normal-case text-ink-dim hover:text-accent"
+                    className="inline-flex cursor-pointer items-center gap-1 text-xs normal-case text-ink-dim hover:text-accent"
                   >
                     <Copy size={11} /> Chép
                   </button>
                 ) : null}
               </div>
-              <div className="mt-0.5 break-all font-mono text-[11px] text-ink-dim">
+              <div className="mt-0.5 break-all font-mono text-xs text-ink-dim">
                 {todo.worktreePath ?? 'Chưa tạo'}
               </div>
             </div>
             {todo.worktrees?.length ? (
               <div className="col-span-2">
-                <div className="text-[11px] uppercase tracking-wider text-ink-faint">Worktree phụ</div>
-                <div className="mt-0.5 break-all font-mono text-[11px] text-ink-dim">
+                <div className="text-xs uppercase tracking-wider text-ink-faint">Worktree phụ</div>
+                <div className="mt-0.5 break-all font-mono text-xs text-ink-dim">
                   {todo.worktrees.join(', ')}
                 </div>
               </div>
@@ -425,12 +425,12 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
               ) : null}
               {todo.prUrl ? (
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] uppercase tracking-wider text-ink-faint">Pull request</span>
+                  <span className="text-xs uppercase tracking-wider text-ink-faint">Pull request</span>
                   <a
                     href={todo.prUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="min-w-0 truncate font-mono text-[11px] text-accent underline-offset-2 hover:underline"
+                    className="min-w-0 truncate font-mono text-xs text-accent underline-offset-2 hover:underline"
                   >
                     {todo.prUrl}
                   </a>
@@ -456,7 +456,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
                 />
               ) : null}
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
-                <span className="text-[11px] uppercase tracking-wider text-ink-faint">Lệnh cho todo này</span>
+                <span className="text-xs uppercase tracking-wider text-ink-faint">Lệnh cho todo này</span>
                 <div className="flex flex-wrap gap-1">
                   <Button size="sm" variant="ghost" onClick={() => void copy('lệnh approve', `intec todo approve ${todo.id}`)}>
                     <Copy size={11} /> approve
@@ -466,7 +466,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
                   </Button>
                 </div>
               </div>
-              <p className="text-[11px] text-ink-faint">
+              <p className="text-xs text-ink-faint">
                 Link mở trong tab mới; lệnh chép vào clipboard để dán vào terminal.
               </p>
             </div>
@@ -475,7 +475,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
           {run?.lastActivity ? (            <section>
               <SectionTitle>Hoạt động cuối</SectionTitle>
               <p className="rounded-md border border-line bg-sunken px-3 py-2 text-xs text-ink-dim">
-                <span className="font-mono text-[11px] text-accent">{run.lastActivity.type}</span> · {run.lastActivity.label} ·{' '}
+                <span className="font-mono text-xs text-accent">{run.lastActivity.type}</span> · {run.lastActivity.label} ·{' '}
                 <span className="num text-ink-faint">{relative(run.lastActivity.at)}</span>
               </p>
             </section>
@@ -529,7 +529,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
                   className="w-full resize-y rounded-md border border-line bg-panel px-2.5 py-2 text-xs text-ink placeholder:text-ink-faint"
                 />
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] text-ink-faint">
+                  <span className="text-xs text-ink-faint">
                     Worker cũ nhận qua terminal của nó, hoặc một agent mới chạy tiếp trong worktree này.
                   </span>
                   <Button
@@ -554,7 +554,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
                     key={`${followUp.at}-${index}`}
                     className="rounded-md border border-line bg-sunken px-3 py-2 text-xs"
                   >
-                    <div className="mb-1 flex items-center gap-2 text-[11px] text-ink-faint">
+                    <div className="mb-1 flex items-center gap-2 text-xs text-ink-faint">
                       <Badge tone="neutral">{followUp.via === 'terminal' ? 'terminal' : 'agent mới'}</Badge>
                       <span className="num">{relative(followUp.at)}</span>
                     </div>
@@ -572,7 +572,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
                 {run.violations.map((violation, index) => (
                   <li
                     key={`${violation.at}-${index}`}
-                    className="rounded-md border border-danger/35 bg-danger/8 px-3 py-2 text-[11px]"
+                    className="rounded-md border border-danger/35 bg-danger/8 px-3 py-2 text-xs"
                   >
                     <span className="font-mono font-semibold text-danger">{violation.tool}</span> · {violation.reason}
                     <div className="mt-0.5 break-all font-mono text-ink-faint">{violation.path}</div>
@@ -672,11 +672,11 @@ function ReviewBlock({ review, reviewRun }: { review: TodoReview; reviewRun?: Ru
         <span className="text-ink-faint num">{review.round} lượt</span>
         <span className="text-ink-faint num">attempt {review.attempt}</span>
         {reviewRun?.configuredModel ? (
-          <span className="font-mono text-[11px] text-ink-faint">reviewer {reviewRun.configuredModel}</span>
+          <span className="font-mono text-xs text-ink-faint">reviewer {reviewRun.configuredModel}</span>
         ) : null}
       </div>
       {review.logPath ? (
-        <p className="truncate font-mono text-[11px] text-ink-faint" title={review.logPath}>
+        <p className="truncate font-mono text-xs text-ink-faint" title={review.logPath}>
           log {review.logPath}{review.pid === undefined ? '' : ` · pid ${review.pid}`}
         </p>
       ) : null}
@@ -692,7 +692,7 @@ function ReviewBlock({ review, reviewRun }: { review: TodoReview; reviewRun?: Ru
               key={`${mail.at}-${index}`}
               className="rounded-md border border-line bg-sunken px-3 py-2 text-xs"
             >
-              <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-ink-faint">
+              <div className="mb-1 flex flex-wrap items-center gap-2 text-xs text-ink-faint">
                 <Badge tone={mail.from === 'reviewer' ? 'progress' : 'neutral'}>{mail.from}</Badge>
                 <span className="font-mono text-accent">{mail.kind}</span>
                 {mail.blocking === undefined ? null : (
@@ -763,8 +763,8 @@ function CopyRow({
 }) {
   return (
     <div className="flex items-center justify-between gap-2">
-      <span className="shrink-0 text-[11px] uppercase tracking-wider text-ink-faint">{label}</span>
-      <span className={cn('min-w-0 flex-1 truncate text-right text-ink-dim', mono && 'font-mono text-[11px]')} title={value}>
+      <span className="shrink-0 text-xs uppercase tracking-wider text-ink-faint">{label}</span>
+      <span className={cn('min-w-0 flex-1 truncate text-right text-ink-dim', mono && 'font-mono text-xs')} title={value}>
         {value}
       </span>
       <button
@@ -781,13 +781,13 @@ function CopyRow({
 }
 
 function SectionTitle({ children }: { children: React.ReactNode }) {
-  return <h3 className="mb-1.5 text-[11px] font-medium uppercase tracking-wider text-ink-faint">{children}</h3>;
+  return <h3 className="mb-1.5 text-xs font-medium uppercase tracking-wider text-ink-faint">{children}</h3>;
 }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="min-w-0">
-      <div className="text-[11px] uppercase tracking-wider text-ink-faint">{label}</div>
+      <div className="text-xs uppercase tracking-wider text-ink-faint">{label}</div>
       <div className="mt-0.5 truncate text-xs text-ink-dim">{children}</div>
     </div>
   );
@@ -852,7 +852,7 @@ function PreviewSection({
     <section className="space-y-3 rounded-lg border border-line bg-sunken p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[11px] font-medium uppercase tracking-wider text-ink-faint">
+          <span className="text-xs font-medium uppercase tracking-wider text-ink-faint">
             Docker Preview
           </span>
           {preview ? <Badge tone={phaseTone}>{phaseLabel}</Badge> : null}
@@ -880,12 +880,12 @@ function PreviewSection({
         <div className="space-y-2 rounded-md border border-line bg-panel px-3 py-2.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0 flex-1">
-              <div className="text-[11px] uppercase tracking-wider text-ink-faint">URL Preview</div>
-              <div className="mt-0.5 truncate font-mono text-[11px] text-ink-dim" title={previewUrl}>
+              <div className="text-xs uppercase tracking-wider text-ink-faint">URL Preview</div>
+              <div className="mt-0.5 truncate font-mono text-xs text-ink-dim" title={previewUrl}>
                 {previewUrl}
               </div>
               {basicAuthUser ? (
-                <div className="mt-0.5 text-[11px] text-ink-faint">
+                <div className="mt-0.5 text-xs text-ink-faint">
                   Tài khoản: <code className="font-mono text-ink-dim">{basicAuthUser}</code>
                 </div>
               ) : null}
@@ -903,7 +903,7 @@ function PreviewSection({
           </div>
 
           {previewAccessError ? (
-            <p className="rounded border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-[11px] text-danger">
+            <p className="rounded border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-xs text-danger">
               {previewAccessError}
             </p>
           ) : null}
@@ -919,7 +919,7 @@ function PreviewSection({
                 >
                   <ExternalLink size={13} /> Mở tab preview
                 </a>
-                <span className="text-[11px] text-ink-faint">
+                <span className="text-xs text-ink-faint">
                   Basic auth không gắn vào URL
                 </span>
               </div>
@@ -932,8 +932,8 @@ function PreviewSection({
               />
 
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="shrink-0 text-[11px] uppercase tracking-wider text-ink-faint">Mật khẩu</span>
-                <span className="min-w-0 flex-1 truncate text-right font-mono text-[11px] text-ink-dim">
+                <span className="shrink-0 text-xs uppercase tracking-wider text-ink-faint">Mật khẩu</span>
+                <span className="min-w-0 flex-1 truncate text-right font-mono text-xs text-ink-dim">
                   {showPassword ? previewAccess.password : '••••••••••••'}
                 </span>
                 <div className="flex items-center gap-1">
@@ -960,11 +960,11 @@ function PreviewSection({
           ) : null}
         </div>
       ) : (
-        <p className="text-[11px] text-ink-faint">Chưa có URL preview đang hoạt động.</p>
+        <p className="text-xs text-ink-faint">Chưa có URL preview đang hoạt động.</p>
       )}
 
       {preview ? (
-        <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
           <div className="rounded border border-line bg-panel px-2 py-1.5">
             <span className="text-ink-faint">Lint</span>
             <div className="font-mono text-ink-dim num">{preview.counters?.lint ?? 0}/5</div>
@@ -985,7 +985,7 @@ function PreviewSection({
       ) : null}
 
       {preview?.imageDigest || preview?.headSha ? (
-        <div className="space-y-1 text-[11px] text-ink-faint">
+        <div className="space-y-1 text-xs text-ink-faint">
           {preview.headSha ? (
             <div className="truncate font-mono" title={preview.headSha}>
               sha: {preview.headSha.slice(0, 12)}
@@ -1040,7 +1040,7 @@ function PreviewSection({
         {logOpen ? (
           <div className="mt-2.5 space-y-2">
             {logData ? (
-              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
                 <Badge tone="neutral" className="num">Vòng {logData.round}</Badge>
                 {logData.truncated ? (
                   <Badge tone="attention">Đã cắt bớt (2 MB cuối)</Badge>

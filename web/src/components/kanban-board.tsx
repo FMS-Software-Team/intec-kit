@@ -182,14 +182,14 @@ export function KanbanBoard({
                     <span className="truncate text-xs text-ink-dim">{KANBAN_COLUMN_LABELS[col]}</span>
                   </div>
                 </div>
-                <span className="num rounded bg-sunken px-1.5 py-0.5 font-mono text-[11px] text-ink-faint">
+                <span className="num rounded bg-sunken px-1.5 py-0.5 font-mono text-xs text-ink-faint">
                   {colCards.length}
                 </span>
               </header>
 
               <div className="flex flex-1 flex-col gap-2.5">
                 {colCards.length === 0 ? (
-                  <p className="rounded border border-dashed border-line/70 px-2.5 py-4 text-center text-[11px] text-ink-faint">
+                  <p className="rounded border border-dashed border-line/70 px-2.5 py-4 text-center text-xs text-ink-faint">
                     Trống
                   </p>
                 ) : (
@@ -224,15 +224,15 @@ export function KanbanBoard({
                             onClick={() => onOpen(todo)}
                             className="min-w-0 flex-1 cursor-pointer text-left"
                           >
-                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-ink-faint">
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-faint">
                               <span className="num font-mono text-ink-dim">#{todo.id}</span>
                               {todo.projects.map((p) => (
-                                <span key={p} className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[10px] text-accent">
+                                <span key={p} className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[11px] text-accent">
                                   {p}
                                 </span>
                               ))}
                               {card.round > 0 || lifecycleState === 'testing' || lifecycleState === 'fixing' ? (
-                                <span className="num rounded bg-sunken px-1.5 py-0.5 font-mono text-[10px] text-ink-dim">
+                                <span className="num rounded bg-sunken px-1.5 py-0.5 font-mono text-[11px] text-ink-dim">
                                   vòng {Math.min(card.round, card.maxRounds)}/{card.maxRounds}
                                 </span>
                               ) : null}
@@ -243,7 +243,7 @@ export function KanbanBoard({
                           </button>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-ink-dim">
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-dim">
                           <Badge tone={lifecycleState === 'blocked' ? 'danger' : lifecycleState === 'ready' ? 'accent' : 'progress'}>
                             {previewPhaseLabel(lifecycleState, card.round, card.maxRounds)}
                           </Badge>
@@ -255,16 +255,16 @@ export function KanbanBoard({
                           ) : null}
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] text-ink-faint">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-xs text-ink-faint">
                           <span>{todo.agent}</span>
                           {model ? <span className="truncate max-w-[160px] text-ink-dim">{model}</span> : null}
-                          <span className="ml-auto inline-flex items-center gap-1 text-[10px]">
-                            <Clock size={10} /> {relative(todo.run?.lastActivity?.at ?? todo.createdAt)}
+                          <span className="ml-auto inline-flex items-center gap-1 text-[11px]">
+                            <Clock size={11} /> {relative(todo.run?.lastActivity?.at ?? todo.createdAt)}
                           </span>
                         </div>
 
                         {card.previewUrl ? (
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-line bg-sunken px-2 py-1.5 text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-line bg-sunken px-2 py-1.5 text-xs">
                             <a
                               href={card.previewUrl}
                               target="_blank"
@@ -274,7 +274,7 @@ export function KanbanBoard({
                               <ExternalLink size={11} /> Mở preview
                             </a>
                             {card.basicAuthUser ? (
-                              <span className="font-mono text-[10px] text-ink-dim">
+                              <span className="font-mono text-xs text-ink-dim">
                                 user: {card.basicAuthUser}
                               </span>
                             ) : null}
@@ -282,7 +282,7 @@ export function KanbanBoard({
                         ) : null}
 
                         {phaseEntries.length > 0 ? (
-                          <div className="flex flex-wrap gap-1 font-mono text-[10px] text-ink-faint">
+                          <div className="flex flex-wrap gap-1 font-mono text-[11px] text-ink-faint">
                             {phaseEntries.map(([phase, ms]) => (
                               <span key={phase} className="rounded bg-sunken px-1.5 py-0.5 num">
                                 {phase}: {formatPhaseDuration(ms)}
@@ -294,7 +294,7 @@ export function KanbanBoard({
                         {res ? (
                           <div
                             className={cn(
-                              'flex flex-wrap items-center gap-2 rounded border px-2 py-1 font-mono text-[10px] num',
+                              'flex flex-wrap items-center gap-2 rounded border px-2 py-1 font-mono text-[11px] num',
                               warnBadgeTone(res.warnLevel),
                             )}
                           >
@@ -312,11 +312,11 @@ export function KanbanBoard({
                         ) : null}
 
                         {blockedReason || (col === 'Blocked' && blockedMessage) ? (
-                          <div className="flex items-start gap-1.5 rounded border border-danger/30 bg-danger/10 px-2 py-1.5 text-[11px] text-danger">
+                          <div className="flex items-start gap-1.5 rounded border border-danger/30 bg-danger/10 px-2 py-1.5 text-xs text-danger">
                             <ShieldAlert size={13} className="mt-0.5 shrink-0" />
                             <div className="min-w-0">
                               <div className="font-medium">{blockedReasonLabel(blockedReason)}</div>
-                              {blockedMessage ? <p className="line-clamp-2 text-[10px] text-ink-dim">{blockedMessage}</p> : null}
+                              {blockedMessage ? <p className="line-clamp-2 text-xs text-ink-dim">{blockedMessage}</p> : null}
                             </div>
                           </div>
                         ) : null}

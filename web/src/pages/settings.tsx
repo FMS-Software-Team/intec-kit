@@ -335,7 +335,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
               {pinnedProjects.length} project đang ghim model riêng trong{' '}
               <code className="font-mono">~/.config/intec/projects.yaml</code> (ưu tiên cao hơn mặc định ở đây):
             </p>
-            <ul className="mt-1.5 space-y-0.5 font-mono text-[11px] text-ink-dim">
+            <ul className="mt-1.5 space-y-0.5 font-mono text-xs text-ink-dim">
               {pinnedProjects.map((p) => (
                 <li key={p.name}>
                   <span className="font-medium text-ink">{p.name}</span>
@@ -354,7 +354,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 Model mặc định <span className="text-danger">*</span>
               </label>
               <div className="flex items-center gap-2">
-                <span className="text-[11px] text-ink-faint num">
+                <span className="text-xs text-ink-faint num">
                   {catalogue ? `${catalogue.models.length} model · cập nhật ${relative(catalogue.fetchedAt)}` : 'Đang tải danh sách'}
                 </span>
                 <Button size="sm" variant="ghost" disabled={loadingModels} onClick={() => void refreshModels()}>
@@ -373,7 +373,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
               clearLabel="Chưa cấu hình (chặn chạy agent)"
             />
             {catalogue?.error ? <p className="mt-1.5 text-xs text-attention">{catalogue.error}</p> : null}
-            <p id="model-help" className="mt-1.5 text-[11px] text-ink-faint">
+            <p id="model-help" className="mt-1.5 text-xs text-ink-faint">
               Danh sách đọc từ <code className="font-mono">pi --list-models</code> và cache cục bộ. Hỗ trợ tìm nhiều từ khoá (vd: <code className="font-mono">litellm gpt</code>).
             </p>
           </div>
@@ -386,7 +386,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
               options={EFFORTS.map((option) => ({ value: option.value, label: option.label }))}
               onChange={setEffort}
             />
-            <p className="mt-1.5 text-[11px] text-ink-faint">
+            <p className="mt-1.5 text-xs text-ink-faint">
               Pi map effort sang <code className="font-mono">--thinking</code> khi khởi chạy worktree.
             </p>
           </div>
@@ -401,7 +401,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 onChange={setReviewEnabled}
               />
             </div>
-            <p className="text-[11px] text-ink-faint">
+            <p className="text-xs text-ink-faint">
               {reviewEnabled
                 ? 'Đang bật: mỗi todo xong được reviewer thứ hai trong cùng worktree đọc lại diff và trao đổi mail với worker tới khi cả hai chốt.'
                 : 'Đang tắt: todo xong sẽ vào thẳng danh sách chờ duyệt, không có vòng review thứ hai.'}{' '}
@@ -421,7 +421,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 onChange={(event) => setReviewRounds(event.target.value)}
                 className="w-20 text-center font-mono num"
               />
-              <p className="mt-1.5 text-[11px] text-ink-faint">
+              <p className="mt-1.5 text-xs text-ink-faint">
                 {REVIEW_ROUNDS_MIN}–{REVIEW_ROUNDS_MAX}; chạm trần thì review dừng ở <code className="font-mono">blocked</code> để người xem.
               </p>
             </div>
@@ -444,7 +444,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 <label htmlFor="review-model-combobox" className="text-xs font-medium text-ink">
                   Model review
                 </label>
-                <span className="text-[11px] text-ink-faint">Trống: dùng model của todo</span>
+                <span className="text-xs text-ink-faint">Trống: dùng model của todo</span>
               </div>
               <Combobox
                 id="review-model-combobox"
@@ -499,7 +499,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 <Plus size={14} />
               </Button>
             </div>
-            <p className="mt-1.5 text-[11px] text-ink-faint">
+            <p className="mt-1.5 text-xs text-ink-faint">
               Trường <code className="font-mono">maxParallel</code> trong <code className="font-mono">todos.yaml</code>; mục chờ phụ thuộc không chiếm slot.
             </p>
           </div>
@@ -507,7 +507,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
           <div className="space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
             <div>
               <span className="block text-xs font-medium text-ink">Lịch chạy</span>
-              <p className="mt-1 text-[11px] text-ink-faint">
+              <p className="mt-1 text-xs text-ink-faint">
                 Nhịp và khung giờ <code className="font-mono">intec web</code> giao việc cho agent. Giá trị đọc lại mỗi lượt, nên đổi xong không cần restart service.
               </p>
             </div>
@@ -525,7 +525,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 onChange={(event) => setIntervalSeconds(event.target.value)}
                 className="w-24 text-center font-mono num"
               />
-              <p className="mt-1.5 text-[11px] text-ink-faint">
+              <p className="mt-1.5 text-xs text-ink-faint">
                 {TIMER_INTERVAL_MIN}–{TIMER_INTERVAL_MAX} giây; mặc định 90.
               </p>
             </div>
@@ -541,7 +541,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 placeholder="08:00-18:00"
                 className="w-40 font-mono"
               />
-              <p className="mt-1.5 text-[11px] text-ink-faint">
+              <p className="mt-1.5 text-xs text-ink-faint">
                 Giờ máy, dạng <code className="font-mono">HH:MM-HH:MM</code>; qua đêm được (<code className="font-mono">22:00-06:00</code>).
                 Để trống = chạy 24/7. Ngoài khung, todo chỉ chờ lâu hơn chứ không mất việc.
               </p>
@@ -550,7 +550,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
 
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-sunken px-3 py-2.5">
             <div>
-              <span className="block text-[11px] uppercase tracking-wider text-ink-faint">Runner được phép</span>
+              <span className="block text-xs uppercase tracking-wider text-ink-faint">Runner được phép</span>
               <span className="text-xs text-ink-dim">
                 Hỗ trợ: {snapshot.settings.allowedRunners.join(', ')}
               </span>
@@ -569,7 +569,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
               placeholder="Để trống nếu không báo về chat"
               className="font-mono"
             />
-            <p className="mt-1.5 text-[11px] text-ink-faint">
+            <p className="mt-1.5 text-xs text-ink-faint">
               Todo tạo bằng <code className="font-mono">intec todo add</code> mà không truyền{' '}
               <code className="font-mono">--notify-thread</code> sẽ báo về thread này khi xong, lỗi hoặc cần bạn trả lời.
               Để trống thì không báo.
@@ -656,12 +656,12 @@ function InstallSection() {
         ) : null}
 
         {!isInstalled && dismissed ? (
-          <p className="text-[11px] text-ink-faint">
+          <p className="text-xs text-ink-faint">
             Bạn đã đóng gợi ý cài ứng dụng. Mục này vẫn giữ cách cài lại bất cứ lúc nào.
           </p>
         ) : null}
 
-        <p className="text-[11px] text-ink-faint">
+        <p className="text-xs text-ink-faint">
           PWA chỉ hoạt động trên HTTPS hoặc localhost; mở qua địa chỉ HTTP trong mạng LAN sẽ không cài được.
         </p>
       </div>
