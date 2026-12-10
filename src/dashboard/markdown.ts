@@ -1,0 +1,118 @@
+import { mdCell, selectTodos, type TodoQuery } from "./ax.js";
+import { type Snapshot } from "./snapshot.js";
+
+export interface MarkdownOptions extends TodoQuery {
+  /** Page the Markdown answers, so a shared link reads as the page it came from. */
+  title?: string;
+  /** Render the rows as a table (page Markdown) instead of the one-line list (`/api/state.md`). */
+  table?: boolean;
+}
+
+/** `/api/state.md` (no options) keeps its exact old shape; the page variants pass options. */
+export function renderStateMarkdown(snap: Snapshot, options: MarkdownOptions = {}): string {
+  const defaultModel = snap.settings.defaults.model ?? 'CHƯA CẤU HÌNH (chặn chạy agent)';
+  const defaultEffort = snap.settings.defaults.effort ?? 'mặc định';
+  const review = snap.settings.defaults.review;
+  const reviewLine = review?.enabled
+    ? `on (${review.rounds ?? 4} rounds, agent ${review.agent ?? snap.settings.defaults.agent})`
+    : 'off';
+  const rows = options.filter || options.project || options.q || options.sort || options.dir
+    ? selectTodos(snap.todos, options)
+    : snap.todos;
+  const lines = [
+    options.title ? `# ${options.title}` : '# intec web snapshot',
+    '',
+    `- Generated: ${snap.generatedAt}`,
+    `- Runner: ${snap.settings.runner}`,
+    `- Default model: ${defaultModel}`,
+    `- Default effort: ${defaultEffort}`,
+    `- Review: ${reviewLine}`,
+    `- Max parallel: ${snap.settings.maxParallel}`,
+    `- Projects: ${snap.projects.length}`,
+    `- Todos: ${snap.todos.length}`,
+  ];
+  if (rows.length !== snap.todos.length || options.project || options.q || options.table) {
+    const filter = options.filter ?? 'all';
+    lines.push(`- Hiển thị: ${rows.length} todo (filter=${filter}${options.project ? `, project=${options.project}` : ''}${options.q ? `, q=${options.q}` : ''}, sort=${options.sort ?? 'id'} ${options.dir ?? 'desc'})`);
+  }
+  lines.push('', '## Todos', '');
+  if (rows.length === 0) {
+    lines.push(rows.length === snap.todos.length ? 'No todos in queue.' : 'Không có todo nào khớp bộ lọc này.');
+  } else if (options.table) {
+    lines.push('| # | Dự án | Tiêu đề | Trạng thái | Review | Cập nhật |');
+    lines.push('| --- | --- | --- | --- | --- | --- |');
+    for (const todo of rows) {
+      const review = todo.review?.state ?? '-';
+      lines.push(`| ${todo.id} | ${mdCell(todo.projects.join(', '))} | ${mdCell(todo.name)} | ${todo.state}${todo.run?.phase ? ` (${todo.run.phase})` : ''} | ${review} | ${todo.run?.lastActivity?.at ?? todo.createdAt} |`);
+    }
+    const withError = rows.filter((todo) => todo.error);
+    if (withError.length > 0) {
+      lines.push('', 'Lỗi:');
+      for (const todo of withError) lines.push(`- #${todo.id}: ${todo.error}`);
+    }
+  } else {
+    for (const todo of rows) {
+      const model = todo.run?.model ?? todo.runner?.model ?? todo.model ?? 'unconfigured';
+      const phase = todo.run?.phase ? ` (${todo.run.phase})` : '';
+      lines.push(`- #${todo.id} [${todo.state}${phase}] ${todo.name} | projects: ${todo.projects.join(', ')} | model: ${model}`);
+      if (todo.error) lines.push(`  - error: ${todo.error}`);
+    }
+  }
+  lines.push('', '## Projects', '');
+  if (snap.projects.length === 0) {
+    lines.push('No registered projects.');
+  } else {
+    for (const project of snap.projects) {
+      lines.push(`- ${project.name} (${project.role}): ${project.cwd} [cwd=${project.exists ? 'ok' : 'missing'}, orca=${project.inOrca ? 'ok' : 'missing'}]`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function renderLlmsTxt(snap: Snapshot): string {
+  return [
+    '# intec web',
+    '',
+    '> Loopback control dashboard for intec-kit per-machine projects, todo queue, and strict pi model enforcement.',
+    '',
+    `- Active default model: ${snap.settings.defaults.model ?? 'unconfigured (agent spawn blocked)'}`,
+    `- Runner: ${snap.settings.runner} (maxParallel=${snap.settings.maxParallel})`,
+    '',
+    '## Endpoints',
+    '',
+    '- [State JSON](/api/state): Current projects, todos, live runs, and settings snapshot.',
+    '- [State Markdown](/api/state.md): Machine-readable Markdown snapshot of queue and settings.',
+    '- [Dashboard Index Markdown](/index.md): Markdown summary of the dashboard.',
+    '- [Model Catalogue](/api/models): Cached list of available pi models from `pi --list-models`.',
+    '- [Capacity](/api/capacity): Host RAM, PSI, and the RSS/estimate of every live or stopped agent.',
+    '',
+    '## Actions',
+    '',
+    'Mọi action nhận `POST` và nằm sau phiên đăng nhập như mọi endpoint khác.',
+    '`approve`/`cancel`/`retry` không cần body và trả `{ ok: true, item }`; `send` bắt buộc body `{ "text": "..." }` và trả `{ ok: true }` (không có `item`). Lỗi trả `400 { ok: false, error }`.',
+    '',
+    '- `POST /api/todos/<id>/approve` — duyệt một todo `done`, trả thêm `unlocked` (các todo vừa đủ điều kiện chạy).',
+    '- `POST /api/todos/<id>/cancel` — huỷ một todo chưa đóng.',
+    '- `POST /api/todos/<id>/retry` — đưa todo `failed` về `ready` và xoá run cũ cùng các con trỏ worktree. Todo `blocked` không retry được qua HTTP (chỉ nhận `failed`); dùng `intec todo unblock <id>` rồi để worker nhận lại.',
+    '- `POST /api/todos/<id>/send` — giao thêm việc cho todo đã chạy, body JSON `{ "text": "..." }` (bắt buộc); server chạy `intec todo send` trong tiến trình con và trả output lỗi nguyên văn khi thất bại.',
+    '',
+    '## Events',
+    '',
+    '- `GET /api/events` — Server-Sent Events. Event mặc định `message` (không có `event:` riêng), mỗi khung là `data: <snapshot JSON đầy đủ>`; `retry: 2000` được gửi trước khung đầu.',
+    '- Cùng stream đó phát thêm event có tên `capacity` (tối đa mỗi 5 giây) với payload của `GET /api/capacity`.',
+    '- Khung đầu tiên là snapshot ngay khi kết nối; sau đó server chỉ đẩy khi snapshot đổi (poll `orca agent list` mỗi ~5 giây khi còn client).',
+    '- Cần cookie phiên như mọi endpoint; đóng kết nối khi client rời đi.',
+    '',
+    '## Formats',
+    '',
+    '- `GET /api/state` — snapshot đầy đủ (shape giữ nguyên cho web).',
+    '- `GET /api/state?fields=generatedAt,todos` — chỉ các trường được chọn; nhận `generatedAt, settings, projects, suggestions, todos, brokenRuns, errors, runner`.',
+    '- `GET /api/state?view=todos` — `{ generatedAt, todos }` rút gọn: `id, name, projects, state, attention, review.state, notify.error, updatedAt`.',
+    '- Nếu gửi cả `view=todos` và `fields`, `view=todos` thắng; muốn giảm payload cho một lượt duyệt nhiều todo thì gọi `?view=todos` trước rồi mới lấy `/api/todos/<id>.md` cho vài id cần đọc kỹ (mỗi lần gọi đều chạy `orca repo list` + `orca agent list`).',
+    '- `GET /api/state.md` và `GET /index.md` — Markdown của toàn bộ snapshot.',
+    '- `GET /api/capacity` — `{ schemaVersion: "1", generatedAt, host {totalMb, availableMb, psiSome10}, agents [{todoId, agent, model, rssMb, estimateMb, source, state}], budget {agentMemoryBudgetMb, reservedMb} }`; chỉ đọc, không lộ đường dẫn hay command line.',
+    '- `GET /api/todos/<id>.md` — Markdown một todo: trạng thái, nhánh/worktree, model/effort/agent, mốc thời gian, notify, review (mail), handoff, lỗi; 404 khi không có todo.',
+    '- `GET /?format=md` (và `/?view=todos&format=md`) — Markdown theo đúng `filter`, `project`, `q`, `sort`, `dir` của trang; `GET /?format=json` trả `{ generatedAt, todos }` rút gọn cùng bộ lọc.',
+    '',
+  ].join('\n');
+}

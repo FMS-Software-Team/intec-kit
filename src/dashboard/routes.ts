@@ -1,0 +1,512 @@
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { approveTodo, cancelTodo, retryTodo, updateQueueSettings } from "../todos.js";
+import { type CapacityMonitor } from "../capacity.js";
+import { type OrcaRun } from "../projects.js";
+import { SESSION_COOKIE, loadAuth, parseCookies, type LoginLimiter } from "./auth.js";
+import { publicHostAllowedIn } from "./authority.js";
+import { parseFields, pickStateFields, readTodoQuery, renderTodoMarkdown, selectTodos, slimTodo, STATE_FIELDS } from "./ax.js";
+import { CONTROL_HEADER, CONTROL_SHUTDOWN_PATH, HEALTH_PATH, type WebMode } from "./daemon.js";
+import { STATIC_SECURITY_HEADERS, handleLoginRequest, sameControlKey } from "./login.js";
+import { renderLlmsTxt, renderStateMarkdown } from "./markdown.js";
+import { loadModels, type ModelCache, type ModelRun } from "./models.js";
+import { authorize, hostAllowedFor, hostAllowedIn, isLoopbackAddress, isProxyForwarded } from "./origin.js";
+import { addProjectFromOrca, addProjectFromPath, removeProject, type GitRun } from "./projects-api.js";
+import { listOrcaRepos } from "../projects.js";
+import { clearRun } from "./runs.js";
+import { runTodoSend, type TodoSendSettings } from "./runner.js";
+import {
+  attachStream, safeJsonParse, settingsPatch, snapshotFrame,
+  type JsonBody, type Log, type Snapshot,
+} from "./snapshot.js";
+import { type SseClient } from "./sse.js";
+
+const MAX_BODY_BYTES = 1024 * 1024;
+
+const CONTENT_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.woff2': 'font/woff2',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+
+
+const APP_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+const MISSING_WEB = `<!doctype html><meta charset="utf-8"><title>intec web</title>
+<body style="font:14px system-ui;padding:2rem;background:#0b0b0d;color:#e5e5e5">
+<h1>Frontend not built</h1>
+<p><code>dist/web</code> is missing. Run <code>npm run build</code> in the intec-kit repo, then reload.</p>
+</body>`;
+
+export function sendText(res: http.ServerResponse, status: number, body: string, contentType: string): void {
+  res.writeHead(status, {
+    "content-type": contentType,
+    "cache-control": "no-store",
+    "x-robots-tag": "noindex",
+  });
+  res.end(body);
+}
+
+export function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body);
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  res.end(text);
+}
+
+function readText(req: http.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error("request body is too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+    req.on("error", reject);
+  });
+}
+
+function readBody(req: http.IncomingMessage): Promise<JsonBody> {
+  return readText(req).then((text) => {
+    const trimmed = text.trim();
+    if (!trimmed) return {};
+    return safeJsonParse(trimmed);
+  });
+}
+
+const isPublicPath = (pathname: string): boolean =>
+  pathname.startsWith("/assets/")
+  || pathname.startsWith("/icons/")
+  || pathname === "/favicon.ico"
+  || pathname === "/favicon.svg"
+  || pathname === "/apple-touch-icon.png"
+  || pathname === "/manifest.webmanifest"
+  || pathname === "/sw.js"
+  || pathname === "/offline.html";
+
+function staticCacheControl(requested: string): string {
+  if (requested.startsWith("/assets/")) return "public, max-age=31536000, immutable";
+  if (requested === "/manifest.webmanifest" || requested === "/offline.html") return "no-cache";
+  if (requested.startsWith("/icons/")
+    || requested === "/apple-touch-icon.png"
+    || requested === "/favicon.ico"
+    || requested === "/favicon.svg") return "public, max-age=86400";
+  return "no-store";
+}
+
+function serveStatic(webRoot: string, res: http.ServerResponse, rel: string, spaFallback = false): void {
+  const root = path.resolve(webRoot);
+  const requested = rel.startsWith("/") ? rel : `/${rel}`;
+  const target = path.resolve(root, `.${requested}`);
+  const inside = path.relative(root, target);
+  if (inside.startsWith("..") || path.isAbsolute(inside)) {
+    res.writeHead(403, { ...STATIC_SECURITY_HEADERS, "cache-control": "no-store" }).end("forbidden");
+    return;
+  }
+  const indexPath = path.join(root, "index.html");
+  const asset = requested.startsWith("/assets/") || requested.startsWith("/icons/");
+  const neverFallback = asset || path.posix.extname(requested) !== "";
+  let file: string | null = null;
+  if (fs.existsSync(target) && fs.statSync(target).isFile()) file = target;
+  else if (!neverFallback && spaFallback) file = indexPath;
+  if (!file || !fs.existsSync(file)) {
+    if (neverFallback || fs.existsSync(indexPath)) {
+      res.writeHead(404, {
+        ...STATIC_SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8", "cache-control": "no-store",
+      }).end("not found");
+      return;
+    }
+    res.writeHead(200, {
+      ...STATIC_SECURITY_HEADERS, "content-type": "text/html; charset=utf-8", "cache-control": "no-store",
+    });
+    res.end(MISSING_WEB);
+    return;
+  }
+  const served = file === indexPath ? "/index.html" : requested;
+  const headers: Record<string, string> = {
+    ...STATIC_SECURITY_HEADERS,
+    "content-type": CONTENT_TYPES[path.extname(file)] ?? "application/octet-stream",
+    "cache-control": staticCacheControl(served),
+  };
+  if (served === "/index.html") headers["content-security-policy"] = APP_CSP;
+  if (served === "/sw.js") headers["service-worker-allowed"] = "/";
+  res.writeHead(200, headers);
+  res.end(fs.readFileSync(file));
+}
+
+export interface RouterContext {
+  home: string;
+  webRoot: string;
+  host: string;
+  port: () => number;
+  mode: WebMode;
+  startedAt: string;
+  controlKey: string;
+  cmd: string;
+  piCommand: string;
+  run?: OrcaRun;
+  modelRun?: ModelRun;
+  git?: GitRun;
+  todoSend?: TodoSendSettings;
+  now: () => number;
+  log: Log;
+  limiter: LoginLimiter;
+  localAllowed: () => Set<string>;
+  publicAllowed: Set<string>;
+  clients: Set<SseClient>;
+  getLastSerialized: () => string;
+  setLastSerialized: (key: string) => void;
+  startPolling: () => void;
+  stopPolling: () => void;
+  snapshot: () => Snapshot;
+  broadcast: (force?: boolean) => void;
+  capacityMonitor: CapacityMonitor;
+  close: () => Promise<void>;
+}
+
+export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void> {
+  const hostAllowedNow = (hostHeader: string | undefined): boolean =>
+    hostAllowedFor(ctx.localAllowed(), ctx.publicAllowed, hostHeader);
+  const isLocalRequest = (req: http.IncomingMessage): boolean =>
+    !isProxyForwarded(req) && hostAllowedIn(ctx.localAllowed(), req.headers.host);
+  const secureLogin = (req: http.IncomingMessage): boolean => {
+    if (publicHostAllowedIn(ctx.publicAllowed, req.headers.host)) return true;
+    if (!isProxyForwarded(req) || !isLoopbackAddress(req.socket.remoteAddress)) return false;
+    const proto = req.headers["x-forwarded-proto"];
+    const value = Array.isArray(proto) ? proto[0] : proto;
+    return typeof value === "string" && value.split(",")[0].trim().toLowerCase().startsWith("https");
+  };
+
+  type Route = (args: { url: URL; req: http.IncomingMessage; res: http.ServerResponse; body: JsonBody }) => void | Promise<void>;
+
+  function openEventsStream(req: http.IncomingMessage, res: http.ServerResponse): void {
+    attachStream({
+      req,
+      res,
+      session: parseCookies(req.headers.cookie)[SESSION_COOKIE] ?? "",
+      clients: ctx.clients,
+      startPolling: ctx.startPolling,
+      stopPolling: ctx.stopPolling,
+      log: ctx.log,
+      openingFrame: () => {
+        const frame = snapshotFrame(ctx.snapshot());
+        return { key: frame.key, text: `data: ${frame.payload}\n\n` };
+      },
+      onOpened: (key) => {
+        if (ctx.clients.size === 1) ctx.setLastSerialized(key);
+      },
+    });
+  }
+
+  async function handlePostTodos(id: number, action: string, res: http.ServerResponse): Promise<void> {
+    try {
+      if (action === "approve") {
+        const { item, unlocked } = approveTodo(ctx.home, id);
+        sendJson(res, 200, { ok: true, item, unlocked });
+      } else if (action === "cancel") {
+        sendJson(res, 200, { ok: true, item: cancelTodo(ctx.home, id) });
+      } else if (action === "retry") {
+        const item = retryTodo(ctx.home, id);
+        clearRun(ctx.home, id);
+        sendJson(res, 200, { ok: true, item });
+      } else {
+        sendJson(res, 404, { ok: false, error: `unknown todo action "${action}"` });
+      }
+      ctx.broadcast(true);
+    } catch (e) {
+      sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  async function handleSendTodo(id: number, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    try {
+      const body = await readBody(req);
+      const text = typeof body.text === "string" ? body.text.trim() : "";
+      if (!text) throw new Error("text is required");
+      const result = await runTodoSend(ctx.home, id, text, ctx.todoSend);
+      if (result.code !== 0) {
+        const failure = result.output.trim() || `intec todo send exited with code ${result.code}`;
+        sendJson(res, 400, { ok: false, error: failure });
+        return;
+      }
+      sendJson(res, 200, { ok: true });
+      ctx.broadcast(true);
+    } catch (e) {
+      sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  const posts: Record<string, Route> = {
+    "/api/projects": async ({ res, body }) => {
+      try {
+        const input = body;
+        const mode = String(input.mode ?? "");
+        const alias = typeof input.alias === "string" ? input.alias : undefined;
+        const role = typeof input.role === "string" ? input.role : undefined;
+        if (mode === "orca") {
+          const result = addProjectFromOrca(
+            { repoId: typeof input.repoId === "string" ? input.repoId : undefined, path: typeof input.path === "string" ? input.path : undefined, alias, role },
+            { home: ctx.home, repos: listOrcaRepos(ctx.cmd, ctx.run) },
+          );
+          sendJson(res, 200, { ok: true, ...result });
+        } else if (mode === "path") {
+          if (typeof input.path !== "string" || !input.path.trim()) throw new Error("a repository path is required");
+          const result = addProjectFromPath({ path: input.path, alias, role }, {
+            home: ctx.home, cmd: ctx.cmd, run: ctx.run, git: ctx.git,
+          });
+          sendJson(res, 200, { ok: true, ...result });
+        } else {
+          sendJson(res, 400, { ok: false, error: "mode must be \"orca\" or \"path\"" });
+        }
+        ctx.broadcast(true);
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+    "/api/projects/remove": async ({ res, body }) => {
+      try {
+        const name = String(body.name ?? "");
+        sendJson(res, 200, { ok: true, removed: removeProject(ctx.home, name) });
+        ctx.broadcast(true);
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+    "/api/settings": async ({ res, body }) => {
+      try {
+        const queue = updateQueueSettings(ctx.home, settingsPatch(body));
+        sendJson(res, 200, { ok: true, settings: queue });
+        ctx.broadcast(true);
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+    "/api/models/refresh": async ({ res }) => {
+      try {
+        const cache = loadModels({ home: ctx.home, command: ctx.piCommand, run: ctx.modelRun, refresh: true });
+        sendJson(res, 200, { ok: true, ...cache });
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+  };
+
+  return async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const method = req.method ?? "GET";
+    const port = ctx.port();
+    const url = new URL(req.url ?? "/", `http://${ctx.host}:${port}`);
+
+    if (url.pathname === HEALTH_PATH) {
+      if (!isLocalRequest(req)) {
+        res.writeHead(403, {
+          ...STATIC_SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8", "cache-control": "no-store",
+        }).end("forbidden");
+        return;
+      }
+      sendJson(res, 200, { ok: true, pid: process.pid, port, host: ctx.host, mode: ctx.mode, startedAt: ctx.startedAt });
+      return;
+    }
+
+    if (url.pathname === "/login") {
+      await handleLoginRequest(req, res, {
+        home: ctx.home,
+        limiter: ctx.limiter,
+        localAllowed: ctx.localAllowed(),
+        publicAllowed: ctx.publicAllowed,
+        hostAllowedNow,
+        secureLogin,
+        readText,
+      });
+      return;
+    }
+
+    if (method === "POST" && url.pathname === CONTROL_SHUTDOWN_PATH) {
+      if (!isLocalRequest(req)) {
+        sendJson(res, 403, { ok: false, error: "chỉ nhận từ loopback" });
+        return;
+      }
+      const key = typeof req.headers[CONTROL_HEADER] === "string" ? req.headers[CONTROL_HEADER] : "";
+      if (!sameControlKey(key, ctx.controlKey)) {
+        sendJson(res, 401, { ok: false, error: "control key sai hoặc thiếu" });
+        return;
+      }
+      sendJson(res, 200, { ok: true, pid: process.pid });
+      setTimeout(() => {
+        void ctx.close();
+      }, 20);
+      return;
+    }
+
+    const config = loadAuth(ctx.home);
+    const auth = authorize({
+      method,
+      host: req.headers.host,
+      origin: typeof req.headers.origin === "string" ? req.headers.origin : undefined,
+      cookie: req.headers.cookie,
+      secret: config?.secret ?? null,
+      allowed: ctx.localAllowed(),
+      publicAllowed: ctx.publicAllowed,
+      now: ctx.now(),
+    });
+    if (!auth.ok) {
+      if (isPublicPath(url.pathname) && hostAllowedNow(req.headers.host)) {
+        serveStatic(ctx.webRoot, res, url.pathname);
+        return;
+      }
+      if (url.pathname.startsWith("/api/")) {
+        sendJson(res, auth.status, { ok: false, error: auth.reason });
+        return;
+      }
+      if (method === "GET" && auth.status === 401) {
+        res.writeHead(303, { location: "/login", "cache-control": "no-store" }).end();
+        return;
+      }
+      res.writeHead(auth.status, { "content-type": "text/plain; charset=utf-8" }).end(auth.reason);
+      return;
+    }
+
+    if ((req.method ?? "GET") === "GET" && url.pathname === "/api/events") {
+      openEventsStream(req, res);
+      return;
+    }
+
+    if ((req.method ?? "GET") === "GET" && url.pathname === "/api/capacity") {
+      try {
+        sendJson(res, 200, ctx.capacityMonitor.peek());
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if ((req.method ?? "GET") === "GET" && url.pathname === "/api/state") {
+      try {
+        const snap = ctx.snapshot();
+        const view = url.searchParams.get("view");
+        if (view === "todos") {
+          sendJson(res, 200, { generatedAt: snap.generatedAt, todos: snap.todos.map(slimTodo) });
+        } else if (url.searchParams.has("fields")) {
+          const fields = parseFields(url.searchParams.get("fields"));
+          if (fields.length === 0) {
+            sendJson(res, 400, {
+              ok: false,
+              error: "fields chọn không có trường nào đúng; xem allowed",
+              allowed: STATE_FIELDS,
+            });
+          } else {
+            sendJson(res, 200, pickStateFields(snap, fields));
+          }
+        } else {
+          sendJson(res, 200, snap);
+        }
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    const todoMarkdown = /^\/api\/todos\/(\d+)\.md$/.exec(url.pathname);
+    if ((req.method ?? "GET") === "GET" && todoMarkdown) {
+      try {
+        const id = Number(todoMarkdown[1]);
+        const todo = ctx.snapshot().todos.find((item) => item.id === id);
+        if (!todo) {
+          sendJson(res, 404, { ok: false, error: `todo #${id} not found` });
+          return;
+        }
+        sendText(res, 200, renderTodoMarkdown(todo), "text/markdown; charset=utf-8");
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if ((req.method ?? "GET") === "GET" && (url.pathname === "/api/state.md" || url.pathname === "/index.md")) {
+      try {
+        sendText(res, 200, renderStateMarkdown(ctx.snapshot()), "text/markdown; charset=utf-8");
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if ((req.method ?? "GET") === "GET" && url.pathname === "/llms.txt") {
+      try {
+        sendText(res, 200, renderLlmsTxt(ctx.snapshot()), "text/plain; charset=utf-8");
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if ((req.method ?? "GET") === "GET" && url.pathname === "/api/models") {
+      const cache: ModelCache = loadModels({
+        home: ctx.home, command: ctx.piCommand, run: ctx.modelRun,
+        refresh: url.searchParams.get("refresh") === "1",
+      });
+      sendJson(res, 200, cache);
+      return;
+    }
+
+    const todoAction = /^\/api\/todos\/(\d+)\/(approve|cancel|retry|send)$/.exec(url.pathname);
+    if (req.method === "POST" && todoAction) {
+      const id = Number(todoAction[1]);
+      if (todoAction[2] === "send") void handleSendTodo(id, req, res);
+      else void handlePostTodos(id, todoAction[2], res);
+      return;
+    }
+
+    if (req.method === "POST") {
+      const route = posts[url.pathname];
+      if (!route) {
+        sendJson(res, 404, { ok: false, error: `no POST route for ${url.pathname}` });
+        return;
+      }
+      void readBody(req)
+        .then((body) => route({ url, req, res, body }))
+        .catch((e) => sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) }));
+      return;
+    }
+
+    const pagePath = url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/todos";
+    const format = url.searchParams.get("format");
+    if ((req.method ?? "GET") === "GET" && pagePath && (format === "md" || format === "json")) {
+      try {
+        const snap = ctx.snapshot();
+        const query = readTodoQuery(url.searchParams);
+        if (format === "json") {
+          sendJson(res, 200, {
+            generatedAt: snap.generatedAt,
+            todos: selectTodos(snap.todos, query).map(slimTodo),
+          });
+        } else {
+          const title = query.filter === "all" && !query.project && !query.q
+            ? "intec web — todos"
+            : `intec web — todos (${query.filter}${query.project ? ` · ${query.project}` : ""}${query.q ? ` · “${query.q}”` : ""})`;
+          sendText(res, 200, renderStateMarkdown(snap, { ...query, table: true, title }), "text/markdown; charset=utf-8");
+        }
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (method === "GET") {
+      serveStatic(ctx.webRoot, res, url.pathname, true);
+      return;
+    }
+    res.writeHead(405).end("method not allowed");
+  };
+}
