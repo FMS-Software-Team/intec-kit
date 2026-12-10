@@ -146,25 +146,25 @@ export function QueuePanel({
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <div className="rounded-lg border border-line bg-panel p-3">
-          <div className="text-[11px] text-ink-faint">Worker slots</div>
+          <div className="text-xs text-ink-faint">Worker slots</div>
           <div className="mt-1 font-mono text-lg font-semibold text-ink num">
             {slots ? `${slots.workerUsed}/${slots.workerTotal}` : '0/0'}
           </div>
         </div>
         <div className="rounded-lg border border-line bg-panel p-3">
-          <div className="text-[11px] text-ink-faint">Preview build slots</div>
+          <div className="text-xs text-ink-faint">Preview build slots</div>
           <div className="mt-1 font-mono text-lg font-semibold text-ink num">
             {slots ? `${slots.previewBuildUsed}/${slots.previewBuildTotal}` : '0/1'}
           </div>
         </div>
         <div className="rounded-lg border border-line bg-panel p-3">
-          <div className="text-[11px] text-ink-faint">CPU budget</div>
+          <div className="text-xs text-ink-faint">CPU budget</div>
           <div className="mt-1 font-mono text-lg font-semibold text-ink num">
             {slots ? `${slots.cpuBudgetUsed}/${slots.cpuBudgetTotal}` : '0/0'}
           </div>
         </div>
         <div className="rounded-lg border border-line bg-panel p-3">
-          <div className="text-[11px] text-ink-faint">intec-preview.slice</div>
+          <div className="text-xs text-ink-faint">intec-preview.slice</div>
           <div className="mt-1 flex items-center gap-2">
             <Badge tone={capacity?.slice?.status === 'active' ? 'accent' : 'attention'}>
               {capacity?.slice?.status ?? 'none'}
@@ -197,7 +197,7 @@ export function QueuePanel({
                 >
                   {paused ? <Play size={11} /> : <Pause size={11} />}
                   <span>{project}</span>
-                  <span className="text-[10px]">{paused ? '(đã dừng)' : '(đang chạy)'}</span>
+                  <span>{paused ? '(đã dừng)' : '(đang chạy)'}</span>
                 </button>
               );
             })}
@@ -213,7 +213,7 @@ export function QueuePanel({
         ) : (
           <table className="w-full border-collapse text-left text-xs">
             <thead>
-              <tr className="border-b border-line bg-sunken text-[11px] text-ink-faint">
+              <tr className="border-b border-line bg-sunken text-xs text-ink-faint">
                 <th className="px-3 py-2 font-medium">Vị trí</th>
                 <th className="px-3 py-2 font-medium">Todo</th>
                 <th className="px-3 py-2 font-medium">Dự án</th>

@@ -106,7 +106,7 @@ export function TodoTable({
       <div className="hidden max-h-[calc(100dvh-15rem)] overflow-auto rounded-lg border border-line bg-panel md:block">
         <table className="w-full table-fixed border-collapse text-[13px]">
           <thead>
-            <tr className="bg-panel-2/80 text-left text-[11px] font-medium uppercase tracking-wider text-ink-faint">
+            <tr className="bg-panel-2/80 text-left text-xs font-medium uppercase tracking-wider text-ink-faint">
               {selectable ? (
                 <th className={cn(STICKY_HEAD, 'w-9 px-2 py-2.5')}>
                   <input
@@ -177,7 +177,7 @@ export function TodoTable({
                     <div className="truncate font-medium text-ink" title={todo.name}>
                       {todo.name}
                     </div>
-                    {todo.branch ? <div className="truncate font-mono text-[11px] text-ink-faint">{todo.branch}</div> : null}
+                    {todo.branch ? <div className="truncate font-mono text-xs text-ink-faint">{todo.branch}</div> : null}
                   </td>
                   <td className="px-3 py-2.5 font-mono text-[11px] text-ink-dim">
                     <ModelCell todo={todo} />
@@ -201,7 +201,7 @@ export function TodoTable({
                         className={cn('shrink-0', isRunning(todo) && status.key === 'working' ? 'animate-spin' : '')}
                       />
                       <span className="truncate font-medium">{status.label}</span>
-                      {status.hint ? <span className="truncate text-[11px] text-ink-faint">· {status.hint}</span> : null}
+                      {status.hint ? <span className="truncate text-xs text-ink-faint">· {status.hint}</span> : null}
                     </span>
                   </td>
                   <td className="px-3 py-2.5 text-right text-xs text-ink-faint num" title={lastActivity?.label ?? ''}>
@@ -245,8 +245,8 @@ export function TodoTable({
                 </span>
               </div>
               <div className="mt-1.5 truncate text-[13px] font-semibold text-ink">{todo.name}</div>
-              {todo.branch ? <div className="truncate font-mono text-[11px] text-ink-faint">{todo.branch}</div> : null}
-              <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-line pt-2 text-[11px]">
+              {todo.branch ? <div className="truncate font-mono text-xs text-ink-faint">{todo.branch}</div> : null}
+              <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-line pt-2 text-xs">
                 <span className="min-w-0 truncate font-mono text-ink-dim">
                   <ModelCell todo={todo} compact />
                 </span>
@@ -276,7 +276,7 @@ function ModelCell({ todo, compact = false }: { todo: TodoView; compact?: boolea
   const actual = todo.run?.model ?? null;
   if (!configured && !actual) {
     return (
-      <Badge tone="danger" className="text-[10px]">
+      <Badge tone="danger">
         <AlertTriangle size={11} /> Chưa cấu hình
       </Badge>
     );

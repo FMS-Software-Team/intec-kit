@@ -295,7 +295,7 @@ function Dashboard() {
           {isCompact ? null : (
             <div className="min-w-0">
               <div className="truncate text-[13px] font-semibold tracking-tight text-ink">intec web</div>
-              <div className="truncate text-[11px] text-ink-faint">{window.location.host}</div>
+              <div className="truncate text-xs text-ink-faint">{window.location.host}</div>
             </div>
           )}
         </div>
@@ -360,7 +360,7 @@ function Dashboard() {
         })}
       </nav>
 
-      <div className="border-t border-line p-3 text-[11px] text-ink-faint">
+      <div className="border-t border-line p-3 text-xs text-ink-faint">
         {isCompact ? (
           <div className="flex flex-col items-center gap-2">
             <span
@@ -386,10 +386,10 @@ function Dashboard() {
               title={defaultModel ?? 'Chưa cấu hình model mặc định'}
             >
               <span className="min-w-0">
-                <span className="block text-[10px] uppercase tracking-wider text-ink-faint">Model mặc định</span>
+                <span className="block text-xs uppercase tracking-wider text-ink-faint">Model mặc định</span>
                 <span
                   className={cn(
-                    'block truncate font-mono text-[11px] font-medium',
+                    'block truncate font-mono text-xs font-medium',
                     defaultModel ? 'text-accent' : 'text-danger',
                   )}
                 >
@@ -398,11 +398,11 @@ function Dashboard() {
               </span>
             </button>
             <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5">
+              <span className="flex shrink-0 items-center gap-1.5">
                 <span className={cn('size-2 rounded-full', connected ? 'bg-accent' : 'bg-attention pulse-dot')} />
                 <span>{connected ? 'Realtime' : 'Kết nối lại'}</span>
               </span>
-              <span className="num" title={`lần dữ liệu đổi cuối: ${snapshot.generatedAt}`}>
+              <span className="truncate num" title={`lần dữ liệu đổi cuối: ${snapshot.generatedAt}`}>
                 {/* Khung SSE chỉ đến khi dữ liệu đổi, nên đây là lần đổi cuối, không phải nhịp poll. */}
                 cập nhật {relative(snapshot.generatedAt, now)}
               </span>
@@ -483,7 +483,7 @@ function Dashboard() {
               <h1 className="truncate text-[15px] font-semibold tracking-tight text-ink">
                 {activeNav?.label}
               </h1>
-              <p className="truncate text-[11px] text-ink-faint num">
+              <p className="truncate text-xs text-ink-faint num">
                 {snapshot.todos.length} todo · {snapshot.projects.length} dự án · slots {counts.active}/
                 {snapshot.settings.maxParallel}
               </p>
@@ -499,7 +499,7 @@ function Dashboard() {
             >
               <Search size={13} />
               <span className="hidden sm:inline">Tìm nhanh</span>
-              <kbd className="hidden rounded border border-line bg-sunken px-1 py-0.5 font-mono text-[10px] text-ink-faint md:inline">
+              <kbd className="hidden rounded border border-line bg-sunken px-1 py-0.5 font-mono text-[11px] text-ink-faint md:inline">
                 Ctrl K
               </kbd>
             </Button>

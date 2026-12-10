@@ -98,7 +98,7 @@ export function CapacityPanel({ capacity, onRefresh }: CapacityPanelProps) {
             />
           </div>
 
-          <div className="flex flex-wrap gap-3 font-mono text-[11px] text-ink-faint num">
+          <div className="flex flex-wrap gap-3 font-mono text-xs text-ink-faint num">
             <span>High: {formatBytesMb(slice?.memoryHighBytes)}</span>
             <span>CPUQuota: {slice?.cpuQuotaPct ?? 'n/a'}%</span>
             <span>Host RAM trống: {capacity.host.availableMb}/{capacity.host.totalMb} MB</span>
@@ -132,12 +132,12 @@ export function CapacityPanel({ capacity, onRefresh }: CapacityPanelProps) {
             </div>
           </div>
 
-          <div className="truncate font-mono text-[11px] text-ink-faint">
+          <div className="truncate font-mono text-xs text-ink-faint">
             DockerRootDir: {disk?.dockerRootDir ?? 'n/a'}
           </div>
 
           {diskDeltas.length > 0 ? (
-            <div className="flex flex-wrap gap-1.5 font-mono text-[10px] text-ink-dim num">
+            <div className="flex flex-wrap gap-1.5 font-mono text-xs text-ink-dim num">
               {diskDeltas.map(([todoId, bytes]) => (
                 <span key={todoId} className="rounded bg-sunken px-1.5 py-0.5">
                   #{todoId}: {formatBytesMb(bytes)}
@@ -151,7 +151,7 @@ export function CapacityPanel({ capacity, onRefresh }: CapacityPanelProps) {
       <div className="rounded-lg border border-line bg-panel p-3.5 space-y-2.5">
         <div className="flex items-center justify-between">
           <h2 className="text-xs font-semibold text-ink">Container Preview đang theo dõi</h2>
-          <span className="font-mono text-[11px] text-ink-faint num">{containers.length} container</span>
+          <span className="font-mono text-xs text-ink-faint num">{containers.length} container</span>
         </div>
 
         {containers.length === 0 ? (
@@ -160,7 +160,7 @@ export function CapacityPanel({ capacity, onRefresh }: CapacityPanelProps) {
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-left text-xs">
               <thead>
-                <tr className="border-b border-line text-[11px] text-ink-faint">
+                <tr className="border-b border-line text-xs text-ink-faint">
                   <th className="py-2 pr-3 font-medium">Todo</th>
                   <th className="py-2 pr-3 font-medium">Container</th>
                   <th className="py-2 pr-3 font-medium">Mức cảnh báo</th>
@@ -169,7 +169,7 @@ export function CapacityPanel({ capacity, onRefresh }: CapacityPanelProps) {
                   <th className="py-2 font-medium">Disk delta</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-line font-mono text-[11px] num">
+              <tbody className="divide-y divide-line font-mono text-xs num">
                 {containers.map((c) => (
                   <tr key={`${c.todoId}-${c.containerName}`}>
                     <td className="py-2 pr-3 text-ink">#{c.todoId}</td>
@@ -200,7 +200,7 @@ export function CapacityPanel({ capacity, onRefresh }: CapacityPanelProps) {
       <div className="rounded-lg border border-line bg-panel p-3.5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xs font-semibold text-ink">Ngân sách RAM Agent</h2>
-          <span className="font-mono text-[11px] text-ink-faint num">
+          <span className="font-mono text-xs text-ink-faint num">
             Budget: {capacity.budget.agentMemoryBudgetMb} MB · Dự phòng OS: {capacity.budget.reservedMb} MB
           </span>
         </div>
@@ -211,14 +211,14 @@ export function CapacityPanel({ capacity, onRefresh }: CapacityPanelProps) {
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-left text-xs">
               <thead>
-                <tr className="border-b border-line text-[11px] text-ink-faint">
+                <tr className="border-b border-line text-xs text-ink-faint">
                   <th className="py-2 pr-3 font-medium">Todo</th>
                   <th className="py-2 pr-3 font-medium">Agent / Model</th>
                   <th className="py-2 pr-3 font-medium">Trạng thái</th>
                   <th className="py-2 font-medium">RSS / Estimate</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-line font-mono text-[11px] num">
+              <tbody className="divide-y divide-line font-mono text-xs num">
                 {capacity.agents.map((a) => (
                   <tr key={`${a.todoId}-${a.agent}`}>
                     <td className="py-2 pr-3 text-ink">#{a.todoId}</td>
