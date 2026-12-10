@@ -30,7 +30,7 @@ npm --prefix web install
 - Chạy `npm test` sẽ tự động kích hoạt `pretest` (`npm run build`) rồi chạy `vitest run` trên bộ test trong [tests/](../tests/).
 - **Cô lập trạng thái máy thật:** Các test CLI và dashboard dùng thư mục tạm thay cho `$HOME` (qua cờ `--home <dir>` hoặc biến môi trường) để không đụng `~/.config/intec/` của máy phát triển.
 - **Điểm kiểm chứng quan trọng:**
-  - Snapshot render OS service unit (Linux/macOS/Windows) tại [tests/__snapshots__/web-service.test.ts.snap](../tests/__snapshots__/web-service.test.ts.snap).
+  - Snapshot render OS service unit (Linux/Windows) tại [tests/__snapshots__/web-service.test.ts.snap](../tests/__snapshots__/web-service.test.ts.snap).
   - Test đồng nhất AX Parity giữa API Markdown và logic lọc giao diện web tại [tests/web-ax-parity.test.ts](../tests/web-ax-parity.test.ts).
   - Test vòng đời agent, RAM capacity, auth, SSE, runner và extensions tại [tests/](../tests/).
 
@@ -48,7 +48,7 @@ npm --prefix web install
 ### 3.1 Continuous Integration ([.github/workflows/ci.yml](../.github/workflows/ci.yml))
 Kích hoạt trên push vào `main`, `dev` và mọi Pull Request:
 - **Job `build` (Node 20 & 22):** `npm ci` + `npm --prefix web ci` → `npm run version:check` → `npm run lint` → `npm run build` → `npm test` → smoke test CLI (`help`, `list`, `project list`) → `npm pack` và cài thử gói đóng gói ra một prefix ngoài checkout để xác nhận gói hoạt động độc lập.
-- **Job `web-background` (Ubuntu, macOS, Windows):** Render file service (`web service install --dry-run`), chạy `web passwd --password-stdin`, `web start`, `web status`, probe `/healthz`, đọc `web logs` và `web stop` để bảo đảm vòng đời daemon/service hoạt động trên cả 3 hệ điều hành.
+- **Job `web-background` (Ubuntu, Windows):** Render file service (`web service install --dry-run`), chạy `web passwd --password-stdin`, `web start`, `web status`, probe `/healthz`, đọc `web logs` và `web stop` để bảo đảm vòng đời daemon/service hoạt động trên cả 2 hệ điều hành.
 
 ### 3.2 Phát hành ([.github/workflows/release.yml](../.github/workflows/release.yml))
 Kích hoạt khi đẩy git tag dạng `v*.*.*`:
@@ -67,4 +67,4 @@ Chi tiết lệnh người dùng xem tại [README.md](../README.md). Tóm tắt
 | Cấu hình & hàng đợi | `~/.config/intec/` (`projects.yaml`, `todos.yaml`, `config.json`, `capacity-stats.jsonl`) | Per-machine; `capacity-stats.jsonl` lưu quyền `0600`. |
 | Trạng thái chạy & xác thực web | `~/.local/state/intec/` (`runs/*.json`, thông tin auth/control key, PID, `web.log`) | File nhạy cảm (hash mật khẩu, control key shutdown, file tài khoản test) giữ quyền `0600`. |
 | Lock đồng thời | File lock theo từng tiến trình/hàng đợi (quản lý bởi [src/flock.ts](../src/flock.ts)) | Chỉ xóa thủ công khi chắc chắn tiến trình giữ lock không còn tồn tại (khi `stealIfDead` không áp dụng). |
-| Service `intec web` | `systemd --user` (`intec-web.service`), `launchd` (`io.intec.web`), Windows Task (`intec web`) | Quản lý qua `intec web service install\|uninstall\|status` và `intec web start\|stop\|restart\|logs`. |
+| Service `intec web` | `systemd --user` (`intec-web.service`), Windows Task (`intec web`) | Quản lý qua `intec web service install\|uninstall\|status` và `intec web start\|stop\|restart\|logs`. |

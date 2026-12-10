@@ -200,7 +200,6 @@ export function installHint(tool: 'node' | 'pi' | 'orca' | 'harness', platform: 
     case 'pi':
       return 'cài pi: npm install -g @earendil-works/pi-coding-agent';
     case 'orca':
-      if (platform === 'darwin') return 'cài Orca: brew install --cask stablyai/orca/orca (hoặc https://www.onorca.dev/download)';
       if (platform === 'win32') return 'cài Orca: tải installer từ https://www.onorca.dev/download';
       return 'cài Orca: tải AppImage/.deb/.rpm từ https://www.onorca.dev/download';
     case 'harness':

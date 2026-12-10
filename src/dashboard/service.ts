@@ -6,11 +6,11 @@ import { intecStateDir, webLogPath } from './daemon.js';
 
 /**
  * One installed service per platform, always running `intec web` in the foreground.
- * The three managers differ in what they can promise, so the plan states that explicitly.
+ * The two managers differ in what they can promise, so the plan states that explicitly.
  */
 
-export type ServicePlatform = 'linux' | 'darwin' | 'win32';
-export type ServiceKind = 'systemd' | 'launchd' | 'schtasks';
+export type ServicePlatform = 'linux' | 'win32';
+export type ServiceKind = 'systemd' | 'schtasks';
 
 export interface ServiceContext {
   home: string;
@@ -25,7 +25,7 @@ export interface ServiceContext {
   orca?: string | null;
   /** Absolute pi CLI, pinned because a service PATH often lacks ~/.bun/bin. */
   pi?: string | null;
-  /** Windows account the task runs as; ignored by systemd and launchd. */
+  /** Windows account the task runs as; ignored by systemd. */
   user?: string;
 }
 
@@ -58,11 +58,13 @@ export interface ServicePlan {
 }
 
 export const LINUX_UNIT = 'intec-web.service';
-export const LAUNCHD_LABEL = 'io.intec.web';
 export const WINDOWS_TASK = 'intec web';
 
 export function normalizePlatform(platform: NodeJS.Platform = process.platform): ServicePlatform {
-  if (platform === 'darwin' || platform === 'win32') return platform;
+  if (platform === 'darwin') {
+    throw new Error('macOS (darwin) không được hỗ trợ cho intec web service; chỉ hỗ trợ Linux (systemd) và Windows (Task Scheduler)');
+  }
+  if (platform === 'win32') return platform;
   return 'linux';
 }
 
@@ -108,8 +110,6 @@ function safeUserName(): string {
 
 export function serviceArtifactPath(home: string, platform: NodeJS.Platform = process.platform): string {
   switch (normalizePlatform(platform)) {
-    case 'darwin':
-      return path.join(home, 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`);
     case 'win32':
       return path.join(intecStateDir(home), 'intec-web-task.xml');
     default:
@@ -166,46 +166,6 @@ export function renderSystemdUnit(ctx: ServiceContext): string {
   ].join('\n');
 }
 
-export function renderLaunchAgent(ctx: ServiceContext): string {
-  const program = [ctx.node, ctx.cli, ...webArgs(ctx)]
-    .map((value) => `    <string>${xmlEscape(value)}</string>`)
-    .join('\n');
-  return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-    '<plist version="1.0">',
-    '<dict>',
-    `  <key>Label</key>`,
-    `  <string>${LAUNCHD_LABEL}</string>`,
-    '  <key>ProgramArguments</key>',
-    '  <array>',
-    program,
-    '  </array>',
-    '  <key>EnvironmentVariables</key>',
-    '  <dict>',
-    '    <key>INTEC_WEB_MODE</key>',
-    '    <string>service</string>',
-    ...(ctx.orca
-      ? ['    <key>ORCA_CLI_COMMAND</key>', `    <string>${xmlEscape(ctx.orca)}</string>`]
-      : []),
-    ...(ctx.pi
-      ? ['    <key>INTEC_PI_COMMAND</key>', `    <string>${xmlEscape(ctx.pi)}</string>`]
-      : []),
-    '  </dict>',
-    '  <key>RunAtLoad</key>',
-    '  <true/>',
-    '  <key>KeepAlive</key>',
-    '  <true/>',
-    `  <key>StandardOutPath</key>`,
-    `  <string>${xmlEscape(ctx.logPath)}</string>`,
-    `  <key>StandardErrorPath</key>`,
-    `  <string>${xmlEscape(ctx.logPath)}</string>`,
-    '</dict>',
-    '</plist>',
-    '',
-  ].join('\n');
-}
-
 export function renderWindowsTask(ctx: ServiceContext): string {
   const args = [quoteSystemd(ctx.cli), ...webArgs(ctx).map(quoteSystemd)].join(' ');
   return [
@@ -250,38 +210,9 @@ export function renderWindowsTask(ctx: ServiceContext): string {
   ].join('\n');
 }
 
-function uid(): string {
-  return String(process.getuid?.() ?? 501);
-}
-
 export function servicePlan(ctx: ServiceContext, platform: NodeJS.Platform = process.platform): ServicePlan {
   const normalized = normalizePlatform(platform);
   const artifactPath = serviceArtifactPath(ctx.home, platform);
-  if (normalized === 'darwin') {
-    return {
-      platform: 'darwin',
-      kind: 'launchd',
-      label: LAUNCHD_LABEL,
-      artifacts: [{ path: artifactPath, content: renderLaunchAgent(ctx) }],
-      install: [
-        { command: 'launchctl', args: ['bootstrap', `gui/${uid()}`, artifactPath] },
-      ],
-      uninstall: [
-        { command: 'launchctl', args: ['bootout', `gui/${uid()}/${LAUNCHD_LABEL}`] },
-      ],
-      start: [{ command: 'launchctl', args: ['bootstrap', `gui/${uid()}`, artifactPath] }],
-      stop: [{ command: 'launchctl', args: ['bootout', `gui/${uid()}/${LAUNCHD_LABEL}`] }],
-      status: [{ command: 'launchctl', args: ['print', `gui/${uid()}/${LAUNCHD_LABEL}`] }],
-      // A plist only takes effect on bootstrap, which restarts the job; `intec web restart`
-      // writes the file and bootstraps it again anyway.
-      reload: [],
-      limitations: [
-        'KeepAlive=true: launchd khởi động lại ngay khi tiến trình chết, kể cả khi bạn kill tay.',
-        'stop dùng launchctl bootout nên service không tự chạy lại tới lần start kế tiếp.',
-        'launchd không có tuỳ chọn tương đương KillMode=process của systemd; bootout dừng job cùng các tiến trình con của nó.',
-      ],
-    };
-  }
   if (normalized === 'win32') {
     return {
       platform: 'win32',
@@ -464,9 +395,9 @@ export function upgradeUnitText(text: string): { text: string; skipped: string |
 /**
  * Apply the current release's directives to an installed unit and reload the manager when the
  * text changed, so an upgrade that adds one also reaches a machine that installed an older unit.
- * Nothing is created here, and the systemd unit is the only file patched in place: launchd and
- * Task Scheduler have neither a reload step nor a way to add a directive to a loaded job, so
- * those stay as installed until `intec web service install` re-renders them.
+ * Nothing is created here, and the systemd unit is the only file patched in place: Task Scheduler
+ * has neither a reload step nor a way to add a directive to a loaded job, so it stays as
+ * installed until `intec web service install` re-renders it.
  */
 export function refreshService(options: ServiceRunOptions): ServiceRefreshResult {
   const log = options.log ?? (() => {});

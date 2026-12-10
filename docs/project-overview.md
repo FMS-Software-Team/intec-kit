@@ -27,7 +27,7 @@ Hiện trạng mã nguồn bao gồm 4 khối chức năng chính:
 ### 1.3 Control Room Web Dashboard (`intec web`)
 - WebApp quản trị (`React 18` + `Vite` + `Tailwind CSS v4`, thiết kế theo [DESIGN.md](../DESIGN.md)), đóng gói sẵn trong gói npm và phục vụ trực tiếp từ Node HTTP server (mặc định `127.0.0.1:4317`, hỗ trợ LAN `--host 0.0.0.0` và HTTPS tunnel qua `--public-host`).
 - Là PWA cài đặt được (`manifest.webmanifest`, `sw.js`, `offline.html`), cập nhật thời gian thực qua SSE (`/api/events`) và cung cấp **AX Parity** (phiên bản Markdown/JSON đồng nhất dữ liệu trang cho agent đọc tại `/api/state.md`, `/api/todos/:id.md`, `/llms.txt`, `?format=md`).
-- Kiêm nhiệm chạy nền `intec todo run` định kỳ theo lịch `timer` (`intervalSeconds` và khung giờ `window`) và cài đặt được thành OS service (`systemd` / `launchd` / Windows Task Scheduler).
+- Kiêm nhiệm chạy nền `intec todo run` định kỳ theo lịch `timer` (`intervalSeconds` và khung giờ `window`) và cài đặt được thành OS service (`systemd` / Windows Task Scheduler).
 
 ### 1.4 Pi Runtime Extensions
 Ba extension dành riêng cho harness `pi` (khai báo trong [kit.manifest.json](../kit.manifest.json), biên dịch qua [tsconfig.extensions.json](../tsconfig.extensions.json)):

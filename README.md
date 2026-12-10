@@ -648,11 +648,11 @@ pid + `/healthz` nên không báo "đang chạy" cho state file cũ.
 
 ### Service tự khởi động
 
-`intec web service install|uninstall|status [--dry-run]`; unit/plist/task đều chạy `intec web`
+`intec web service install|uninstall|status [--dry-run]`; unit/task đều chạy `intec web`
 foreground, ghi `INTEC_WEB_MODE=service`, kèm log vào `web.log` và chu kỳ 90 giây `intec todo run`
-chạy như tiến trình con. Khi tìm thấy `orca-ide` lúc cài, unit/plist ghi thêm
+chạy như tiến trình con. Khi tìm thấy `orca-ide` lúc cài, unit ghi thêm
 `ORCA_CLI_COMMAND=<đường dẫn tuyệt đối>` vì PATH của service thường thiếu `~/.local/bin`.
-Tương tự, khi tìm thấy `pi` lúc cài (trên PATH hoặc ở `~/.bun/bin`, `~/.local/bin`), unit/plist
+Tương tự, khi tìm thấy `pi` lúc cài (trên PATH hoặc ở `~/.bun/bin`, `~/.local/bin`), unit
 ghi thêm `INTEC_PI_COMMAND=<đường dẫn tuyệt đối>` để combobox model refresh được; task Windows
 không đặt được biến môi trường nên dashboard tự tìm pi ở các thư mục trên khi khởi động.
 Unit đã cài trước bản này không tự đổi: chạy `intec web service install` (hoặc `intec setup`)
@@ -660,20 +660,18 @@ lại một lần để ghi `INTEC_PI_COMMAND` vào unit đang sống:
 
 - **Linux**: `~/.config/systemd/user/intec-web.service`, `Restart=on-failure`, `RestartSec=5`,
   `KillMode=process`, `systemctl --user enable --now`. Cần `loginctl enable-linger $USER` nếu muốn sống sau logout.
-- **macOS**: `~/Library/LaunchAgents/io.intec.web.plist`, `RunAtLoad` + `KeepAlive`, cài bằng
-  `launchctl bootstrap gui/$UID`; `stop` là `launchctl bootout` nên không tự bật lại.
 - **Windows**: Task Scheduler task `intec web` tạo từ XML (`LogonTrigger`, `RestartOnFailure`,
   `MultipleInstancesPolicy=IgnoreNew`, `Hidden`), chạy bằng quyền user hiện tại. Khác biệt: restart
   tối thiểu ~1 phút (`RestartOnFailure` interval nhỏ nhất là `PT1M`), chỉ khởi động khi user đăng
   nhập, và `schtasks /create /xml` có thể cần shell Administrator tuỳ chính sách máy.
 
-`--dry-run` in nguyên nội dung unit/plist/XML cùng lệnh sẽ chạy, không ghi file, không gọi service
+`--dry-run` in nguyên nội dung unit/XML cùng lệnh sẽ chạy, không ghi file, không gọi service
 manager. Với `--home` khác home thật, lệnh chỉ ghi file và bỏ qua service manager (dùng để thử).
 
 `KillMode=process` (systemd): mặc định systemd dừng cả cgroup, nên `intec web stop|restart|service
 uninstall` từng giết luôn `intec todo review` đang chạy trong cùng service và đẩy todo sang
 `blocked`. Với `KillMode=process` chỉ tiến trình dashboard bị dừng (review đang chạy tiếp tục và tự
-chốt kết quả). launchd (`launchctl bootout`) và Task Scheduler (`schtasks /end`) không có tuỳ chọn
+chốt kết quả). Task Scheduler (`schtasks /end`) không có tuỳ chọn
 tương đương nên vẫn dừng cả cây tiến trình của job.
 
 Nâng cấp có thể thêm directive vào unit (ví dụ `KillMode=process`). `intec web restart` và
