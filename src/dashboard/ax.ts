@@ -9,7 +9,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Snapshot, TodoView } from './server.js';
+import type { Snapshot, TodoView } from './snapshot.js';
 
 /** Why a row asks a person for something; the four buckets below are disjoint. */
 export type AttentionReason = 'approve' | 'waiting' | 'failed' | 'blocked' | 'report-missing' | 'stale';

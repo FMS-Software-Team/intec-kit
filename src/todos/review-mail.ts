@@ -335,10 +335,6 @@ function readTerminalMail(terminal: string, cursor: number | null, cmd: string, 
 
 /**
  * The assistant turns of the worktree's pi session, which is the only readable channel for an agent
- * Orca has no transcript for. Null when pi never ran there, so the terminal stays the fallback.
- */
-/**
- * The assistant turns of the worktree's pi session, which is the only readable channel for an agent
  * Orca has no transcript for. Null when no session file of this party is identified yet, so the
  * terminal stays the fallback instead of the other party's file being read by mistake.
  */
@@ -766,7 +762,6 @@ export function reviewReadChannel(item: TodoItem): ReviewChannel | null {
   return { via: channel.via, source: channel.source ?? null };
 }
 
-/** The tree `intec todo show` prints: the todo line, its worktree, notify, then the mail. */
 /** Human label for a review state; `queued` reads as waiting, the rest keep their name. */
 export function reviewStateLabel(state: ReviewState): string {
   return state === 'queued' ? 'Chờ review' : state;

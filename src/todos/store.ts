@@ -894,10 +894,6 @@ export function acquireTodoLock(home: string, id: number, log: (line: string) =>
   });
 }
 
-/**
- * Records the worker's own session once, matched by the marker in its opening prompt. A reviewer or
- * fixer writes its own transcript in the same worktree, so "newest file" is never used: only the
-
 /** A queued request may only go out while the todo could still accept a send at all. */
 export function sendableNow(item: TodoItem): boolean {
   return (item.state === 'done' || item.state === 'failed') && Boolean(item.worktreePath);
@@ -911,10 +907,6 @@ export function shorten(value: string, max: number): string {
 export function shortHash(value: string, chars = 8): string {
   return createHash('sha1').update(value).digest('hex').slice(0, chars);
 }
-
-/**
- * `done#<n>` / `failed#<n>` / `ask#<n>:<hash>` / `review-agreed#<attempt>`; `<n>` counts
- * follow-ups, so work handed to a finished worker by `todo send` reports its next ending too.
 
 /** Review enablement stays on the queue, so notifications read the same source as the dispatcher. */
 export function reviewEnabled(item: TodoItem, queue: Pick<TodoQueue, 'defaults'>): boolean {
