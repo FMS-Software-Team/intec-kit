@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -34,6 +33,31 @@ afterEach(async () => {
   for (const s of servers) await s.close();
   fs.rmSync(home, { recursive: true, force: true });
 });
+
+function findCoolifyMatches(root: string, dirs: string[]): string[] {
+  const hits: string[] = [];
+  const ignoredDirs = new Set(['dist', 'node_modules', '.git']);
+  const walk = (dir: string): void => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        if (!ignoredDirs.has(entry.name)) {
+          walk(path.join(dir, entry.name));
+        }
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (fs.readFileSync(fullPath, 'utf-8').toLowerCase().includes('coolify')) {
+        hits.push(path.relative(root, fullPath));
+      }
+    }
+  };
+  for (const rel of dirs) {
+    walk(path.join(root, rel));
+  }
+  return hits;
+}
 
 function fakeOrca(): OrcaRun {
   return (_cmd, args) => {
@@ -373,19 +397,8 @@ describe('preview HTTP API, AX parity, compatibility, and hygiene', () => {
 
     // AC-49(a): zero coolify occurrences in src/, web/, skills/
     const root = process.cwd();
-    let rgOut = '';
-    try {
-      rgOut = execFileSync(
-        'rg',
-        ['-i', 'coolify', 'src', 'web', 'skills', '--glob', '!**/dist/**'],
-        { cwd: root, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] },
-      ).trim();
-    } catch (e) {
-      const err = e as { status?: number; stdout?: string };
-      if (err.status !== 1) throw e;
-      rgOut = String(err.stdout ?? '').trim();
-    }
-    expect(rgOut).toBe('');
+    const hits = findCoolifyMatches(root, ['src', 'web', 'skills']);
+    expect(hits).toEqual([]);
   });
 
   it('AC-50: verifies all 6 mandatory test-data warning locations, 18 sections of docs/previews.md, docs/api.md, CHANGELOG.md, and kit.manifest.json', () => {
