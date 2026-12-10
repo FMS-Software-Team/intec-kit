@@ -21,13 +21,10 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && tsc -p tsconfig.extensions.json && npm run build:bridge && npm run build:web && npm run build:verify",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.extensions.json && npm run build:web && npm run build:verify",
     "pretest": "npm run build",
     "test": "vitest run",
     "intec": "node dist/cli.js",
-    "build:bridge": "tsc -p packages/mausbot-orca/tsconfig.json",
-    "setup:bridge": "bash scripts/install-mausbot-orca.sh",
-    "bridge": "node packages/mausbot-orca/dist/cli.js",
     "version": "node scripts/kit-version.mjs sync && git add kit.manifest.json",
     "version:check": "node scripts/kit-version.mjs check",
     "build:web": "npm --prefix web run build",

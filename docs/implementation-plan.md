@@ -81,7 +81,7 @@ flowchart TB
 
 ### WP-0.4: Hợp nhất `packages/mausbot-orca/` về `intec todo`
 - **Phụ thuộc:** Không.
-- **Phạm vi:** [packages/mausbot-orca/](../packages/mausbot-orca/), [skills/mausbot-orca/](../skills/mausbot-orca/), [scripts/install-mausbot-orca.sh](../scripts/install-mausbot-orca.sh), [package.json](../package.json).
+- **Phạm vi:** `packages/mausbot-orca/`, `skills/mausbot-orca/`, `scripts/install-mausbot-orca.sh`, [package.json](../package.json).
 - **Công việc:**
   - Đối chiếu các lệnh hiện có của `mausbot-orca` (`submit`, `answer`, `watch`, `status`, `projects`) với `intec todo` (`add`, `reply`, `run`, `show`, `project list`) để xác nhận không mất năng lực đang dùng (đặc biệt luồng nhận TaskSpec JSON/YAML từ chat và reply theo thread).
   - Chuyển `mausbot-orca` thành adapter mỏng gọi `intec todo` (hoặc gỡ engine riêng khi toàn bộ coordinator bot đã chuyển sang `intec todo` + `todo-inbox`), loại bỏ hoàn toàn state machine Orca trùng lặp.

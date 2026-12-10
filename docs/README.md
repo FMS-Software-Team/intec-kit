@@ -12,15 +12,14 @@ Các tài liệu này mô tả đúng những gì đang chạy trên nhánh `dev
 
 | Tài liệu | Vai trò | Đối tượng đọc |
 |---|---|---|
-| [Tổng quan dự án](project-overview.md) | Sứ mệnh, 5 khối chức năng hiện hành, thuật ngữ cốt lõi (glossary), nguyên tắc và giới hạn thiết kế | PO, kỹ sư mới, AI agent |
-| [Kiến trúc hệ thống](architecture.md) | Sơ đồ tương tác, bản đồ mã nguồn (`src/`, `src/dashboard/`, `web/`, `extensions/`, `packages/`), vòng đời Todo/Verify/Review/Capacity và sổ quyết định kiến trúc | Kỹ sư, reviewer, AI agent |
+| [Tổng quan dự án](project-overview.md) | Sứ mệnh, 4 khối chức năng hiện hành, thuật ngữ cốt lõi (glossary), nguyên tắc và giới hạn thiết kế | PO, kỹ sư mới, AI agent |
+| [Kiến trúc hệ thống](architecture.md) | Sơ đồ tương tác, bản đồ mã nguồn (`src/`, `src/dashboard/`, `web/`, `extensions/`), vòng đời Todo/Verify/Review/Capacity và sổ quyết định kiến trúc | Kỹ sư, reviewer, AI agent |
 | [Phát triển & Vận hành](development-and-operations.md) | Quy trình build, kiểm thử (`vitest`, live eval), CI/CD, phát hành GitHub Packages và runbook vận hành dịch vụ nền | Maintainer, DevOps, AI agent |
 
 ### Tài liệu gốc nằm ngoài `docs/` (Chủ sở hữu chuyên biệt)
 
 - [README.md](../README.md) — Hướng dẫn cài đặt (user qua GitHub Packages / maintainer qua checkout), dựng máy mới, tham chiếu đầy đủ các lệnh `intec` và cờ CLI, hướng dẫn cấu hình `projects.yaml`, `todos.yaml`, `intec web`.
 - [DESIGN.md](../DESIGN.md) — Hệ thống thiết kế UI/UX Control Room của `intec web` (tokens màu OKLCH, typography, spacing, motion, breakpoints, quy tắc copy tiếng Việt).
-- [packages/mausbot-orca/README.md](../packages/mausbot-orca/README.md) — Tài liệu cài đặt, cấu hình và lệnh CLI của bridge `mausbot-orca`.
 - [kit.manifest.json](../kit.manifest.json) — Danh mục thực thi (source of truth) của toàn bộ skills, extensions và `piPackages` do `intec` phân phối.
 
 ---

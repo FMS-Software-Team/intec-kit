@@ -19,16 +19,15 @@ npm --prefix web install
 - **Pipeline build (`npm run build`):**
   1. Biên dịch core CLI & dashboard server (`tsconfig.json` → `dist/`).
   2. Biên dịch các pi extensions (`tsconfig.extensions.json`).
-  3. Biên dịch bridge `mausbot-orca` (`npm run build:bridge` → `packages/mausbot-orca/dist/`).
-  4. Build giao diện web PWA (`npm run build:web` → `dist/web/`).
-  5. Kiểm tra đầu ra (`npm run build:verify`): xác nhận đủ artifact (`dist/cli.js`, `dist/dashboard/server.js`, `dist/web/index.html`, `sw.js`, `manifest.webmanifest`, icons) và không còn token `__INTEC_SW_VERSION__` chưa thay thế trong `dist/web/sw.js`.
+  3. Build giao diện web PWA (`npm run build:web` → `dist/web/`).
+  4. Kiểm tra đầu ra (`npm run build:verify`): xác nhận đủ artifact (`dist/cli.js`, `dist/dashboard/server.js`, `dist/web/index.html`, `sw.js`, `manifest.webmanifest`, icons) và không còn token `__INTEC_SW_VERSION__` chưa thay thế trong `dist/web/sw.js`.
 
 ---
 
 ## 2. Kiểm thử & Eval
 
 ### 2.1 Unit & Integration Test (`npm test`)
-- Chạy `npm test` sẽ tự động kích hoạt `pretest` (`npm run build`) rồi chạy `vitest run` trên bộ test trong [tests/](../tests/) và [packages/mausbot-orca/tests/](../packages/mausbot-orca/tests/).
+- Chạy `npm test` sẽ tự động kích hoạt `pretest` (`npm run build`) rồi chạy `vitest run` trên bộ test trong [tests/](../tests/).
 - **Cô lập trạng thái máy thật:** Các test CLI và dashboard dùng thư mục tạm thay cho `$HOME` (qua cờ `--home <dir>` hoặc biến môi trường) để không đụng `~/.config/intec/` của máy phát triển.
 - **Điểm kiểm chứng quan trọng:**
   - Snapshot render OS service unit (Linux/macOS/Windows) tại [tests/__snapshots__/web-service.test.ts.snap](../tests/__snapshots__/web-service.test.ts.snap).
@@ -69,4 +68,3 @@ Chi tiết lệnh người dùng xem tại [README.md](../README.md). Tóm tắt
 | Trạng thái chạy & xác thực web | `~/.local/state/intec/` (`runs/*.json`, thông tin auth/control key, PID, `web.log`) | File nhạy cảm (hash mật khẩu, control key shutdown, file tài khoản test) giữ quyền `0600`. |
 | Lock đồng thời | File lock theo từng tiến trình/hàng đợi (quản lý bởi [src/flock.ts](../src/flock.ts)) | Chỉ xóa thủ công khi chắc chắn tiến trình giữ lock không còn tồn tại (khi `stealIfDead` không áp dụng). |
 | Service `intec web` | `systemd --user` (`intec-web.service`), `launchd` (`io.intec.web`), Windows Task (`intec web`) | Quản lý qua `intec web service install\|uninstall\|status` và `intec web start\|stop\|restart\|logs`. |
-| Service `mausbot-orca` | `systemd --user` (`mausbot-orca.service`), config `~/.config/mausbot-orca/config.json` | Cài đặt qua `npm run setup:bridge` ([scripts/install-mausbot-orca.sh](../scripts/install-mausbot-orca.sh)). |

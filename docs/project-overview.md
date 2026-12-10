@@ -6,9 +6,9 @@
 
 ---
 
-## 1. Mục tiêu và 5 khối chức năng hiện hành
+## 1. Mục tiêu và 4 khối chức năng hiện hành
 
-Hiện trạng mã nguồn trên `dev` bao gồm 5 khối chức năng đã hoàn chỉnh:
+Hiện trạng mã nguồn bao gồm 4 khối chức năng chính:
 
 ### 1.1 Đồng bộ Kit & Quản lý Agent Harness
 - Đồng bộ `skills`, `agents`, `rules` và `extensions` từ repository (hoặc từ gói npm đã đóng gói) vào 4 harness trên máy: `pi` (`~/.pi/agent`), `omp` (`~/.omp/agent`), `codex` (`~/.codex`), `claude` (`~/.claude`).
@@ -34,9 +34,6 @@ Ba extension dành riêng cho harness `pi` (khai báo trong [kit.manifest.json](
 - **`intec-status`** ([extensions/intec-status/](../extensions/intec-status/)) — Ghi trạng thái phiên `pi` đang chạy vào `~/.local/state/intec/runs/<todoId>.json` (hoặc `<todoId>.review-<attempt>.json`) để dashboard và `todo show` đọc mà không cần gọi HTTP.
 - **`intec-guard`** ([extensions/intec-guard/](../extensions/intec-guard/)) — Khóa phạm vi ghi file của phiên `pi` trong worktree thuộc todo đó và nhắc nộp báo cáo kết thúc (`report`); tự động no-op khi `pi` chạy ngoài worktree của `intec`.
 - **`pi-footer-cache-tps`** ([extensions/pi-footer-cache-tps.ts](../extensions/pi-footer-cache-tps.ts)) — Xuất dữ liệu TTL của prompt-cache và tốc độ sinh token (TPS) lên widget của `pi-footer`.
-
-### 1.5 Bridge `mausbot-orca`
-Gói phụ độc lập tại [packages/mausbot-orca/](../packages/mausbot-orca/) đóng vai trò cầu nối watcher-first giữa chat bot **openmausbot** và **Orca** (`submit`, `answer`, `watch`, evidence gate, systemd user unit) cho luồng coordinator bot giao việc trực tiếp từ chat.
 
 ---
 

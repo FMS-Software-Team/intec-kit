@@ -34,10 +34,6 @@ flowchart TB
         Verify["Layer-1 Verify & QA Stacks (src/verify.ts)"]
     end
 
-    subgraph Bridge["Bridge độc lập (packages/mausbot-orca)"]
-        MausBridge["mausbot-orca watcher"]
-    end
-
     User -->|"Lệnh CLI"| CLI
     User -->|"HTTP / SSE / PWA"| WebUI
     WebUI -->|"API & EventSource"| Web
@@ -58,9 +54,6 @@ flowchart TB
     Orca -->|"Mở terminal trong worktree"| Worker
     Worker -->|"Chạy cùng"| Ext
     Ext -->|"Ghi atomic run state (không gọi HTTP)"| Runs
-
-    Chat <-->|"Submit / Answer / Status"| MausBridge
-    MausBridge -->|"Orca Run/Task/Dispatch"| Orca
 ```
 
 ---
@@ -91,12 +84,11 @@ flowchart TB
 | Background Runner & SSE | [src/dashboard/runner.ts](../src/dashboard/runner.ts), [src/dashboard/sse.ts](../src/dashboard/sse.ts), [src/dashboard/runs.ts](../src/dashboard/runs.ts), [src/dashboard/models.ts](../src/dashboard/models.ts) | Gọi `intec todo run` định kỳ (không chặn event loop HTTP), phát SSE khi queue/runs đổi, đọc `runs/*.json`, cache danh sách model từ `pi`. |
 | Daemon & OS Service | [src/dashboard/daemon.ts](../src/dashboard/daemon.ts), [src/dashboard/service.ts](../src/dashboard/service.ts), [src/dashboard/ports.ts](../src/dashboard/ports.ts), [src/dashboard/projects-api.ts](../src/dashboard/projects-api.ts) | Quản lý PID/log/shutdown (`web start|stop|status|logs`), sinh unit `systemd` / `launchd` / Windows Task Scheduler (ghim đường dẫn `orca` và `pi`). |
 
-### 2.3 Giao diện Web, Extensions, Skills & Bridge
+### 2.3 Giao diện Web, Extensions, Skills & Evals
 
 - **Frontend Control Room (`web/src/`):** Thiết kế theo [DESIGN.md](../DESIGN.md). Entry tại [web/src/App.tsx](../web/src/App.tsx) với 4 trang: `overview` (`Cần bạn xử lý`), `todos` (`Todos`), `projects` (`Dự án`), `settings` (`Cài đặt`), kèm `TodoDrawer`, `CommandPalette` (`Ctrl/Cmd+K`), `AddProjectDialog` và `PwaInstallBanner`. Logic lọc/bucket tại [web/src/lib/dashboard.ts](../web/src/lib/dashboard.ts) giữ đồng bộ hành vi với [src/dashboard/ax.ts](../src/dashboard/ax.ts) (được khóa bởi test parity).
 - **Pi Extensions (`extensions/`):** [intec-status](../extensions/intec-status/index.ts), [intec-guard](../extensions/intec-guard/index.ts), [pi-footer-cache-tps.ts](../extensions/pi-footer-cache-tps.ts).
 - **Skills (`skills/`):** Toàn bộ danh mục và target harness khai báo tại [kit.manifest.json](../kit.manifest.json).
-- **Bridge (`packages/mausbot-orca/`):** Xem [packages/mausbot-orca/README.md](../packages/mausbot-orca/README.md).
 - **Evals (`evals/`):** Live browser/API eval cho dashboard tại [evals/intec-web/live.mjs](../evals/intec-web/live.mjs) và bộ eval cho skill `vt-fastendpoint` tại [evals/vt-fastendpoint/](../evals/vt-fastendpoint/).
 
 ---
