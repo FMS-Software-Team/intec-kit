@@ -1,3 +1,9 @@
+import {
+  KANBAN_COLUMNS,
+  type ExtendedCapacityPayload,
+  type QueuePayload,
+  type TodoSummaryItem,
+} from "../preview-view.js";
 import { mdCell, selectTodos, type TodoQuery } from "./ax.js";
 import type { Snapshot } from "./snapshot.js";
 
@@ -85,6 +91,9 @@ export function renderLlmsTxt(snap: Snapshot): string {
     '- [State JSON](/api/state): Current projects, todos, live runs, and settings snapshot.',
     '- [State Markdown](/api/state.md): Machine-readable Markdown snapshot of queue and settings.',
     '- [Dashboard Index Markdown](/index.md): Markdown summary of the dashboard.',
+    '- [Kanban Markdown](/?view=kanban&format=md): Seven-column Kanban board in Markdown.',
+    '- [Queue Markdown](/?view=queue&format=md): FIFO waiting queue and slot counters in Markdown.',
+    '- [Capacity Markdown](/?view=capacity&format=md): Slice memory, disk floor, and live container metrics in Markdown.',
     '- [Model Catalogue](/api/models): Cached list of available pi models from `pi --list-models`.',
     '- [Capacity](/api/capacity): Host RAM, PSI, slice status, CPU budget, preview slots, disk, and live container stats.',
     '- [Queue](/api/queue): Global/project pause flags, slot usage, and FIFO waiting queue.',
@@ -122,6 +131,94 @@ export function renderLlmsTxt(snap: Snapshot): string {
     '- `GET /api/todos/<id>` — chi tiết JSON một todo (chung serializer với `intec todo show <id> --json`).',
     '- `GET /api/todos/<id>/preview-log?round=<n>` — tail log đã redact của vòng build/test preview (<= 2 MB).',
     '- `GET /?format=md` (và `/?view=todos&format=md`) — Markdown theo đúng `filter`, `project`, `q`, `sort`, `dir` của trang; `GET /?format=json` trả `{ generatedAt, todos }` rút gọn cùng bộ lọc.',
+    '- `GET /?view=kanban&format=md|json`, `GET /?view=queue&format=md|json`, `GET /?view=capacity&format=md|json` — Markdown hoặc JSON tương ứng với các màn hình Kanban, Queue và Capacity.',
     '',
   ].join('\n');
+}
+
+export function renderKanbanMarkdown(items: readonly TodoSummaryItem[], generatedAt: string): string {
+  const lines = ['# intec web — Kanban', '', `- Generated: ${generatedAt}`, `- Total items: ${items.length}`, ''];
+  for (const col of KANBAN_COLUMNS) {
+    const colItems = items.filter((item) => item.kanbanColumn === col);
+    lines.push(`## ${col} (${colItems.length})`, '');
+    if (colItems.length === 0) {
+      lines.push('- (trống)', '');
+      continue;
+    }
+    for (const item of colItems) {
+      const round = item.round > 0 ? ` · ${item.round}/${item.maxTestRounds}` : '';
+      const preview = item.previewUrl ? ` · ${item.previewUrl}` : '';
+      const badge = item.dbState === 'shared' ? ' · dữ liệu test, không phải môi trường thật' : '';
+      lines.push(`- #${item.id} [${item.lifecycleState}${round}] ${mdCell(item.title)} (${item.projects.join(', ') || '-'})${preview}${badge}`);
+      if (item.blockedReason) lines.push(`  - blocked: ${item.blockedReason}`);
+    }
+    lines.push('');
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function renderQueueMarkdown(queue: QueuePayload): string {
+  const lines = [
+    '# intec web — Hàng đợi',
+    '',
+    `- Generated: ${queue.generatedAt}`,
+    `- Global paused: ${queue.paused.global ? 'yes' : 'no'}`,
+    `- Project paused: ${queue.paused.projects.length > 0 ? queue.paused.projects.join(', ') : 'none'}`,
+    `- Worker slots: ${queue.slots.workerUsed}/${queue.slots.workerTotal}`,
+    `- Preview build slots: ${queue.slots.previewBuildUsed}/${queue.slots.previewBuildTotal}`,
+    `- Running previews: ${queue.slots.runningPreviewsUsed}/${queue.slots.maxRunningPreviews}`,
+    `- CPU budget: ${queue.slots.cpuBudgetUsed}/${queue.slots.cpuBudgetTotal}`,
+    '',
+    '## Waiting Queue',
+    '',
+  ];
+  if (queue.queue.length === 0) {
+    lines.push('No queued todos waiting for slots.');
+  } else {
+    lines.push('| Pos | # | Dự án | Tiêu đề | Lý do chờ | Độ ưu tiên | ETA | Chờ từ |');
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
+    for (const entry of queue.queue) {
+      const eta = entry.etaSec !== null ? `${entry.etaSec}s` : '—';
+      lines.push(`| ${entry.position} | #${entry.id} | ${mdCell(entry.project || '-')} | ${mdCell(entry.title)} | ${entry.waitType} | ${entry.priority} | ${eta} | ${entry.waitingSince} |`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function formatMbFromBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes)) return 'n/a';
+  return `${Math.round(bytes / (1024 * 1024))} MB`;
+}
+
+export function renderCapacityMarkdown(capacity: ExtendedCapacityPayload): string {
+  const sliceCur = formatMbFromBytes(capacity.slice.memoryCurrentBytes);
+  const sliceMax = formatMbFromBytes(capacity.slice.memoryMaxBytes);
+  const lines = [
+    '# intec web — Tài nguyên & Capacity',
+    '',
+    `- Generated: ${capacity.generatedAt}`,
+    `- Host RAM: ${capacity.host.availableMb}/${capacity.host.totalMb} MB free (PSI some10=${capacity.host.psiSome10})`,
+    `- Slice: ${capacity.slice.name} (${capacity.slice.status}, warn=${capacity.slice.warnLevel}, RAM=${sliceCur} / ${sliceMax})`,
+    `- CPU budget: ${capacity.cpuBudget.used}/${capacity.cpuBudget.total}`,
+    `- Slots: worker ${capacity.slots.worker.used}/${capacity.slots.worker.total}, build ${capacity.slots.previewBuild.used}/${capacity.slots.previewBuild.total}, tester ${capacity.slots.tester.used}, previews ${capacity.slots.runningPreviews.used}/${capacity.slots.runningPreviews.total}`,
+    `- Disk: root=${capacity.disk.dockerRootDir ?? 'n/a'}, free=${capacity.disk.freeGb ?? 'n/a'} GB, cache=${capacity.disk.buildCacheGb ?? 'n/a'} GB, floor=${capacity.disk.floorGb} GB`,
+    '',
+    '## Preview Containers',
+    '',
+  ];
+  if (capacity.containers.length === 0) {
+    lines.push('No live preview containers tracked.');
+  } else {
+    lines.push('| Todo | Name | Warn | Mem | CPU | Disk delta |');
+    lines.push('| --- | --- | --- | --- | --- | --- |');
+    for (const c of capacity.containers) {
+      const mem = c.latest
+        ? `${formatMbFromBytes(c.latest.memoryBytes)} / ${formatMbFromBytes(c.latest.memoryLimitBytes)}`
+        : 'n/a';
+      const cpu = c.latest ? `${c.latest.cpuPct}%` : 'n/a';
+      const delta = c.latest ? formatMbFromBytes(c.latest.diskDeltaBytes) : 'n/a';
+      lines.push(`| #${c.todoId} | ${mdCell(c.containerName)} | ${c.warnLevel} | ${mem} | ${cpu} | ${delta} |`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
 }

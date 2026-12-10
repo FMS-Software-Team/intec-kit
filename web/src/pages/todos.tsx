@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Search, X } from 'lucide-react';
 import { emptyAlias, selectTodos, type DashboardCounts, type TodoBucket } from '../lib/dashboard';
-import type { Snapshot, TodoView } from '../lib/types';
-import type { SortDir, TodoFilter, TodoSort } from '../lib/url-state';
+import type { QueuePayload, Snapshot, TodoSummaryItem, TodoView } from '../lib/types';
+import type { SortDir, TodoFilter, TodoMode, TodoSort } from '../lib/url-state';
 import { cn } from '../lib/cn';
 import { Button } from '../components/ui/button';
+import { Segmented } from '../components/ui/segmented';
 import { BulkActions } from '../components/bulk-actions';
+import { KanbanBoard } from '../components/kanban-board';
 import { TodoTable } from '../components/todo-table';
 import { SectionHead } from './overview';
 
@@ -24,6 +26,7 @@ function chipCount(counts: DashboardCounts, filter: TodoFilter): number {
 
 interface TodosPageProps {
   snapshot: Snapshot;
+  mode: TodoMode;
   filter: TodoFilter;
   project: string;
   query: string;
@@ -31,28 +34,38 @@ interface TodosPageProps {
   dir: SortDir;
   /** Computed once in App from `countTodos`, so the chips and the rows cannot disagree. */
   counts: DashboardCounts;
+  todoSummaries?: TodoSummaryItem[];
+  queuePayload?: QueuePayload | null;
+  onModeChange: (next: TodoMode) => void;
   onFilterChange: (next: TodoFilter) => void;
   onProjectChange: (next: string) => void;
   onQueryChange: (next: string) => void;
   onSortChange: (sort: TodoSort, dir: SortDir) => void;
   onOpen: (todo: TodoView) => void;
+  onRefresh?: () => void;
 }
 
 export function TodosPage({
   snapshot,
+  mode,
   filter,
   project,
   query,
   sort,
   dir,
   counts,
+  todoSummaries = [],
+  queuePayload,
+  onModeChange,
   onFilterChange,
   onProjectChange,
   onQueryChange,
   onSortChange,
   onOpen,
+  onRefresh,
 }: TodosPageProps) {
   const [draftQuery, setDraftQuery] = useState(query);
+  const [agentFilter, setAgentFilter] = useState('');
   const [selected, setSelected] = useState<ReadonlySet<number>>(new Set());
 
   useEffect(() => {
@@ -66,10 +79,15 @@ export function TodosPage({
     return () => clearTimeout(t);
   }, [draftQuery, query, onQueryChange]);
 
-  const rows = useMemo(
-    () => selectTodos(snapshot.todos, { filter, project, q: draftQuery, sort, dir }),
-    [snapshot.todos, filter, project, draftQuery, sort, dir],
+  const agents = useMemo(
+    () => Array.from(new Set(snapshot.todos.map((t) => t.agent).filter(Boolean))).sort(),
+    [snapshot.todos],
   );
+
+  const rows = useMemo(() => {
+    const base = selectTodos(snapshot.todos, { filter, project, q: draftQuery, sort, dir });
+    return agentFilter ? base.filter((t) => t.agent === agentFilter) : base;
+  }, [snapshot.todos, filter, project, draftQuery, sort, dir, agentFilter]);
 
   // Selection only covers rows that are currently visible; a filter change drops the rest.
   useEffect(() => {
@@ -82,10 +100,11 @@ export function TodosPage({
   }, [rows]);
 
   const selectedTodos = useMemo(() => rows.filter((todo) => selected.has(todo.id)), [rows, selected]);
-  const hasActiveFilter = filter !== 'all' || project !== '' || draftQuery.trim() !== '';
+  const hasActiveFilter = filter !== 'all' || project !== '' || agentFilter !== '' || draftQuery.trim() !== '';
 
   function clearAll(): void {
     setDraftQuery('');
+    setAgentFilter('');
     onFilterChange('all');
     onProjectChange('');
     onQueryChange('');
@@ -106,7 +125,18 @@ export function TodosPage({
 
   return (
     <section className="space-y-4">
-      <SectionHead title="Tất cả Todos" count={rows.length} />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <SectionHead title="Tất cả Todos" count={rows.length} />
+        <Segmented
+          value={mode}
+          ariaLabel="Chế độ hiển thị Todos"
+          onChange={onModeChange}
+          options={[
+            { value: 'table', label: 'Bảng', hint: 'Xem dạng danh sách có chọn nhiều dòng' },
+            { value: 'kanban', label: 'Kanban', hint: 'Xem bảng Kanban 7 cột theo vòng đời preview' },
+          ]}
+        />
+      </div>
 
       <div className="flex flex-col gap-3 rounded-lg border border-line bg-panel p-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -193,10 +223,42 @@ export function TodosPage({
               ))}
             </div>
           ) : null}
+
+          {agents.length > 1 ? (
+            <div className="flex flex-wrap items-center gap-1 rounded-md border border-line bg-sunken p-1">
+              <button
+                type="button"
+                aria-pressed={agentFilter === ''}
+                onClick={() => setAgentFilter('')}
+                className={cn(
+                  'cursor-pointer rounded-[5px] px-2 py-1 text-xs transition-colors',
+                  agentFilter === '' ? 'bg-panel-2 text-ink ring-1 ring-line-strong' : 'text-ink-dim hover:text-ink',
+                )}
+              >
+                Mọi agent
+              </button>
+              {agents.map((ag) => (
+                <button
+                  key={ag}
+                  type="button"
+                  aria-pressed={agentFilter === ag}
+                  onClick={() => setAgentFilter(agentFilter === ag ? '' : ag)}
+                  className={cn(
+                    'cursor-pointer rounded-[5px] px-2 py-1 font-mono text-[11px] transition-colors',
+                    agentFilter === ag ? 'bg-panel-2 text-accent ring-1 ring-accent/40' : 'text-ink-dim hover:text-ink',
+                  )}
+                >
+                  {ag}
+                </button>
+              ))}
+            </div>
+          ) : null}
         </div>
       </div>
 
-      <BulkActions selected={selectedTodos} onClear={() => setSelected(new Set())} onDone={() => undefined} />
+      {mode === 'table' ? (
+        <BulkActions selected={selectedTodos} onClear={() => setSelected(new Set())} onDone={() => undefined} />
+      ) : null}
 
       {rows.length === 0 && snapshot.todos.length > 0 && hasActiveFilter ? (
         <div className="rounded-lg border border-dashed border-line bg-panel/60 px-4 py-8 text-center">
@@ -208,6 +270,14 @@ export function TodosPage({
             <X size={13} /> Xoá bộ lọc
           </Button>
         </div>
+      ) : mode === 'kanban' ? (
+        <KanbanBoard
+          todos={rows}
+          summaries={todoSummaries}
+          queuePayload={queuePayload}
+          onOpen={onOpen}
+          onRefresh={onRefresh ?? (() => undefined)}
+        />
       ) : (
         <TodoTable
           rows={rows}

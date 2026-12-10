@@ -302,6 +302,8 @@ export type QueueWaitType = 'worker-slot' | 'build-slot' | 'tester-slot' | 'back
 export interface QueueItem {
   id: number;
   position: number;
+  project?: string;
+  title?: string;
   waitingSince: string;
   waitType: QueueWaitType;
   priority: number;
@@ -325,7 +327,7 @@ export interface QueuePayload {
   queue: QueueItem[];
 }
 
-export type CapacityWarnLevel = 'ok' | 'warn' | 'critical';
+export type CapacityWarnLevel = 'ok' | 'warn75' | 'warn90';
 
 export interface CapacityAgent {
   todoId: number;
@@ -341,28 +343,40 @@ export interface CapacitySlice {
   name: string;
   status: 'active' | 'none';
   memoryCurrentBytes: number | null;
-  memoryHighBytes: number | null;
-  memoryMaxBytes: number | null;
-  cpuQuotaPct: number | null;
+  memoryHighBytes: number;
+  memoryMaxBytes: number;
+  cpuQuotaPct: number;
   warnLevel: CapacityWarnLevel;
 }
 
 export interface CapacityDisk {
-  dockerRootDir: string;
-  freeGb: number;
-  buildCacheGb: number;
+  dockerRootDir: string | null;
+  freeGb: number | null;
+  buildCacheGb: number | null;
   floorGb: number;
-  perTodoDelta: { todoId: number; diskDeltaMb: number }[];
+  perTodoDelta: Record<number, number>;
+}
+
+export interface CapacityContainerLatest {
+  cpuPct: number;
+  memoryBytes: number;
+  memoryLimitBytes: number;
+  diskDeltaBytes: number;
+  at: string;
+}
+
+export interface CapacityContainerMax10m {
+  cpuPct: number;
+  memoryBytes: number;
+  diskDeltaBytes: number;
 }
 
 export interface CapacityContainer {
   todoId: number;
-  round: number;
-  cpuPct: number | null;
-  maxCpuPct10m: number | null;
-  ramMb: number | null;
-  maxRamMb10m: number | null;
-  diskDeltaMb: number | null;
+  containerName: string;
+  alive: boolean;
+  latest: CapacityContainerLatest | null;
+  max10m: CapacityContainerMax10m | null;
   warnLevel: CapacityWarnLevel;
 }
 
@@ -377,28 +391,21 @@ export interface CapacityPayload {
   slots?: {
     worker: { used: number; total: number };
     previewBuild: { used: number; total: number };
-    tester: { used: number; total: number };
+    tester: { used: number };
     runningPreviews: { used: number; total: number };
   };
   disk?: CapacityDisk;
   containers?: CapacityContainer[];
 }
 
-export interface TodoSummaryResources {
-  cpuPct: number | null;
-  ramMb: number | null;
-  maxCpuPct10m: number | null;
-  maxRamMb10m: number | null;
-  diskDeltaMb: number | null;
-  warnLevel: CapacityWarnLevel;
-}
-
 export interface TodoSummaryItem {
   id: number;
   title: string;
   project: string;
+  projects: string[];
   agent: string;
   model: string | null;
+  state: string;
   lifecycleState: PreviewState;
   kanbanColumn: KanbanColumn;
   round: number;
@@ -406,10 +413,16 @@ export interface TodoSummaryItem {
   previewUrl: string | null;
   basicAuthUser: string | null;
   dbState: 'shared' | 'isolated' | string | null;
-  phaseDurations: Record<string, number>;
-  resources: TodoSummaryResources | null;
+  phaseDurations: Record<string, number | null>;
+  resources: CapacityContainer | null;
   blockedReason: BlockedReason | null;
   blockedMessage: string | null;
+  branch: string | null;
+  worktreePath: string | null;
+  prNumber: number | null;
+  prUrl: string | null;
+  priority: number;
+  error: string | null;
 }
 
 export interface TodosPayload {
@@ -442,6 +455,6 @@ export interface QueuePauseResponse {
 export interface TodoPriorityResponse {
   schemaVersion: '1';
   ok: true;
-  todoId: number;
+  id: number;
   priority: number;
 }

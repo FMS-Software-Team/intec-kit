@@ -16,7 +16,13 @@ import { publicHostAllowedIn } from "./authority.js";
 import { parseFields, pickStateFields, readTodoQuery, renderTodoMarkdown, selectTodos, slimTodo, STATE_FIELDS } from "./ax.js";
 import { CONTROL_HEADER, CONTROL_SHUTDOWN_PATH, HEALTH_PATH, type WebMode } from "./daemon.js";
 import { STATIC_SECURITY_HEADERS, handleLoginRequest, sameControlKey } from "./login.js";
-import { renderLlmsTxt, renderStateMarkdown } from "./markdown.js";
+import {
+  renderCapacityMarkdown,
+  renderKanbanMarkdown,
+  renderLlmsTxt,
+  renderQueueMarkdown,
+  renderStateMarkdown,
+} from "./markdown.js";
 import { loadModels, type ModelCache, type ModelRun } from "./models.js";
 import { authorize, hostAllowedFor, hostAllowedIn, isLoopbackAddress, isProxyForwarded } from "./origin.js";
 import { addProjectFromOrca, addProjectFromPath, removeProject, type GitRun } from "./projects-api.js";
@@ -696,6 +702,35 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
     const format = url.searchParams.get("format");
     if ((req.method ?? "GET") === "GET" && pagePath && (format === "md" || format === "json")) {
       try {
+        const viewParam = url.searchParams.get("view");
+        const modeParam = url.searchParams.get("mode");
+        if (viewParam === "queue") {
+          const queuePayload = buildQueuePayload({ home: ctx.home, now: ctx.now() });
+          if (format === "json") sendJson(res, 200, queuePayload);
+          else sendText(res, 200, renderQueueMarkdown(queuePayload), "text/markdown; charset=utf-8");
+          return;
+        }
+        if (viewParam === "capacity") {
+          const capPayload = buildExtendedCapacityPayload({
+            home: ctx.home,
+            base: ctx.capacityMonitor.peek(),
+            statsCollector: ctx.statsCollector,
+            now: ctx.now(),
+          });
+          if (format === "json") sendJson(res, 200, capPayload);
+          else sendText(res, 200, renderCapacityMarkdown(capPayload), "text/markdown; charset=utf-8");
+          return;
+        }
+        if (viewParam === "kanban" || (viewParam === "todos" && modeParam === "kanban")) {
+          const todosPayload = buildTodosPayload({
+            home: ctx.home,
+            statsCollector: ctx.statsCollector,
+            now: ctx.now(),
+          });
+          if (format === "json") sendJson(res, 200, todosPayload);
+          else sendText(res, 200, renderKanbanMarkdown(todosPayload.items, todosPayload.generatedAt), "text/markdown; charset=utf-8");
+          return;
+        }
         const snap = ctx.snapshot();
         const query = readTodoQuery(url.searchParams);
         if (format === "json") {

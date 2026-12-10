@@ -7,6 +7,7 @@ import type {
   TodoPreviewAccessResponse,
   TodoPreviewLogResponse,
   TodoPriorityResponse,
+  TodosPayload,
 } from './types';
 
 export class ApiError extends Error {
@@ -102,6 +103,10 @@ export function fetchCapacity(): Promise<CapacityPayload> {
   return request<CapacityPayload>('/api/capacity');
 }
 
+export function fetchTodos(): Promise<TodosPayload> {
+  return request<TodosPayload>('/api/todos');
+}
+
 export function pauseQueue(project?: string): Promise<QueuePauseResponse> {
   return request<QueuePauseResponse>('/api/queue/pause', {
     method: 'POST',
@@ -139,6 +144,7 @@ export const api = {
   previewLog: fetchPreviewLog,
   queue: fetchQueue,
   capacity: fetchCapacity,
+  todos: fetchTodos,
   pauseQueue,
   resumeQueue,
   setTodoPriority,
@@ -160,12 +166,18 @@ export function openEvents(
   onSnapshot: (snapshot: Snapshot) => void,
   onStatus: (connected: boolean) => void,
   onError?: () => void,
+  onCapacity?: (payload: CapacityPayload) => void,
 ): EventStream {
   const url = new URL('/api/events', window.location.origin);
   let source: EventSource | null = null;
+  let capacityListener: ((event: MessageEvent<string>) => void) | null = null;
 
   const close = (): void => {
     if (!source) return;
+    if (capacityListener) {
+      source.removeEventListener('capacity', capacityListener as EventListener);
+      capacityListener = null;
+    }
     source.onopen = null;
     source.onerror = null;
     source.onmessage = null;
@@ -196,6 +208,16 @@ export function openEvents(
         onStatus(false);
       }
     };
+    if (onCapacity) {
+      capacityListener = (event) => {
+        try {
+          onCapacity(JSON.parse(event.data) as CapacityPayload);
+        } catch {
+          // ignore malformed capacity payload
+        }
+      };
+      next.addEventListener('capacity', capacityListener as EventListener);
+    }
   };
 
   connect();

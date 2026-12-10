@@ -16,6 +16,7 @@ Các tài liệu này mô tả đúng những gì đang chạy trên nhánh `dev
 | [Kiến trúc hệ thống](architecture.md) | Sơ đồ tương tác, bản đồ mã nguồn (`src/`, `src/dashboard/`, `web/`, `extensions/`), vòng đời Todo/Verify/Review/Capacity và sổ quyết định kiến trúc | Kỹ sư, reviewer, AI agent |
 | [Phát triển & Vận hành](development-and-operations.md) | Quy trình build, kiểm thử (`vitest`, live eval), CI/CD, phát hành GitHub Packages và runbook vận hành dịch vụ nền | Maintainer, DevOps, AI agent |
 | [Docker Preview (`IK-25a`)](previews.md) | Hướng dẫn cấu hình `preview:`, bảo mật container & Caddy basic auth, AI tester `verdict.md` và vận hành stack | PO, kỹ sư, AI agent |
+| [Kanban, Queue & Capacity (`IK-25b`)](kanban.md) | Ánh xạ 13 trạng thái -> 7 cột Kanban, hàng đợi FIFO & ETA p50, cảnh báo tài nguyên 75%/90% và AX endpoints | PO, kỹ sư, AI agent |
 | [HTTP API Control Room](api.md) | Hợp đồng JSON `schemaVersion: "1"`, mã lỗi có cấu trúc và các route `/api/*` | Kỹ sư, AI agent |
 
 ### Tài liệu gốc nằm ngoài `docs/` (Chủ sở hữu chuyên biệt)
