@@ -53,6 +53,10 @@ Các tài liệu dưới đây được giữ lại để đối chiếu bối c
 
 ---
 
-## 4. Roadmap & Kế hoạch triển khai tiếp theo
+## 4. Roadmap & Kế hoạch triển khai (Intent — Chốt ngày 2026-12-10)
 
-> Phần Roadmap và Kế hoạch triển khai tiếp theo sẽ được bổ sung tại đây sau khi hoàn tất rà soát nền tảng hiện tại và chốt định hướng phát triển từ PO/tác giả dự án.
+| Tài liệu | Vai trò | Tình trạng |
+|---|---|---|
+| [Roadmap phát triển](roadmap.md) | Định hướng nội bộ 4 giai đoạn, 4 quyết định chiến lược đã được PO chốt ngày 2026-12-10 và nguyên tắc YAGNI | Đã chốt định hướng |
+| [Kế hoạch triển khai](implementation-plan.md) | Chi tiết các Work Packages (`WP-0.1` → `WP-3.3`), đồ thị phụ thuộc, phạm vi module và tiêu chí nghiệm thu (DoD) | Sẵn sàng chia ticket thực thi |
+| [Báo cáo nghiên cứu định hướng](../plans/reports/research-261210-intec-kit-product-direction.md) | Phân tích hiện trạng codebase và bối cảnh kỹ thuật làm cơ sở cho Roadmap | Tài liệu nền |
