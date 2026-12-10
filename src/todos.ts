@@ -5,13 +5,13 @@ export {
   normalizeOptional, projectOf, resolveRunner, resolveReviewer, missingModelError, warnLegacyModelFields, resolveReview, resolveTurnTimeoutSeconds, resolveReviewTimeoutMs, reviewHardCapMs, todosPath, todosLockPath, resolveNotifyMaxAttempts, resolveNotifyPrompt, parseTimerInterval, parseTimerWindow, resolveTimer, isWithinWindow, loadTodos, saveTodos, acquireLock, assertDependencies, isEligible, blockingDependency, requireTodo, errorText, todoLockPath, readBriefFile, reviewLockPath, REVIEW_MODEL_KEYS, type EffectiveModel, type LegacyWarnScope, type ResolvedReview, type ResolvedTimer,
 } from "./todos/store.js";
 export {
-  nextId, slugify, defaultName, updateQueueSettings, addTodo, approveTodo, cancelTodo, retryTodo, unblockTodo, type AddTodoInput, type QueueSettings,
+  nextId, slugify, defaultName, updateQueueSettings, addTodo, approveTodo, cancelTodo, retryTodo, unblockTodo, setQueuePaused, setTodoPriority, type AddTodoInput, type QueueSettings,
 } from "./todos/mutations.js";
 export {
   NEEDS_INPUT_AGENT_STATES, retryLaunchId, listAgents, findAgent, countActive, parseWorktreeCreate, UNATTENDED_NOTE, buildStartPrompt, sessionNonceOf, sessionMarkerOf, verifyConfigOf, canDispatch, estimateForAgent, liveAgentMemoryMb, findAgentTerminal, type AgentRow, type WorktreeLaunch, type ExtraRepo, type DispatchContext, type RegistryRead, type CapacityContext, type VerifyDeps, type WorktreeChanges,
 } from "./todos/orca.js";
 export {
-  NOTIFY_TIMEOUT_MS, SEND_ID_PATTERN, pendingNotifications, buildNotificationText, notificationSendId, notifyTestSendId, resolveNotifyExecutable, sendChatMessage, probeNotifyThread, type TodoNotification, type NotifyProbe,
+  NOTIFY_TIMEOUT_MS, SEND_ID_PATTERN, pendingNotifications, buildNotificationText, notificationSendId, notifyTestSendId, resolveNotifyExecutable, sendChatMessage, probeNotifyThread, previewBuildStartLine, previewBuildFailLine, type TodoNotification, type NotifyProbe,
 } from "./todos/notify.js";
 export {
   reviewLogPath, failReview, type ReviewPatch,

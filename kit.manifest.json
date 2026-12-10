@@ -187,6 +187,16 @@
       ]
     },
     {
+      "type": "skill",
+      "path": "skills/ik-preview-onboarding",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
       "type": "extension",
       "path": "extensions/pi-footer-cache-tps.ts",
       "targets": [

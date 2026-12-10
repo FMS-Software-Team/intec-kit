@@ -71,6 +71,79 @@ export interface TodoFollowUp {
 
 export type ReviewState = 'idle' | 'queued' | 'running' | 'agreed' | 'blocked';
 
+export type PreviewState =
+  | 'queued' | 'running' | 'linting' | 'fixing'
+  | 'building' | 'starting' | 'testing' | 'reviewing'
+  | 'pr_open' | 'ready' | 'blocked' | 'merged' | 'cancelled';
+
+export type PreviewPhase =
+  | 'linting' | 'fixing' | 'building' | 'starting'
+  | 'testing' | 'reviewing' | 'pr_open' | 'ready' | 'merged';
+
+export type BlockedReason =
+  | 'preview-config' | 'infrastructure' | 'proxy' | 'lint'
+  | 'push' | 'rebase' | 'ci' | 'test-fail'
+  | 'review' | 'pr-closed' | 'pr-in-use' | 'capacity'
+  | 'disk' | 'verify-spec' | 'reconcile';
+
+export type PreviewActor = 'queue' | 'cli' | 'dashboard' | `bot:${string}`;
+
+export interface PreviewCounters {
+  test: number;
+  review: number;
+  lint: number;
+  ci: number;
+}
+
+export interface PreviewPhaseTiming {
+  startedAt: string;
+  endedAt?: string;
+}
+
+export interface PreviewData {
+  phase: PreviewPhase | 'queued';
+  round: number;
+  maxRounds: number;
+  counters: PreviewCounters;
+  blockedReason?: BlockedReason;
+  blockedMessage?: string;
+  workerPid?: number;
+  buildContainerName?: string;
+  buildQueuedAt?: string;
+  previewHost?: string;
+  previewUrl?: string;
+  prNumber?: number;
+  prUrl?: string;
+  headSha?: string;
+  imageTag?: string;
+  imageDigest?: string;
+  contextDigest?: string;
+  envFingerprint?: string;
+  beImageDigest?: string;
+  beSha?: string;
+  schemaFingerprint?: string;
+  baseSha?: string;
+  tls?: 'caddy-internal' | 'ignored';
+  lint?: 'pass' | 'none';
+  sliceStatus?: 'active' | 'none';
+  keepUntil?: string;
+  lastPrPollAt?: string;
+  consecutivePrPollErrors?: number;
+  phases?: Record<string, PreviewPhaseTiming>;
+  testing?: { pid?: number; startedAt: string; round: number; sha: string; imageDigest: string };
+  lastTest?: {
+    sha: string;
+    imageDigest: string;
+    verdict: 'pass' | 'fail' | 'inconclusive';
+    at: string;
+    counted: boolean;
+    reason?: string;
+  };
+}
+
+/** Alias kept for callers referencing the todo's Docker preview substate. */
+export type TodoPreview = PreviewData;
+
 export type TodoMailKind = 'findings' | 'question' | 'answer' | 'fix' | 'verdict';
 
 export interface TodoMail {
@@ -125,6 +198,16 @@ export interface TodoView {
   followUps?: TodoFollowUp[];
   /** Pull request opened for this todo, when the run reports one. */
   prUrl?: string | null;
+  /** Queue priority (higher runs first in worker dispatch). */
+  priority?: number;
+  /** Docker preview + AI test substate; absent for projects without preview:. */
+  preview?: PreviewData;
+  /** Credential-free preview URL when surfaced directly on the view. */
+  previewUrl?: string | null;
+  /** Basic auth username only (password is never included in snapshots). */
+  basicAuthUser?: string | null;
+  /** Preview database mode ('shared' triggers test-data warning badge). */
+  dbState?: 'shared' | 'isolated' | string | null;
   /** openmausbot chat thread this todo reports to; null when it reports nowhere. */
   notifyThread?: string | null;
   /** Event keys already reported, so the same news is never sent twice. */
@@ -171,6 +254,7 @@ export interface ProjectSuggestion {
 }
 
 export interface Snapshot {
+  schemaVersion?: '1';
   generatedAt: string;
   settings: {
     maxParallel: number;
@@ -201,4 +285,163 @@ export interface ModelCache {
   fetchedAt: string;
   error: string | null;
   models: ModelInfo[];
+}
+
+export type KanbanColumn =
+  | 'Queue'
+  | 'Running'
+  | 'Build/Test'
+  | 'Fixing'
+  | 'Review'
+  | 'Ready'
+  | 'Blocked'
+  | 'Archived';
+
+export type QueueWaitType = 'worker-slot' | 'build-slot' | 'tester-slot' | 'backend-after';
+
+export interface QueueItem {
+  id: number;
+  position: number;
+  waitingSince: string;
+  waitType: QueueWaitType;
+  priority: number;
+  etaSec: number | null;
+}
+
+export interface QueuePayload {
+  schemaVersion: '1';
+  generatedAt: string;
+  paused: { global: boolean; projects: string[] };
+  slots: {
+    workerUsed: number;
+    workerTotal: number;
+    previewBuildUsed: number;
+    previewBuildTotal: number;
+    runningPreviewsUsed: number;
+    maxRunningPreviews: number;
+    cpuBudgetUsed: number;
+    cpuBudgetTotal: number;
+  };
+  queue: QueueItem[];
+}
+
+export type CapacityWarnLevel = 'ok' | 'warn' | 'critical';
+
+export interface CapacityAgent {
+  todoId: number;
+  agent: string;
+  model: string | null;
+  rssMb: number;
+  estimateMb: number;
+  source: string;
+  state: 'running' | 'stopped';
+}
+
+export interface CapacitySlice {
+  name: string;
+  status: 'active' | 'none';
+  memoryCurrentBytes: number | null;
+  memoryHighBytes: number | null;
+  memoryMaxBytes: number | null;
+  cpuQuotaPct: number | null;
+  warnLevel: CapacityWarnLevel;
+}
+
+export interface CapacityDisk {
+  dockerRootDir: string;
+  freeGb: number;
+  buildCacheGb: number;
+  floorGb: number;
+  perTodoDelta: { todoId: number; diskDeltaMb: number }[];
+}
+
+export interface CapacityContainer {
+  todoId: number;
+  round: number;
+  cpuPct: number | null;
+  maxCpuPct10m: number | null;
+  ramMb: number | null;
+  maxRamMb10m: number | null;
+  diskDeltaMb: number | null;
+  warnLevel: CapacityWarnLevel;
+}
+
+export interface CapacityPayload {
+  schemaVersion: '1';
+  generatedAt: string;
+  host: { totalMb: number; availableMb: number; psiSome10: number | null };
+  agents: CapacityAgent[];
+  budget: { agentMemoryBudgetMb: number; reservedMb: number };
+  slice?: CapacitySlice;
+  cpuBudget?: { used: number; total: number };
+  slots?: {
+    worker: { used: number; total: number };
+    previewBuild: { used: number; total: number };
+    tester: { used: number; total: number };
+    runningPreviews: { used: number; total: number };
+  };
+  disk?: CapacityDisk;
+  containers?: CapacityContainer[];
+}
+
+export interface TodoSummaryResources {
+  cpuPct: number | null;
+  ramMb: number | null;
+  maxCpuPct10m: number | null;
+  maxRamMb10m: number | null;
+  diskDeltaMb: number | null;
+  warnLevel: CapacityWarnLevel;
+}
+
+export interface TodoSummaryItem {
+  id: number;
+  title: string;
+  project: string;
+  agent: string;
+  model: string | null;
+  lifecycleState: PreviewState;
+  kanbanColumn: KanbanColumn;
+  round: number;
+  maxTestRounds: number;
+  previewUrl: string | null;
+  basicAuthUser: string | null;
+  dbState: 'shared' | 'isolated' | string | null;
+  phaseDurations: Record<string, number>;
+  resources: TodoSummaryResources | null;
+  blockedReason: BlockedReason | null;
+  blockedMessage: string | null;
+}
+
+export interface TodosPayload {
+  schemaVersion: '1';
+  generatedAt: string;
+  items: TodoSummaryItem[];
+}
+
+export interface TodoPreviewAccessResponse {
+  schemaVersion: '1';
+  previewUrl: string;
+  username: string;
+  password: string;
+}
+
+export interface TodoPreviewLogResponse {
+  schemaVersion: '1';
+  todoId: number;
+  round: number;
+  truncated: boolean;
+  log: string;
+}
+
+export interface QueuePauseResponse {
+  schemaVersion: '1';
+  ok: true;
+  paused: { global: boolean; projects: string[] };
+}
+
+export interface TodoPriorityResponse {
+  schemaVersion: '1';
+  ok: true;
+  todoId: number;
+  priority: number;
 }

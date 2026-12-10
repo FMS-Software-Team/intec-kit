@@ -1,12 +1,16 @@
 import { useEffect, useState } from 'react';
 import {
-  AlertTriangle, Check, CheckCircle2, CircleDashed, Copy, Loader2, Send, ShieldAlert, X,
+  AlertTriangle, Check, CheckCircle2, CircleDashed, Copy, ExternalLink, Eye, EyeOff, FileText, Loader2, RefreshCw, Send, ShieldAlert, X,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { jiraKey } from '../lib/dashboard';
 import { contextLabel, copyText, relative } from '../lib/format';
-import { TONE_BG, TONE_CLASS, statusOf } from '../lib/status';
-import type { RunState, TodoReview, TodoView } from '../lib/types';
+import {
+  TONE_BG, TONE_CLASS, blockedReasonLabel, previewPhaseTone, previewStatusLabel, statusOf,
+} from '../lib/status';
+import type {
+  PreviewData, RunState, TodoPreviewAccessResponse, TodoPreviewLogResponse, TodoReview, TodoView,
+} from '../lib/types';
 import { cn } from '../lib/cn';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
@@ -37,28 +41,57 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
   const [request, setRequest] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [unlocked, setUnlocked] = useState<{ id: number; name: string }[] | null>(null);
+  const [previewAccess, setPreviewAccess] = useState<TodoPreviewAccessResponse | null>(null);
+  const [previewAccessBusy, setPreviewAccessBusy] = useState(false);
+  const [previewAccessError, setPreviewAccessError] = useState<string | null>(null);
+  const [showPassword, setShowPassword] = useState(false);
+  const [logOpen, setLogOpen] = useState(false);
+  const [logRound, setLogRound] = useState<number | undefined>(undefined);
+  const [logData, setLogData] = useState<TodoPreviewLogResponse | null>(null);
+  const [logBusy, setLogBusy] = useState(false);
+  const [logError, setLogError] = useState<string | null>(null);
+
+  const todoId = todo?.id ?? null;
 
   useEffect(() => {
-    if (!todo) {
-      setConfirmApprove(false);
-      setConfirmCancel(false);
-      setError(null);
-      setUnlocked(null);
-      setRequest('');
-      setSending(false);
-    }
-  }, [todo]);
+    setConfirmApprove(false);
+    setConfirmCancel(false);
+    setError(null);
+    setUnlocked(null);
+    setRequest('');
+    setSending(false);
+    setPreviewAccess(null);
+    setPreviewAccessBusy(false);
+    setPreviewAccessError(null);
+    setShowPassword(false);
+    setLogOpen(false);
+    setLogRound(undefined);
+    setLogData(null);
+    setLogBusy(false);
+    setLogError(null);
+  }, [todoId]);
 
   if (!todo) return null;
   const status = statusOf(todo);
   const run = todo.run;
+  const preview = todo.preview;
+  const previewUrl = preview?.previewUrl ?? todo.previewUrl ?? null;
+  const hasPreview = Boolean(preview || previewUrl);
+  const isSharedTestDb = todo.dbState === 'shared' || (hasPreview && todo.dbState !== 'isolated');
   const tokens = contextLabel(run?.tokens ?? null);
   const tokenPercent =
     run?.tokens && run.tokens.contextWindow > 0
       ? Math.min(100, Math.round((run.tokens.used / run.tokens.contextWindow) * 100))
       : null;
   const dependents = todos.filter((item) => item.after.includes(todo.id));
-  const canSend = (todo.state === 'done' || todo.state === 'failed') && Boolean(todo.worktreePath);
+  const canSend = (
+    todo.state === 'done'
+    || todo.state === 'failed'
+    || (todo.state === 'work-done' && preview?.phase === 'fixing')
+  ) && Boolean(todo.worktreePath);
+  const canRetry = todo.state === 'failed' || (todo.state === 'blocked' && Boolean(preview));
+  const canCancel = ['ready', 'failed', 'blocked', 'done'].includes(todo.state)
+    || (Boolean(preview) && todo.state !== 'approved' && todo.state !== 'cancelled');
   const configuredModel = run?.configuredModel ?? todo.runner?.model ?? todo.model;
   const actualModel = run?.model ?? null;
   const modelDrift = Boolean(configuredModel && actualModel && configuredModel !== actualModel);
@@ -127,6 +160,47 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
     }
   }
 
+  async function handleOpenPreview(): Promise<void> {
+    if (!todo) return;
+    setPreviewAccessBusy(true);
+    setPreviewAccessError(null);
+    setShowPassword(false);
+    try {
+      const access = await api.previewAccess(todo.id);
+      setPreviewAccess(access);
+    } catch (e) {
+      const msg = e instanceof ApiError ? e.message : String(e);
+      setPreviewAccessError(msg);
+      toast.push(msg, 'error');
+    } finally {
+      setPreviewAccessBusy(false);
+    }
+  }
+
+  async function loadPreviewLog(round?: number): Promise<void> {
+    if (!todo) return;
+    setLogBusy(true);
+    setLogError(null);
+    setLogRound(round);
+    try {
+      const data = await api.previewLog(todo.id, round);
+      setLogData(data);
+    } catch (e) {
+      const msg = e instanceof ApiError ? e.message : String(e);
+      setLogError(msg);
+    } finally {
+      setLogBusy(false);
+    }
+  }
+
+  function handleToggleLog(): void {
+    const nextOpen = !logOpen;
+    setLogOpen(nextOpen);
+    if (nextOpen && !logData && !logBusy) {
+      void loadPreviewLog(logRound);
+    }
+  }
+
   function copySummaryMarkdown(): void {
     if (!todo) return;
     const lines = [
@@ -178,12 +252,12 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
                   <Check size={13} /> Duyệt
                 </Button>
               ) : null}
-              {todo.state === 'failed' ? (
+              {canRetry ? (
                 <Button variant="primary" size="sm" disabled={busy} onClick={() => void act('retry')}>
                   Thử lại
                 </Button>
               ) : null}
-              {['ready', 'failed', 'blocked', 'done'].includes(todo.state) ? (
+              {canCancel ? (
                 <Button variant="danger" size="sm" disabled={busy} onClick={() => setConfirmCancel(true)}>
                   <X size={13} /> Huỷ
                 </Button>
@@ -237,6 +311,29 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
             <p className="rounded-md border border-accent/40 bg-accent/10 px-3 py-2 text-xs text-accent">
               Đã mở khoá: {unlocked.map((item) => `#${item.id} ${item.name}`).join(' · ')}
             </p>
+          ) : null}
+
+          {hasPreview ? (
+            <PreviewSection
+              preview={preview}
+              previewUrl={previewUrl}
+              basicAuthUser={todo.basicAuthUser ?? null}
+              isSharedTestDb={isSharedTestDb}
+              previewAccess={previewAccess}
+              previewAccessBusy={previewAccessBusy}
+              previewAccessError={previewAccessError}
+              showPassword={showPassword}
+              onOpenPreview={() => void handleOpenPreview()}
+              onToggleShowPassword={() => setShowPassword((prev) => !prev)}
+              onCopy={(label, value) => void copy(label, value)}
+              logOpen={logOpen}
+              logData={logData}
+              logBusy={logBusy}
+              logError={logError}
+              logRound={logRound}
+              onToggleLog={handleToggleLog}
+              onRefreshLog={(round) => void loadPreviewLog(round)}
+            />
           ) : null}
 
           <section className="rounded-lg border border-line bg-sunken p-3">
@@ -693,5 +790,281 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
       <div className="text-[11px] uppercase tracking-wider text-ink-faint">{label}</div>
       <div className="mt-0.5 truncate text-xs text-ink-dim">{children}</div>
     </div>
+  );
+}
+
+interface PreviewSectionProps {
+  preview?: PreviewData;
+  previewUrl: string | null;
+  basicAuthUser: string | null;
+  isSharedTestDb: boolean;
+  previewAccess: TodoPreviewAccessResponse | null;
+  previewAccessBusy: boolean;
+  previewAccessError: string | null;
+  showPassword: boolean;
+  onOpenPreview: () => void;
+  onToggleShowPassword: () => void;
+  onCopy: (label: string, value: string) => void;
+  logOpen: boolean;
+  logData: TodoPreviewLogResponse | null;
+  logBusy: boolean;
+  logError: string | null;
+  logRound?: number;
+  onToggleLog: () => void;
+  onRefreshLog: (round?: number) => void;
+}
+
+function phaseBadgeTone(tone: 'attention' | 'progress' | 'ok' | 'danger' | 'muted'): 'neutral' | 'accent' | 'attention' | 'progress' | 'danger' {
+  if (tone === 'ok') return 'accent';
+  if (tone === 'muted') return 'neutral';
+  return tone;
+}
+
+function PreviewSection({
+  preview,
+  previewUrl,
+  basicAuthUser,
+  isSharedTestDb,
+  previewAccess,
+  previewAccessBusy,
+  previewAccessError,
+  showPassword,
+  onOpenPreview,
+  onToggleShowPassword,
+  onCopy,
+  logOpen,
+  logData,
+  logBusy,
+  logError,
+  logRound,
+  onToggleLog,
+  onRefreshLog,
+}: PreviewSectionProps) {
+  const phaseLabel = preview ? previewStatusLabel(preview) : 'Preview';
+  const phaseTone = preview ? phaseBadgeTone(previewPhaseTone(preview.phase)) : 'progress';
+  const maxRounds = preview?.maxRounds ?? 3;
+  const roundDisplay = preview ? `${Math.min(preview.round + 1, maxRounds)}/${maxRounds}` : null;
+  const availableRounds = preview && preview.round > 1
+    ? Array.from({ length: preview.round }, (_, idx) => idx + 1)
+    : [];
+
+  return (
+    <section className="space-y-3 rounded-lg border border-line bg-sunken p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[11px] font-medium uppercase tracking-wider text-ink-faint">
+            Docker Preview
+          </span>
+          {preview ? <Badge tone={phaseTone}>{phaseLabel}</Badge> : null}
+          {roundDisplay ? (
+            <Badge tone="neutral" className="num">
+              Vòng {roundDisplay}
+            </Badge>
+          ) : null}
+        </div>
+        {isSharedTestDb ? (
+          <Badge tone="attention" data-testid="preview-test-data-warning">
+            <AlertTriangle size={11} /> dữ liệu test, không phải môi trường thật
+          </Badge>
+        ) : null}
+      </div>
+
+      {preview?.blockedReason ? (
+        <div className="rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">
+          <div className="font-semibold">{blockedReasonLabel(preview.blockedReason)}</div>
+          {preview.blockedMessage ? <p className="mt-0.5 text-ink-dim">{preview.blockedMessage}</p> : null}
+        </div>
+      ) : null}
+
+      {previewUrl ? (
+        <div className="space-y-2 rounded-md border border-line bg-panel px-3 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="text-[11px] uppercase tracking-wider text-ink-faint">URL Preview</div>
+              <div className="mt-0.5 truncate font-mono text-[11px] text-ink-dim" title={previewUrl}>
+                {previewUrl}
+              </div>
+              {basicAuthUser ? (
+                <div className="mt-0.5 text-[11px] text-ink-faint">
+                  Tài khoản: <code className="font-mono text-ink-dim">{basicAuthUser}</code>
+                </div>
+              ) : null}
+            </div>
+            <Button
+              variant="primary"
+              size="md"
+              disabled={previewAccessBusy}
+              onClick={onOpenPreview}
+              className="[@media(pointer:coarse)]:min-h-[44px]"
+            >
+              {previewAccessBusy ? <Loader2 size={14} className="animate-spin" /> : <ExternalLink size={14} />}
+              Mở preview
+            </Button>
+          </div>
+
+          {previewAccessError ? (
+            <p className="rounded border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-[11px] text-danger">
+              {previewAccessError}
+            </p>
+          ) : null}
+
+          {previewAccess ? (
+            <div className="space-y-2 border-t border-line pt-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <a
+                  href={previewAccess.previewUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex min-h-[var(--control-h)] items-center gap-1.5 rounded-md border border-accent/40 bg-accent/12 px-3 text-xs font-medium text-accent transition-colors hover:bg-accent/20 [@media(pointer:coarse)]:min-h-[44px]"
+                >
+                  <ExternalLink size={13} /> Mở tab preview
+                </a>
+                <span className="text-[11px] text-ink-faint">
+                  Basic auth không gắn vào URL
+                </span>
+              </div>
+
+              <CopyRow
+                label="Tài khoản"
+                value={previewAccess.username}
+                mono
+                onCopy={() => onCopy('tài khoản preview', previewAccess.username)}
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="shrink-0 text-[11px] uppercase tracking-wider text-ink-faint">Mật khẩu</span>
+                <span className="min-w-0 flex-1 truncate text-right font-mono text-[11px] text-ink-dim">
+                  {showPassword ? previewAccess.password : '••••••••••••'}
+                </span>
+                <div className="flex items-center gap-1">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={onToggleShowPassword}
+                    className="[@media(pointer:coarse)]:min-h-[44px]"
+                  >
+                    {showPassword ? <EyeOff size={12} /> : <Eye size={12} />}
+                    {showPassword ? 'Ẩn' : 'Hiện'}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => onCopy('mật khẩu preview', previewAccess.password)}
+                    className="[@media(pointer:coarse)]:min-h-[44px]"
+                  >
+                    <Copy size={12} /> Chép
+                  </Button>
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <p className="text-[11px] text-ink-faint">Chưa có URL preview đang hoạt động.</p>
+      )}
+
+      {preview ? (
+        <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+          <div className="rounded border border-line bg-panel px-2 py-1.5">
+            <span className="text-ink-faint">Lint</span>
+            <div className="font-mono text-ink-dim num">{preview.counters?.lint ?? 0}/5</div>
+          </div>
+          <div className="rounded border border-line bg-panel px-2 py-1.5">
+            <span className="text-ink-faint">AI test</span>
+            <div className="font-mono text-ink-dim num">{preview.counters?.test ?? 0}/3</div>
+          </div>
+          <div className="rounded border border-line bg-panel px-2 py-1.5">
+            <span className="text-ink-faint">Review</span>
+            <div className="font-mono text-ink-dim num">{preview.counters?.review ?? 0}/4</div>
+          </div>
+          <div className="rounded border border-line bg-panel px-2 py-1.5">
+            <span className="text-ink-faint">CI</span>
+            <div className="font-mono text-ink-dim num">{preview.counters?.ci ?? 0}/4</div>
+          </div>
+        </div>
+      ) : null}
+
+      {preview?.imageDigest || preview?.headSha ? (
+        <div className="space-y-1 text-[11px] text-ink-faint">
+          {preview.headSha ? (
+            <div className="truncate font-mono" title={preview.headSha}>
+              sha: {preview.headSha.slice(0, 12)}
+            </div>
+          ) : null}
+          {preview.imageDigest ? (
+            <div className="truncate font-mono" title={preview.imageDigest}>
+              digest: {preview.imageDigest}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className="border-t border-line pt-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Button
+            size="md"
+            variant="default"
+            onClick={onToggleLog}
+            className="[@media(pointer:coarse)]:min-h-[44px]"
+          >
+            <FileText size={13} />
+            {logOpen ? 'Ẩn log build' : 'Xem log build'}
+          </Button>
+
+          {logOpen ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {availableRounds.map((r) => (
+                <Button
+                  key={r}
+                  size="sm"
+                  variant={(logRound ?? logData?.round) === r ? 'primary' : 'ghost'}
+                  onClick={() => onRefreshLog(r)}
+                  className="num [@media(pointer:coarse)]:min-h-[44px]"
+                >
+                  r{r}
+                </Button>
+              ))}
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={logBusy}
+                onClick={() => onRefreshLog(logRound)}
+                className="[@media(pointer:coarse)]:min-h-[44px]"
+              >
+                {logBusy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />} Tải lại
+              </Button>
+            </div>
+          ) : null}
+        </div>
+
+        {logOpen ? (
+          <div className="mt-2.5 space-y-2">
+            {logData ? (
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <Badge tone="neutral" className="num">Vòng {logData.round}</Badge>
+                {logData.truncated ? (
+                  <Badge tone="attention">Đã cắt bớt (2 MB cuối)</Badge>
+                ) : null}
+              </div>
+            ) : null}
+            {logBusy && !logData ? (
+              <p className="flex items-center gap-1.5 text-xs text-ink-dim">
+                <Loader2 size={13} className="animate-spin" /> Đang tải log build…
+              </p>
+            ) : null}
+            {logError ? (
+              <p className="rounded border border-danger/40 bg-danger/10 px-2.5 py-2 text-xs text-danger">
+                {logError}
+              </p>
+            ) : null}
+            {logData ? (
+              <pre className="max-h-72 overflow-auto rounded-md border border-line bg-canvas p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-ink-dim">
+                {logData.log || 'Chưa có nội dung log.'}
+              </pre>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    </section>
   );
 }

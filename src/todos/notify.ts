@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { previewLogPath, readTailLogLines, redactSecrets } from "../preview-redact.js";
 import { findOnPath } from "../projects.js";
 import {
   NOTIFY_PROMPT_MAX_CHARS, type NotifyResult, type RunOptions,
@@ -34,22 +35,64 @@ export interface TodoNotification {
 }
 
 
-type NotifyKind = 'done' | 'failed' | 'ask' | 'review-agreed' | 'review-blocked';
+type NotifyKind = 'done' | 'failed' | 'ask' | 'review-agreed' | 'review-blocked' | 'preview-building';
 
 function eventKey(item: TodoItem, kind: NotifyKind, question: string | null): string {
+  if (kind === 'preview-building') return `preview-building#r${item.preview?.round ?? 0}`;
   if (kind === 'review-agreed' || kind === 'review-blocked') return `${kind}#${item.review?.attempt ?? 1}`;
   const round = item.followUps?.length ?? 0;
   return kind === 'ask' ? `ask#${round}:${shortHash(question ?? '')}` : `${kind}#${round}`;
 }
 
+function safePreviewUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    u.username = '';
+    u.password = '';
+    return u.toString().replace(/\/$/, '');
+  } catch {
+    return redactSecrets(raw);
+  }
+}
+
+export function previewBuildStartLine(item: TodoItem): string {
+  const round = Math.max(1, (item.preview?.round ?? 0) + 1);
+  const max = item.preview?.maxRounds ?? 3;
+  return `#${item.id} đang build preview vòng ${round}/${max} (dự kiến ≈20–30 phút) · ${item.projects.join(',')}`;
+}
+
+export function previewBuildFailLine(
+  item: TodoItem,
+  opts: { exitCode?: number | null; logLines?: readonly string[]; home?: string } = {},
+): string {
+  const exitPart = opts.exitCode !== undefined && opts.exitCode !== null ? ` (exit ${opts.exitCode})` : '';
+  const msg = redactSecrets(item.preview?.blockedMessage ?? item.error ?? 'build failed');
+  let tail = opts.logLines ? opts.logLines.slice(-100).map((l) => redactSecrets(l)) : [];
+  if (tail.length === 0 && opts.home && item.preview) {
+    tail = readTailLogLines(previewLogPath(opts.home, item.id, Math.max(1, item.preview.round || 1)), 100);
+  }
+  const head = `#${item.id} ${item.state}${exitPart}: ${shorten(msg, NOTIFY_ERROR_MAX)}`;
+  return tail.length > 0 ? `${head}\n${tail.join('\n')}` : head;
+}
 
 function doneLine(item: TodoItem): string {
   const branch = item.branch ? ` · branch ${item.branch}` : '';
   const worktree = item.worktreePath ? ` · worktree ${item.worktreePath}` : '';
-  return `#${item.id} done · ${item.projects.join(',')}${branch}${worktree}`;
+  const preview = item.preview ? safePreviewUrl(item.preview.previewUrl) : null;
+  const pr = item.preview?.prUrl ? ` · PR ${item.preview.prUrl}` : '';
+  return `#${item.id} done · ${item.projects.join(',')}${branch}${worktree}${pr}${preview ? ` · preview ${preview}` : ''}`;
 }
 
 function failedLine(item: TodoItem): string {
+  if (item.preview) {
+    const raw = redactSecrets(item.preview.blockedMessage ?? item.error ?? '');
+    const lines = raw.split(/\r?\n/).filter(Boolean);
+    const summary = shorten(lines[0] ?? '', NOTIFY_ERROR_MAX);
+    const tail = lines.slice(1, 101);
+    const head = `#${item.id} ${item.state}${summary ? `: ${summary}` : ''}`;
+    return tail.length > 0 ? `${head}\n${tail.join('\n')}` : head;
+  }
   const why = item.error ? `: ${shorten(item.error, NOTIFY_ERROR_MAX)}` : '';
   return `#${item.id} ${item.state}${why}`;
 }
@@ -61,7 +104,9 @@ function askLine(item: TodoItem): string {
 function reviewAgreedLine(item: TodoItem): string {
   const branch = item.branch ? ` · branch ${item.branch}` : '';
   const worktree = item.worktreePath ? ` · worktree ${item.worktreePath}` : '';
-  return `#${item.id} review agreed · ${item.projects.join(',')}${branch}${worktree}`;
+  const preview = item.preview ? safePreviewUrl(item.preview.previewUrl) : null;
+  const pr = item.preview?.prUrl ? ` · PR ${item.preview.prUrl}` : '';
+  return `#${item.id} review agreed · ${item.projects.join(',')}${branch}${worktree}${pr}${preview ? ` · preview ${preview}` : ''}`;
 }
 
 function reviewBlockedLine(item: TodoItem): string {
@@ -72,8 +117,8 @@ function reviewBlockedLine(item: TodoItem): string {
 /**
  * Events this pass would report; nothing is remembered until a send succeeds.
  *
- * With review enabled, `done` is not news yet: the message waits for `agreed` or `blocked`, so a
- * chat never sees "done" for work that a reviewer is about to reject.
+ * With review enabled, `done` is not news yet: the message waits for `agreed` or `blocked`.
+ * For preview items, `done`/`review-agreed` is suppressed until `preview.phase === 'ready'`.
  */
 export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
   const out: TodoNotification[] = [];
@@ -91,7 +136,14 @@ export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
         || item.notifyGaveUpKey === `${thread}|${key}`)) return;
       out.push({ item, thread, key, line });
     };
+    if (item.state === 'work-done' && item.preview?.phase === 'building') {
+      add('preview-building', previewBuildStartLine(item));
+      continue;
+    }
     if (item.state === 'done') {
+      if (item.preview && item.preview.phase !== 'ready') {
+        continue;
+      }
       if (!reviewEnabled(item, queue)) {
         add('done', doneLine(item));
         continue;
@@ -110,7 +162,7 @@ export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
 /** The notification kind of one event, read from its key — never from the todo state. */
 function notifyKindOf(event: TodoNotification): string {
   const prefix = /^([a-z-]+)#/.exec(event.key)?.[1];
-  const kinds: readonly string[] = ['done', 'failed', 'ask', 'review-agreed', 'review-blocked'];
+  const kinds: readonly string[] = ['done', 'failed', 'ask', 'review-agreed', 'review-blocked', 'preview-building'];
   return (prefix && kinds.includes(prefix)) ? prefix : event.item.state;
 }
 

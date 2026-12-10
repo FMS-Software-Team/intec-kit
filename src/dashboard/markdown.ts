@@ -1,5 +1,5 @@
 import { mdCell, selectTodos, type TodoQuery } from "./ax.js";
-import { type Snapshot } from "./snapshot.js";
+import type { Snapshot } from "./snapshot.js";
 
 export interface MarkdownOptions extends TodoQuery {
   /** Page the Markdown answers, so a shared link reads as the page it came from. */
@@ -43,7 +43,8 @@ export function renderStateMarkdown(snap: Snapshot, options: MarkdownOptions = {
     lines.push('| --- | --- | --- | --- | --- | --- |');
     for (const todo of rows) {
       const review = todo.review?.state ?? '-';
-      lines.push(`| ${todo.id} | ${mdCell(todo.projects.join(', '))} | ${mdCell(todo.name)} | ${todo.state}${todo.run?.phase ? ` (${todo.run.phase})` : ''} | ${review} | ${todo.run?.lastActivity?.at ?? todo.createdAt} |`);
+      const previewNote = todo.preview?.phase ? ` · preview:${todo.preview.phase}` : '';
+      lines.push(`| ${todo.id} | ${mdCell(todo.projects.join(', '))} | ${mdCell(todo.name)} | ${todo.state}${todo.run?.phase ? ` (${todo.run.phase})` : ''}${previewNote} | ${review} | ${todo.run?.lastActivity?.at ?? todo.createdAt} |`);
     }
     const withError = rows.filter((todo) => todo.error);
     if (withError.length > 0) {
@@ -54,7 +55,8 @@ export function renderStateMarkdown(snap: Snapshot, options: MarkdownOptions = {
     for (const todo of rows) {
       const model = todo.run?.model ?? todo.runner?.model ?? todo.model ?? 'unconfigured';
       const phase = todo.run?.phase ? ` (${todo.run.phase})` : '';
-      lines.push(`- #${todo.id} [${todo.state}${phase}] ${todo.name} | projects: ${todo.projects.join(', ')} | model: ${model}`);
+      const previewNote = todo.preview?.phase ? ` | preview: ${todo.preview.phase}` : '';
+      lines.push(`- #${todo.id} [${todo.state}${phase}] ${todo.name} | projects: ${todo.projects.join(', ')} | model: ${model}${previewNote}`);
       if (todo.error) lines.push(`  - error: ${todo.error}`);
     }
   }
@@ -84,7 +86,9 @@ export function renderLlmsTxt(snap: Snapshot): string {
     '- [State Markdown](/api/state.md): Machine-readable Markdown snapshot of queue and settings.',
     '- [Dashboard Index Markdown](/index.md): Markdown summary of the dashboard.',
     '- [Model Catalogue](/api/models): Cached list of available pi models from `pi --list-models`.',
-    '- [Capacity](/api/capacity): Host RAM, PSI, and the RSS/estimate of every live or stopped agent.',
+    '- [Capacity](/api/capacity): Host RAM, PSI, slice status, CPU budget, preview slots, disk, and live container stats.',
+    '- [Queue](/api/queue): Global/project pause flags, slot usage, and FIFO waiting queue.',
+    '- [Todos](/api/todos): Summary list of todos with preview lifecycle state, kanban column, durations, and PR metadata.',
     '',
     '## Actions',
     '',
@@ -95,6 +99,9 @@ export function renderLlmsTxt(snap: Snapshot): string {
     '- `POST /api/todos/<id>/cancel` — huỷ một todo chưa đóng.',
     '- `POST /api/todos/<id>/retry` — đưa todo `failed` về `ready` và xoá run cũ cùng các con trỏ worktree. Todo `blocked` không retry được qua HTTP (chỉ nhận `failed`); dùng `intec todo unblock <id>` rồi để worker nhận lại.',
     '- `POST /api/todos/<id>/send` — giao thêm việc cho todo đã chạy, body JSON `{ "text": "..." }` (bắt buộc); server chạy `intec todo send` trong tiến trình con và trả output lỗi nguyên văn khi thất bại.',
+    '- `POST /api/queue/pause` và `POST /api/queue/resume` — tạm dừng / tiếp tục hàng đợi (tuỳ chọn `{ "project": "..." }`).',
+    '- `POST /api/todos/<id>/priority` — đặt độ ưu tiên `{ "priority": <number> }`.',
+    '- `POST /api/todos/<id>/preview-access` — lấy thông tin đăng nhập basic auth của preview.',
     '',
     '## Events',
     '',
@@ -111,7 +118,9 @@ export function renderLlmsTxt(snap: Snapshot): string {
     '- Nếu gửi cả `view=todos` và `fields`, `view=todos` thắng; muốn giảm payload cho một lượt duyệt nhiều todo thì gọi `?view=todos` trước rồi mới lấy `/api/todos/<id>.md` cho vài id cần đọc kỹ (mỗi lần gọi đều chạy `orca repo list` + `orca agent list`).',
     '- `GET /api/state.md` và `GET /index.md` — Markdown của toàn bộ snapshot.',
     '- `GET /api/capacity` — `{ schemaVersion: "1", generatedAt, host {totalMb, availableMb, psiSome10}, agents [{todoId, agent, model, rssMb, estimateMb, source, state}], budget {agentMemoryBudgetMb, reservedMb} }`; chỉ đọc, không lộ đường dẫn hay command line.',
-    '- `GET /api/todos/<id>.md` — Markdown một todo: trạng thái, nhánh/worktree, model/effort/agent, mốc thời gian, notify, review (mail), handoff, lỗi; 404 khi không có todo.',
+    '- `GET /api/todos/<id>.md` — Markdown một todo: trạng thái, nhánh/worktree, model/effort/agent, mốc thời gian, notify, review (mail), preview, handoff, lỗi; 404 khi không có todo.',
+    '- `GET /api/todos/<id>` — chi tiết JSON một todo (chung serializer với `intec todo show <id> --json`).',
+    '- `GET /api/todos/<id>/preview-log?round=<n>` — tail log đã redact của vòng build/test preview (<= 2 MB).',
     '- `GET /?format=md` (và `/?view=todos&format=md`) — Markdown theo đúng `filter`, `project`, `q`, `sort`, `dir` của trang; `GET /?format=json` trả `{ generatedAt, todos }` rút gọn cùng bộ lọc.',
     '',
   ].join('\n');

@@ -1000,7 +1000,7 @@ describe('http surface', () => {
 
     const full = await (await get(handle, '/api/state')).json() as any;
     expect(Object.keys(full).sort()).toEqual(
-      ['generatedAt', 'settings', 'projects', 'suggestions', 'todos', 'brokenRuns', 'errors'].sort(),
+      ['brokenRuns', 'errors', 'generatedAt', 'projects', 'schemaVersion', 'settings', 'suggestions', 'todos'].sort(),
     );
 
     const fields = await (await get(handle, '/api/state?fields=generatedAt,todos')).json() as any;
@@ -1867,7 +1867,9 @@ describe('capacity api', () => {
     expect(res.status).toBe(200);
     const payload = await res.json() as any;
     expect(payload.schemaVersion).toBe('1');
-    expect(Object.keys(payload).sort()).toEqual(['agents', 'budget', 'generatedAt', 'host', 'schemaVersion']);
+    expect(Object.keys(payload).sort()).toEqual(
+      ['agents', 'budget', 'containers', 'cpuBudget', 'disk', 'generatedAt', 'host', 'schemaVersion', 'slice', 'slots'],
+    );
     expect(payload.host).toEqual({ totalMb: 16_000, availableMb: 4_000, psiSome10: 1.5 });
     expect(payload.agents).toEqual([{
       todoId: 1,

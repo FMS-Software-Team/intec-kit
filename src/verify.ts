@@ -24,7 +24,11 @@ export interface Capacity {
   port_band: [number, number];
   /** Ceiling of the RAM every live agent's estimated peak may add up to; defaults to 8 GB. */
   agent_memory_budget_gb: number;
+  /** Soft cap on concurrently running preview containers under intec-preview.slice; defaults to 3. */
+  max_running_previews?: number;
 }
+
+export const DEFAULT_MAX_RUNNING_PREVIEWS = 3;
 
 export const DEFAULT_CAPACITY: Capacity = {
   cpu_budget: 3,
@@ -34,6 +38,10 @@ export const DEFAULT_CAPACITY: Capacity = {
   port_band: [3100, 3999],
   agent_memory_budget_gb: 8,
 };
+
+export function maxRunningPreviewsOf(capacity: Pick<Capacity, 'max_running_previews'>): number {
+  return capacity.max_running_previews ?? DEFAULT_MAX_RUNNING_PREVIEWS;
+}
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -93,6 +101,9 @@ export function parseCapacity(raw: unknown, where: string): Capacity {
   }
   if (o.agent_memory_budget_gb !== undefined) {
     out.agent_memory_budget_gb = positiveNumber(o.agent_memory_budget_gb, `${where}.agent_memory_budget_gb`);
+  }
+  if (o.max_running_previews !== undefined) {
+    out.max_running_previews = integerAtLeast(o.max_running_previews, `${where}.max_running_previews`, 1);
   }
   return out;
 }
@@ -564,6 +575,11 @@ export const QA_TODO_LABEL = 'intec.todo';
 export const QA_TOUCHED_LABEL = 'intec.qa.touched';
 export const COMPOSE_PROJECT_LABEL = 'com.docker.compose.project';
 
+export const PREVIEW_LABEL = 'intec.preview';
+export const PREVIEW_TODO_LABEL = 'intec.todo';
+export const PREVIEW_ROUND_LABEL = 'intec.round';
+export const PREVIEW_DIGEST_LABEL = 'intec.image_digest';
+
 export interface StackContainer {
   id: string;
   name: string;
@@ -637,16 +653,50 @@ export function qaContainers(containers: StackContainer[]): StackContainer[] {
   return containers.filter(isQaContainer);
 }
 
+export function isPreviewContainer(container: StackContainer): boolean {
+  return container.labels[PREVIEW_LABEL] === '1';
+}
+
+export function previewContainers(containers: StackContainer[]): StackContainer[] {
+  return containers.filter(isPreviewContainer);
+}
+
+export function previewTodoId(container: StackContainer): number | null {
+  const raw = container.labels[PREVIEW_TODO_LABEL];
+  if (!raw) return null;
+  const id = Number(raw);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+export function previewRoundOf(container: StackContainer): number | null {
+  const raw = container.labels[PREVIEW_ROUND_LABEL];
+  if (!raw) return null;
+  const round = Number(raw);
+  return Number.isInteger(round) && round > 0 ? round : null;
+}
+
+export function previewDigestOf(container: StackContainer): string | null {
+  const raw = container.labels[PREVIEW_DIGEST_LABEL];
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+}
+
 /** Names a QA stack is built with: `qa-dt15-1`, `qa-cb1-db`, `fms-demo-pg`, `engstack-api`. */
 export const SUSPECT_NAME_RE = /^(qa|engstack|fms-demo|fms-test)[-_]/i;
 
 /**
  * Read-only list for a person: containers whose name looks like a QA stack but that carry no
- * `intec.qa=1` label. Today's orphans land here; nothing on this list is ever reaped.
+ * `intec.qa=1` label (and are not preview containers). Nothing on this list is ever reaped.
  */
 export function suspectedOrphanStacks(containers: StackContainer[]): StackContainer[] {
   return containers
-    .filter((c) => !isQaContainer(c) && SUSPECT_NAME_RE.test(c.name))
+    .filter((c) => !isQaContainer(c) && !isPreviewContainer(c) && SUSPECT_NAME_RE.test(c.name))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Containers with neither `intec.qa=1` nor `intec.preview=1` (read-only audit list). */
+export function unlabeledStackContainers(containers: StackContainer[]): StackContainer[] {
+  return containers
+    .filter((c) => !isQaContainer(c) && !isPreviewContainer(c))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 

@@ -9,7 +9,10 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { kanbanColumnOf, stripUrlCredentials } from '../preview-view.js';
 import type { Snapshot, TodoView } from './snapshot.js';
+
+export { kanbanColumnOf };
 
 /** Why a row asks a person for something; the four buckets below are disjoint. */
 export type AttentionReason = 'approve' | 'waiting' | 'failed' | 'blocked' | 'report-missing' | 'stale';
@@ -25,7 +28,7 @@ export const SORT_DIRS: readonly SortDir[] = ['asc', 'desc'];
 
 /** Top-level `/api/state` fields an agent may ask for; `runner` is a shortcut for `settings.runner`. */
 export const STATE_FIELDS = [
-  'generatedAt', 'settings', 'projects', 'suggestions', 'todos', 'brokenRuns', 'errors', 'runner',
+  'schemaVersion', 'generatedAt', 'settings', 'projects', 'suggestions', 'todos', 'brokenRuns', 'errors', 'runner',
 ] as const;
 
 export type StateField = typeof STATE_FIELDS[number];
@@ -258,6 +261,18 @@ export function renderTodoMarkdown(todo: TodoView): string {
         lines.push(...indented(mail.text));
       }
     }
+  }
+
+  if (todo.preview) {
+    const p = todo.preview;
+    const safeUrl = stripUrlCredentials(p.previewUrl);
+    lines.push('', '## Preview', '');
+    lines.push(`- Pha preview: ${p.phase ?? '-'}`);
+    lines.push(`- Vòng test: ${p.round}${p.maxRounds ? `/${p.maxRounds}` : ''}`);
+    if (safeUrl) lines.push(`- URL: ${safeUrl}`);
+    if (p.prNumber) lines.push(`- PR: #${p.prNumber}${p.prUrl ? ` (${p.prUrl})` : ''}`);
+    if (p.blockedReason) lines.push(`- Chặn (${p.blockedReason}): ${clip(p.blockedMessage ?? '')}`);
+    if (p.lastTest) lines.push(`- Kết quả test cuối: ${p.lastTest.verdict}${p.lastTest.reason ? ` — ${clip(p.lastTest.reason)}` : ''}`);
   }
 
   if (todo.error) {

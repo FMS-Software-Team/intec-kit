@@ -1,4 +1,4 @@
-import http from "node:http";
+import type http from "node:http";
 import {
   ALLOWED_RUNNERS, findAgent, listAgents, loadTodos, normalizeOptional,
   resolveReviewer, resolveRunner, resolveTimer,
@@ -6,14 +6,14 @@ import {
   type AgentRow, type ReviewConfig, type TimerPatch, type TodoDefaults, type TodoItem, type TodoQueue,
 } from "../todos.js";
 import { listOrcaRepos, loadRegistry, type OrcaRepo, type OrcaRun } from "../projects.js";
-import { type CapacityPayload } from "../capacity.js";
-import { type HostMemory } from "../memory.js";
-import { type LoginLimiter } from "./auth.js";
-import { type WebMode, type WebState } from "./daemon.js";
-import { type ModelRun } from "./models.js";
+import type { CapacityPayload } from "../capacity.js";
+import type { HostMemory } from "../memory.js";
+import type { LoginLimiter } from "./auth.js";
+import type { WebMode, WebState } from "./daemon.js";
+import type { ModelRun } from "./models.js";
 import { orcaSuggestions, projectViews, type GitRun, type ProjectSuggestion, type ProjectView } from "./projects-api.js";
 import { isStale, listRuns, minutesSince, type RunState } from "./runs.js";
-import { type TodoRunnerSettings, type TodoSendSettings } from "./runner.js";
+import type { TodoRunnerSettings, TodoSendSettings } from "./runner.js";
 import { SseClient, responseSink } from "./sse.js";
 
 export const DEFAULT_PORT = 4317;
@@ -179,6 +179,7 @@ export interface TodoView extends TodoItem {
 }
 
 export interface Snapshot {
+  schemaVersion: '1';
   generatedAt: string;
   settings: SettingsSnapshot;
   projects: ProjectView[];
@@ -327,6 +328,7 @@ export function buildSnapshot(deps: SnapshotDeps): Snapshot {
   });
   return {
     generatedAt: new Date(now()).toISOString(),
+    schemaVersion: '1',
     settings,
     projects: projectViews(reg, repos, home),
     suggestions: orcaSuggestions(reg, repos),

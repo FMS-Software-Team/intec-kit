@@ -1,7 +1,9 @@
-import { type AgentMemoryKey, type MemoryEstimate } from "../memory.js";
-import { type ProcDeps } from "../proc-tree.js";
-import { type OrcaRun } from "../projects.js";
-import { type CommandRunner, type DockerRun, type StatfsFn } from "../verify.js";
+import type { AgentMemoryKey, MemoryEstimate } from "../memory.js";
+import type { ProcDeps } from "../proc-tree.js";
+import type { PreviewOptions } from "../preview.js";
+import type { PreviewData, QueuePausedState } from "../preview-lifecycle.js";
+import type { OrcaRun } from "../projects.js";
+import type { CommandRunner, DockerRun, StatfsFn } from "../verify.js";
 
 export type TodoState =
   | 'ready' | 'dispatching' | 'running' | 'done' | 'approved'
@@ -212,6 +214,10 @@ export interface TodoItem {
   notifyGaveUp?: string;
   /** `<thread>|<event key>` that gave up; a new attempt or a new thread re-arms the send. */
   notifyGaveUpKey?: string;
+  /** Scheduling priority for queued worker slots (higher runs first; default 0). */
+  priority?: number;
+  /** Docker preview & AI verification substate; absent on non-preview projects. */
+  preview?: PreviewData;
 }
 
 /** How many failed sends one event may cost before the queue stops retrying it. */
@@ -260,6 +266,8 @@ export interface TodoQueue {
   maxParallel: number;
   defaults?: TodoDefaults;
   timer?: TodoTimer;
+  /** Global and per-project pause state persisted across restarts (GAP-09). */
+  paused?: QueuePausedState;
   items: TodoItem[];
 }
 
@@ -371,6 +379,8 @@ export interface RunOptions {
   spawnReview?: ReviewSpawn;
   /** Test seam: whether a pid is still alive (the reconcile decides by this). */
   pidAlive?: (pid: number) => boolean;
+  /** Test seam & options passed through to the Docker preview pass. */
+  preview?: PreviewOptions;
 }
 
 export type AdmissionReason = 'over-slot' | 'over-cpu' | 'over-disk' | 'over-memory';

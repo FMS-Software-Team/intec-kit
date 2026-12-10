@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import { CAPACITY_SAMPLE_INTERVAL_MS, CapacityMonitor, listTerminalsVia, type CapacityPayload } from "../capacity.js";
+import { PreviewStatsCollector, listRunningPreviewTodoContainers } from "../preview-stats.js";
 import { orcaCommand, resolvePiExecutable, type OrcaRepo } from "../projects.js";
 import { loadTodos } from "../todos.js";
 import { createLoginLimiter, loadAuth, verifySession, type LoginLimiter } from "./auth.js";
@@ -15,7 +16,7 @@ import {
   DEFAULT_PORT, POLL_MS, buildSnapshot, snapshotFrame,
   type ServerOptions, type Snapshot, type WebServerHandle,
 } from "./snapshot.js";
-import { type SseClient } from "./sse.js";
+import type { SseClient } from "./sse.js";
 
 export { describePortInUse, portOwner };
 export {
@@ -151,6 +152,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     ...(options.hostMemory ? { hostMemory: options.hostMemory } : {}),
     log,
   });
+  const statsCollector = new PreviewStatsCollector();
   const capacityIntervalMs = options.capacityIntervalMs ?? CAPACITY_SAMPLE_INTERVAL_MS;
   let capacityTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -164,6 +166,12 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     if (capacityTimer !== null) return;
     capacityTimer = setInterval(() => {
       try {
+        try {
+          const running = listRunningPreviewTodoContainers();
+          if (running.length > 0) statsCollector.sampleFromDocker({ containers: running, now: now() });
+        } catch {
+          // Docker may be unavailable in tests or offline hosts; capacity sampling continues.
+        }
         broadcastCapacity(capacityMonitor.sample());
       } catch (e) {
         log(`capacity sample failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -201,6 +209,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     snapshot,
     broadcast,
     capacityMonitor,
+    statsCollector,
     close,
   });
 

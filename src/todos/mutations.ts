@@ -1,5 +1,12 @@
 
-import { loadRegistry, registryPath, } from "../projects.js";
+import {
+  appendJournalEntry, defaultPreviewCounters, projectPreviewState, transitionPreviewState,
+  type PreviewActor, type TodoItemWithPreview, type TodoQueueWithPreview,
+} from "../preview-lifecycle.js";
+import { removeProxyRoute } from "../preview-proxy.js";
+import { cleanupPreviewResources, killPreviewWorker } from "../preview-runner.js";
+import type { DockerPreviewRunner } from "../docker-preview.js";
+import { loadRegistry, registryPath } from "../projects.js";
 import {
   ALLOWED_RUNNERS, DEFAULT_DEFAULTS, 
   type ReviewConfig, type TimerPatch, type TodoDefaults, type TodoItem, type TodoQueue, type TodoTimer,
@@ -305,15 +312,36 @@ export function approveTodo(home: string, id: number): { item: TodoItem; unlocke
   });
 }
 
-export function cancelTodo(home: string, id: number): TodoItem {
+export function cancelTodo(
+  home: string,
+  id: number,
+  opts: { actor?: PreviewActor; docker?: DockerPreviewRunner } = {},
+): TodoItem {
   return withLock(home, () => {
     const queue = loadTodos(home);
-    const item = requireTodo(queue, id);
-    if (!['ready', 'failed', 'blocked', 'done'].includes(item.state)) {
-      throw new Error(`todo #${id} is ${item.state}; stop the agent in Orca before cancelling a running todo`);
+    const item = requireTodo(queue, id) as TodoItemWithPreview;
+    if (!item.preview) {
+      if (!['ready', 'failed', 'blocked', 'done'].includes(item.state)) {
+        throw new Error(`todo #${id} is ${item.state}; stop the agent in Orca before cancelling a running todo`);
+      }
+      item.state = 'cancelled';
+      item.pendingSend = undefined;
+      settleOpenReview(item);
+      saveTodos(home, queue);
+      return item;
     }
-    item.state = 'cancelled';
-    // A request typed before the cancellation must never be sent afterwards.
+    if (item.state === 'approved' || item.preview.phase === 'merged') {
+      throw new Error(`todo #${id} is already merged/approved and cannot be cancelled`);
+    }
+    killPreviewWorker(home, item, opts.docker);
+    cleanupPreviewResources(home, item, opts.docker, undefined, (o) => removeProxyRoute(o));
+    transitionPreviewState({
+      home,
+      item,
+      to: 'cancelled',
+      actor: opts.actor ?? 'cli',
+      reason: 'cancel',
+    });
     item.pendingSend = undefined;
     settleOpenReview(item);
     saveTodos(home, queue);
@@ -321,11 +349,49 @@ export function cancelTodo(home: string, id: number): TodoItem {
   });
 }
 
-/** A retry starts a fresh launch, so the previous worktree pointers are dropped. */
-export function retryTodo(home: string, id: number): TodoItem {
+function requeueBlockedPreviewTodo(
+  home: string,
+  queue: TodoQueue,
+  item: TodoItemWithPreview,
+  actor: PreviewActor,
+): TodoItem {
+  const from = projectPreviewState(item, queue);
+  transitionPreviewState({
+    home,
+    item,
+    from,
+    to: 'queued',
+    actor,
+    reason: 'manual-retry',
+    manualRetry: true,
+  });
+  if (item.preview) {
+    item.preview.counters = defaultPreviewCounters();
+    delete item.preview.blockedReason;
+    delete item.preview.blockedMessage;
+    delete item.preview.keepUntil;
+    delete item.preview.workerPid;
+    if (!item.worktreePath) {
+      item.preview = undefined;
+    }
+  }
+  item.state = item.worktreePath ? 'work-done' : 'ready';
+  item.error = null;
+  item.notifyGaveUp = undefined;
+  item.notifyAttempts = undefined;
+  item.notifyError = undefined;
+  saveTodos(home, queue);
+  return item;
+}
+
+/** A retry starts a fresh launch, so the previous worktree pointers are dropped (except preview blocked). */
+export function retryTodo(home: string, id: number, opts: { actor?: PreviewActor } = {}): TodoItem {
   return withLock(home, () => {
     const queue = loadTodos(home);
-    const item = requireTodo(queue, id);
+    const item = requireTodo(queue, id) as TodoItemWithPreview;
+    if (item.preview && item.state === 'blocked') {
+      return requeueBlockedPreviewTodo(home, queue, item, opts.actor ?? 'cli');
+    }
     if (item.state !== 'failed') throw new Error(`todo #${id} is ${item.state}; only a failed todo can be retried`);
     item.state = 'ready';
     item.error = null;
@@ -334,14 +400,11 @@ export function retryTodo(home: string, id: number): TodoItem {
     item.orcaSessionId = null;
     item.operationId = null;
     item.branch = null;
-    // A fresh attempt starts from the brief, and the old worktree a queued request needs is gone.
     item.pendingSend = undefined;
-    // The old session belongs to the old worktree; a resume must never reopen it for this attempt.
     item.session = undefined;
     item.stoppedAt = undefined;
     item.stopEligibleAt = undefined;
     clearVerifyResult(item);
-    // A new attempt gets a fresh notify budget; otherwise a gave-up item never reports again.
     item.notifyGaveUp = undefined;
     item.notifyAttempts = undefined;
     item.notifyError = undefined;
@@ -350,15 +413,100 @@ export function retryTodo(home: string, id: number): TodoItem {
   });
 }
 
-export function unblockTodo(home: string, id: number): TodoItem {
+export function unblockTodo(home: string, id: number, opts: { actor?: PreviewActor } = {}): TodoItem {
   return withLock(home, () => {
     const queue = loadTodos(home);
-    const item = requireTodo(queue, id);
+    const item = requireTodo(queue, id) as TodoItemWithPreview;
     if (item.state !== 'blocked') throw new Error(`todo #${id} is ${item.state}; only a blocked todo can be unblocked`);
+    if (item.preview) {
+      return requeueBlockedPreviewTodo(home, queue, item, opts.actor ?? 'cli');
+    }
     item.state = 'ready';
     item.error = null;
     clearVerifyResult(item);
     saveTodos(home, queue);
+    return item;
+  });
+}
+
+export function setQueuePaused(
+  home: string,
+  opts: { global?: boolean; project?: string; paused: boolean; actor?: PreviewActor },
+): TodoQueueWithPreview {
+  return withLock(home, () => {
+    const queue = loadTodos(home) as TodoQueueWithPreview;
+    const current = queue.paused ?? {};
+    const projects = new Set(current.projects ?? []);
+    let global = current.global === true;
+
+    if (opts.project) {
+      if (opts.paused) projects.add(opts.project);
+      else projects.delete(opts.project);
+    } else if (opts.global !== false) {
+      global = opts.paused;
+    }
+
+    const next = {
+      ...(global ? { global: true } : {}),
+      ...(projects.size > 0 ? { projects: [...projects].sort() } : {}),
+    };
+    if (next.global || next.projects?.length) queue.paused = next;
+    else delete queue.paused;
+
+    saveTodos(home, queue);
+
+    const actor = opts.actor ?? 'cli';
+    const action = opts.paused ? 'pause' : 'resume';
+    const targetTodos = queue.items.filter((i) => i.preview && (!opts.project || i.projects.includes(opts.project)));
+    if (targetTodos.length > 0) {
+      for (const it of targetTodos) {
+        const st = projectPreviewState(it, queue);
+        appendJournalEntry(home, {
+          todo: it.id,
+          from: st,
+          to: st,
+          actor,
+          reason: opts.project ? `${action}:${opts.project}` : `${action}:global`,
+          round: it.preview?.round ?? 0,
+        });
+      }
+    } else {
+      appendJournalEntry(home, {
+        todo: 0,
+        from: 'queued',
+        to: 'queued',
+        actor,
+        reason: opts.project ? `${action}:${opts.project}` : `${action}:global`,
+        round: 0,
+      });
+    }
+    return queue;
+  });
+}
+
+export function setTodoPriority(
+  home: string,
+  id: number,
+  priority: number,
+  actor: PreviewActor = 'cli',
+): TodoItemWithPreview {
+  if (!Number.isFinite(priority)) {
+    throw new Error(`priority must be a finite number, got ${String(priority)}`);
+  }
+  return withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id) as TodoItemWithPreview;
+    item.priority = priority;
+    saveTodos(home, queue);
+    const st = projectPreviewState(item, queue);
+    appendJournalEntry(home, {
+      todo: item.id,
+      from: st,
+      to: st,
+      actor,
+      reason: `priority=${priority}`,
+      round: item.preview?.round ?? 0,
+    });
     return item;
   });
 }
