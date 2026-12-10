@@ -1,7 +1,21 @@
-import type { ModelCache, Snapshot } from './types';
+import type {
+  CapacityPayload,
+  ModelCache,
+  QueuePauseResponse,
+  QueuePayload,
+  Snapshot,
+  TodoPreviewAccessResponse,
+  TodoPreviewLogResponse,
+  TodoPriorityResponse,
+} from './types';
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+    readonly details?: Record<string, unknown>,
+  ) {
     super(message);
   }
 }
@@ -11,6 +25,27 @@ function handleUnauthorized(response: Response): void {
   if (response.status !== 401) return;
   // A lost or revoked session is a login problem, not an app error.
   window.location.assign('/login');
+}
+
+function extractApiError(
+  body: unknown,
+  fallbackText: string,
+): { message: string; code?: string; details?: Record<string, unknown> } {
+  if (body && typeof body === 'object' && 'error' in body) {
+    const err = (body as { error: unknown }).error;
+    if (typeof err === 'string') return { message: err };
+    if (err && typeof err === 'object') {
+      const obj = err as { code?: unknown; message?: unknown; details?: unknown };
+      const message = typeof obj.message === 'string' && obj.message.length > 0 ? obj.message : fallbackText;
+      const code = typeof obj.code === 'string' ? obj.code : undefined;
+      const details =
+        obj.details && typeof obj.details === 'object' && !Array.isArray(obj.details)
+          ? (obj.details as Record<string, unknown>)
+          : undefined;
+      return { message, code, details };
+    }
+  }
+  return { message: fallbackText };
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -23,10 +58,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   handleUnauthorized(response);
   const text = await response.text();
-  const body = text ? (JSON.parse(text) as unknown) : null;
+  let body: unknown = null;
+  if (text) {
+    try {
+      body = JSON.parse(text) as unknown;
+    } catch {
+      if (response.ok) throw new ApiError('Phản hồi JSON không hợp lệ', response.status);
+    }
+  }
   if (!response.ok) {
-    const message = body && typeof body === 'object' && 'error' in body ? String((body as { error: unknown }).error) : text;
-    throw new ApiError(message || `HTTP ${response.status}`, response.status);
+    const parsed = extractApiError(body, text);
+    throw new ApiError(parsed.message || `HTTP ${response.status}`, response.status, parsed.code, parsed.details);
   }
   return body as T;
 }
@@ -38,6 +80,47 @@ async function requestText(path: string): Promise<string> {
   const text = await response.text();
   if (!response.ok) throw new ApiError(text || `HTTP ${response.status}`, response.status);
   return text;
+}
+
+export function fetchPreviewAccess(todoId: number): Promise<TodoPreviewAccessResponse> {
+  return request<TodoPreviewAccessResponse>(`/api/todos/${todoId}/preview-access`, {
+    method: 'POST',
+    body: '{}',
+  });
+}
+
+export function fetchPreviewLog(todoId: number, round?: number): Promise<TodoPreviewLogResponse> {
+  const query = round === undefined ? '' : `?round=${encodeURIComponent(String(round))}`;
+  return request<TodoPreviewLogResponse>(`/api/todos/${todoId}/preview-log${query}`);
+}
+
+export function fetchQueue(): Promise<QueuePayload> {
+  return request<QueuePayload>('/api/queue');
+}
+
+export function fetchCapacity(): Promise<CapacityPayload> {
+  return request<CapacityPayload>('/api/capacity');
+}
+
+export function pauseQueue(project?: string): Promise<QueuePauseResponse> {
+  return request<QueuePauseResponse>('/api/queue/pause', {
+    method: 'POST',
+    body: JSON.stringify(project ? { project, actor: 'dashboard' } : { actor: 'dashboard' }),
+  });
+}
+
+export function resumeQueue(project?: string): Promise<QueuePauseResponse> {
+  return request<QueuePauseResponse>('/api/queue/resume', {
+    method: 'POST',
+    body: JSON.stringify(project ? { project, actor: 'dashboard' } : { actor: 'dashboard' }),
+  });
+}
+
+export function setTodoPriority(todoId: number, priority: number): Promise<TodoPriorityResponse> {
+  return request<TodoPriorityResponse>(`/api/todos/${todoId}/priority`, {
+    method: 'POST',
+    body: JSON.stringify({ priority, actor: 'dashboard' }),
+  });
 }
 
 export const api = {
@@ -52,6 +135,13 @@ export const api = {
   removeProject: (name: string) => request<{ ok: true }>('/api/projects/remove', { method: 'POST', body: JSON.stringify({ name }) }),
   saveSettings: (body: Record<string, unknown>) => request<{ ok: true }>('/api/settings', { method: 'POST', body: JSON.stringify(body) }),
   refreshModels: () => request<ModelCache>('/api/models/refresh', { method: 'POST', body: '{}' }),
+  previewAccess: fetchPreviewAccess,
+  previewLog: fetchPreviewLog,
+  queue: fetchQueue,
+  capacity: fetchCapacity,
+  pauseQueue,
+  resumeQueue,
+  setTodoPriority,
 };
 
 /**

@@ -28,7 +28,7 @@ commands:
                         [--notify-thread <chat-thread-id>] [--review] [--verify] [--now]);
                         model/effort come from projects.yaml (runner:/review:) + defaults
   todo list             queued work (--json, --all)
-  todo show <id>        one todo as a tree: state, branch, worktree and its review mail
+  todo show <id>        one todo as a tree: state, branch, worktree and its review mail [--json]
   todo review <id>      run the two-session review now: one reviewer beside the worker in the
                         same worktree, exchanging mail until both agree (--review-timeout <giây>,
                         --attempt <n> to claim the attempt a detached child was spawned for)
@@ -41,9 +41,13 @@ commands:
   todo verify <id>      run the project's up/health/seed/test/down in the worker's worktree and
                         record verify.state (passed/failed/blocked/queued); --dry-run prints the
                         plan without running anything
-  todo stack list       QA stacks (label intec.qa=1) and containers that look like forgotten
-                        stacks; read only
-  todo stack reap       dry run: print the stacks the reaper would remove (--apply removes them)
+  todo test <id>        run QA smoke probe + AI tester on a preview stack
+  todo preview-step <id> run a single preview phase (linting|building|testing)
+  todo queue <cmd>      pause | resume [--project <name>] | priority <id> <n>
+  todo stack list       preview + QA stacks and containers that look like forgotten stacks; read only
+  todo stack reap       dry run: print the stacks the reaper would remove (--apply, --preview, --qa)
+  preview plan <repo>   inspect a repo and plan preview onboarding (--apply, --json)
+  preview rotate-auth   rotate 0600 preview basic auth password and reload proxy
   todo notify-test      check the notify setup without sending: --thread <id> runs
                         openmausbot send --dry-run and prints the CLI and send id
   todo retry|cancel|approve|unblock <id>   move one todo to another state
@@ -116,6 +120,7 @@ async function main(): Promise<void> {
     await commands.todo(home, flags, positional);
     return;
   }
+  if (cmd === 'preview') return commands.preview(home, flags, positional);
   // The dashboard is per-machine like `project`/`todo`; it only needs its built frontend.
   if (cmd === 'web') {
     await commands.web(home, flags, positional, repeated);

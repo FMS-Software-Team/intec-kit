@@ -28,9 +28,11 @@ import {
   type WaitOutcome,
 } from './todos.js';
 import {
-  QA_LABEL, applyReap, capacityOf, diskGate, execDocker, listStackContainers, pickVerifySlot, planReap,
-  qaContainers, reapLine, suspectedOrphanStacks, verifyOutDir, type StackContainer,
+  capacityOf, diskGate, execDocker, pickVerifySlot, verifyOutDir,
 } from './verify.js';
+import {
+  previewCommand, todoPreviewStepCommand, todoQueueCommand, todoShowJson, todoStackCommand, todoTestCommand,
+} from './preview-cli.js';
 import { DEFAULT_HOST, DEFAULT_PORT, modeFromEnv, startWebServer, type Log, type WebServerHandle } from './dashboard/server.js';
 import { assertPublicHosts } from './dashboard/authority.js';
 import { loadAuth, promptNewPassword, setPassword, webConfigPath } from './dashboard/auth.js';
@@ -476,13 +478,14 @@ commands:
                         ~/.config/intec/projects.yaml hoặc đặt defaults ở intec web (Cài đặt)
   verify <id>           run the project's own verify: up/health/seed/test/down in the worker's
                         worktree, QA_* env, exit code decides (--json, --dry-run prints the plan)
-  stack list            QA stacks (intec.qa=1) plus containers that look like forgotten stacks;
-                        read only, nothing is ever removed by this command
-  stack reap [--apply]  dry run by default: print the stacks the five reaper conditions pick;
-                        --apply removes them (only containers labelled intec.qa=1)
+  test <id>             chạy QA smoke + AI tester trên preview stack của todo
+  preview-step <id>     chạy 1 pha preview (linting|building|testing) cho todo worker
+  queue <subcommand>    pause | resume [--project <name>] | priority <id> <n>
+  stack list            preview + QA stacks + containers nghi bỏ quên; chỉ để đọc
+  stack reap [--apply]  dry run: dọn stack preview/QA đủ điều kiện (--preview, --qa, --todo=<id>)
   list                  queued work (--json, --all includes approved/cancelled)
   ask                   running agents waiting for you, with their question (--json)
-  show <id>             one todo as a tree: state, branch, worktree and the review mail
+  show <id> [--json]    one todo as a tree (--json outputs serialized detail JSON)
   review <id>           run the two-session review now: one reviewer beside the worker
                         in the same worktree, exchanging mail until both agree;
                         opens a new attempt (--attempt <n> is the settled child's claim)
@@ -727,60 +730,9 @@ function verifyDryRun(home: string, id: number): void {
   console.log('dry-run: chưa chạy lệnh nào');
 }
 
-/** Read-only by default; only containers that carry `intec.qa=1` can ever be removed. */
+/** Delegates stack listing and reaping to src/preview-cli.ts (preview + QA). */
 function todoStack(home: string, flags: Record<string, string | boolean>, args: string[]): void {
-  const action = args[0];
-  const usage = 'usage: intec todo stack list | intec todo stack reap [--apply]';
-  if (action !== 'list' && action !== 'reap') throw new Error(usage);
-  const { registry, error } = readRegistry(home);
-  if (error) console.log(`registry không đọc được, dùng capacity mặc định: ${error}`);
-  const capacity = capacityOf(registry ?? {});
-  const docker = execDocker;
-  const listed = listStackContainers(docker);
-  if (listed.error) {
-    console.log(`docker: ${listed.error}`);
-    process.exitCode = 1;
-    return;
-  }
-  const gate = diskGate(capacity.disk_floor_gb, { docker });
-  console.log(gate.detail);
-  const containers = listed.containers;
-  const running = containers.filter((c) => c.state === 'running');
-  const qa = qaContainers(containers);
-  if (action === 'list') {
-    console.log(`${containers.length} container, ${running.length} đang chạy, ${qa.length} có nhãn ${QA_LABEL}=1`);
-    console.log('QA stacks (chỉ những container này mới có thể bị reaper dọn):');
-    console.log(renderTable(['name', 'state', 'image', 'todo', 'age'], qa.map(stackRow)));
-    const suspects = suspectedOrphanStacks(containers);
-    console.log(`nghi stack bỏ quên (không có nhãn, ${suspects.length}) — chỉ để đọc, không bao giờ tự dọn:`);
-    console.log(renderTable(['name', 'state', 'image', 'compose project', 'age'], suspects.map((c) => [
-      c.name, c.state, c.image, c.labels['com.docker.compose.project'] ?? '-', c.status || c.createdAt,
-    ])));
-    return;
-  }
-  const queue = fs.existsSync(todosPath(home)) ? loadTodos(home) : null;
-  const todoState = (id: number): string | null => queue?.items.find((i) => i.id === id)?.state ?? null;
-  const plan = planReap({
-    containers, capacity, todoState, now: Date.now(), freeDiskGb: gate.freeGb,
-  });
-  if (plan.length === 0) {
-    console.log('không có stack QA nào cần dọn');
-    return;
-  }
-  for (const candidate of plan) console.log(reapLine(candidate));
-  if (flags.apply !== true) {
-    console.log(`dry-run: ${plan.length} stack sẽ dọn, chưa xoá gì (thêm --apply để dọn thật)`);
-    return;
-  }
-  const result = applyReap(plan, docker);
-  for (const name of result.reaped) console.log(`đã dọn: ${name}`);
-  for (const failure of result.failed) console.log(`không dọn được ${failure.name}: ${failure.error}`);
-  if (result.failed.length) process.exitCode = 1;
-}
-
-function stackRow(container: StackContainer): string[] {
-  const todo = container.labels['intec.todo'] ?? '-';
-  return [container.name, container.state, container.image, todo, container.status || container.createdAt];
+  todoStackCommand(home, flags, args);
 }
 
 function todoList(home: string, flags: Record<string, string | boolean>): void {
@@ -844,8 +796,12 @@ function notifyMarker(item: TodoItem): string {
   return '-';
 }
 
-function todoShow(home: string, arg: string | undefined): void {
-  const id = parseTodoId(arg, 'usage: intec todo show <id>');
+function todoShow(home: string, arg: string | undefined, flags: Record<string, string | boolean>): void {
+  if (flags.json === true) {
+    todoShowJson(home, arg);
+    return;
+  }
+  const id = parseTodoId(arg, 'usage: intec todo show <id> [--json]');
   const queue = loadTodos(home);
   const { registry } = readRegistry(home);
   for (const line of todoShowLines(requireTodo(queue, id), queue, registry)) console.log(line);
@@ -1019,9 +975,9 @@ function todoTimer(home: string, flags: Record<string, string | boolean>, args: 
 function todoStateChange(home: string, sub: string, arg: string | undefined): void {
   const id = parseTodoId(arg, `usage: intec todo ${sub} <id>`);
   let item: TodoItem;
-  if (sub === 'retry') item = retryTodo(home, id);
-  else if (sub === 'cancel') item = cancelTodo(home, id);
-  else item = unblockTodo(home, id);
+  if (sub === 'retry') item = retryTodo(home, id, { actor: 'cli' });
+  else if (sub === 'cancel') item = cancelTodo(home, id, { actor: 'cli' });
+  else item = unblockTodo(home, id, { actor: 'cli' });
   console.log(`${sub}: #${item.id} → ${item.state}`);
   if (sub === 'retry') console.log('  the next run dispatches it when a slot frees');
 }
@@ -1084,6 +1040,11 @@ async function todoWait(home: string, flags: Record<string, string | boolean>, a
   process.exitCode = WAIT_EXIT_CODES[result.outcome];
 }
 
+/** Thin CLI dispatcher for `intec preview <plan|rotate-auth>`. */
+export function preview(home: string, flags: Record<string, string | boolean>, positional: string[]): void {
+  previewCommand(home, flags, positional);
+}
+
 /** Queue commands are per-machine and work from any directory, like `project`. */
 export function todo(home: string, flags: Record<string, string | boolean>, positional: string[]): void | Promise<void> {
   const [sub, arg] = positional;
@@ -1098,7 +1059,7 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       todoAsk(home, flags);
       return;
     case 'show':
-      todoShow(home, arg);
+      todoShow(home, arg, flags);
       return;
     case 'review':
       todoReview(home, arg, flags);
@@ -1120,6 +1081,13 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       return;
     case 'verify':
       todoVerify(home, arg, flags);
+      return;
+    case 'test':
+      return todoTestCommand(home, arg, flags);
+    case 'preview-step':
+      return todoPreviewStepCommand(home, arg, flags);
+    case 'queue':
+      todoQueueCommand(home, flags, positional.slice(1));
       return;
     case 'stack':
       todoStack(home, flags, positional.slice(1));

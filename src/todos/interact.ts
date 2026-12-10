@@ -103,8 +103,13 @@ export interface SendContext {
   resumeTimeoutMs?: number;
 }
 
-/** `done` always qualifies; a `failed` todo only when it still has the worktree to continue in. */
+/** `done` always qualifies; a `failed` todo or a `work-done`/`done` preview todo in fixing/testing qualifies with a worktree. */
 function assertSendable(item: TodoItem): void {
+  if (item.preview && (item.preview.phase === 'fixing' || item.preview.phase === 'testing')
+    && (item.state === 'work-done' || item.state === 'done')) {
+    if (sendableNow(item)) return;
+    throw new Error(`todo #${item.id} is ${item.state} without a worktree; only a worktree from a previous run can take more work`);
+  }
   if (item.state === 'done' || item.state === 'failed') {
     if (sendableNow(item)) return;
     if (item.state === 'failed') {

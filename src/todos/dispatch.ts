@@ -1,5 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { PreviewProjectConfig } from "../preview-config.js";
+import { blankPreviewData, recordPhaseTransitionTiming } from "../preview-lifecycle.js";
+import { isQueuePausedFor, projectPreviewConfigOf, runPreviewPass } from "../preview.js";
 import { findPiSessionByFirstPrompt, } from "../pi-session.js";
 import { defaultProcDeps, pidsForTerminal, rssMbOfPids, stopProcessTree, type ProcDeps } from "../proc-tree.js";
 import {
@@ -298,7 +301,9 @@ function stopOneWorker(item: TodoItem, ctx: StopContext): boolean {
 
 export interface FinishContext {
   verifyOf: (item: TodoItem) => VerifyConfig | null;
+  previewOf: (item: TodoItem) => PreviewProjectConfig | null;
   gitStatus: (worktree: string) => string;
+  now: number;
   /** The registry as this pass read it, so the lifecycle policy comes from the same snapshot. */
   registry: ProjectRegistry | null;
   /** Set when the registry itself is broken: nothing can be decided, so nothing counts as done. */
@@ -309,7 +314,9 @@ function finishContext(home: string, options: RunOptions, log: (line: string) =>
   const read = registryFor(home, log);
   return {
     verifyOf: (item) => verifyConfigOf(read.registry, item),
+    previewOf: (item) => projectPreviewConfigOf(read.registry, item),
     gitStatus: options.gitStatus ?? defaultGitStatus,
+    now: (options.now ?? Date.now)(),
     registry: read.registry,
     registryError: read.error,
   };
@@ -377,6 +384,31 @@ function settleFinished(item: TodoItem, finish: FinishContext, report: RunReport
     report.blocked.push(item.id);
     return;
   }
+  const previewCfg = finish.previewOf(item);
+  if (previewCfg || item.preview) {
+    if (finish.verifyOf(item) && item.verify?.state !== 'passed') {
+      item.state = 'work-done';
+      item.error = null;
+      report.completed.push(item.id);
+      return;
+    }
+    const nowIso = new Date(finish.now).toISOString();
+    if (item.preview) {
+      item.preview.phases = recordPhaseTransitionTiming(item.preview.phases, 'fixing', 'linting', nowIso);
+      item.preview.phase = 'linting';
+      delete item.preview.workerPid;
+    } else {
+      item.preview = {
+        ...blankPreviewData(previewCfg?.maxTestRounds ?? 3),
+        phase: 'linting',
+        phases: { lint: { startedAt: nowIso } },
+      };
+    }
+    item.state = 'work-done';
+    item.error = null;
+    report.completed.push(item.id);
+    return;
+  }
   if (!finish.verifyOf(item)) {
     item.state = 'done';
     report.completed.push(item.id);
@@ -419,9 +451,12 @@ function fillSlots(
   report: RunReport,
   log: (line: string) => void,
 ): void {
+  if (isQueuePausedFor(queue)) return;
   let free = Math.max(0, queue.maxParallel - countActive(queue.items));
   if (free <= 0) return;
-  const eligible = queue.items.filter((item) => isEligible(item, queue.items));
+  const eligible = queue.items
+    .filter((item) => isEligible(item, queue.items) && !isQueuePausedFor(queue, item.projects[0]))
+    .sort((a, b) => ((b.priority ?? 0) - (a.priority ?? 0)) || (a.id - b.id));
   if (eligible.length === 0) return;
   const read = registryFor(home, log);
   const ctx = eligible.some((item) => Boolean(resolveRunner(read.registry, item, queue).model))
@@ -607,6 +642,17 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
       log(`todo #${id}: verify lỗi: ${errorText(e)}`);
     }
   }
+  const hasPreviewWork = loadTodos(home).items.some((i) => Boolean(i.preview));
+  if (hasPreviewWork || options.preview) {
+    try {
+      const previewRes = runPreviewPass(home, { ...options.preview, now: options.now, log });
+      for (const bid of previewRes.blocked) {
+        if (!pass.report.blocked.includes(bid)) pass.report.blocked.push(bid);
+      }
+    } catch (e) {
+      log(`preview pass lỗi: ${errorText(e)}`);
+    }
+  }
   // A review runs in a detached child: `todo run` claims it, spawns it, and returns immediately.
   const jobs = claimReviews(home, (options.now ?? Date.now)(), log);
   spawnReviews(home, jobs, options, log);
@@ -618,6 +664,7 @@ export function verifiableIds(queue: TodoQueue): number[] {
   return queue.items
     .filter((i) => i.state === 'work-done' || i.state === 'verify-queued')
     .filter((i) => Boolean(i.worktreePath))
+    .filter((i) => !(i.preview && i.verify?.state === 'passed'))
     .map((i) => i.id);
 }
 

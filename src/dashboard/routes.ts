@@ -1,9 +1,16 @@
 import fs from "node:fs";
-import http from "node:http";
+import type http from "node:http";
 import path from "node:path";
-import { approveTodo, cancelTodo, retryTodo, updateQueueSettings } from "../todos.js";
-import { type CapacityMonitor } from "../capacity.js";
-import { type OrcaRun } from "../projects.js";
+import { approveTodo, cancelTodo, retryTodo, setQueuePaused, setTodoPriority, updateQueueSettings } from "../todos.js";
+import type { CapacityMonitor } from "../capacity.js";
+import { loadBasicAuthCredentials } from "../preview-config.js";
+import { loadTodosTolerant } from "../preview-lifecycle.js";
+import { PREVIEW_LOG_MAX_BYTES, previewLogPath, readTailLog } from "../preview-redact.js";
+import type { PreviewStatsCollector } from "../preview-stats.js";
+import {
+  buildExtendedCapacityPayload, buildQueuePayload, buildTodosPayload, serializeTodoDetail, stripUrlCredentials,
+} from "../preview-view.js";
+import { listOrcaRepos, loadRegistry, type OrcaRun, type ProjectRegistry } from "../projects.js";
 import { SESSION_COOKIE, loadAuth, parseCookies, type LoginLimiter } from "./auth.js";
 import { publicHostAllowedIn } from "./authority.js";
 import { parseFields, pickStateFields, readTodoQuery, renderTodoMarkdown, selectTodos, slimTodo, STATE_FIELDS } from "./ax.js";
@@ -13,14 +20,13 @@ import { renderLlmsTxt, renderStateMarkdown } from "./markdown.js";
 import { loadModels, type ModelCache, type ModelRun } from "./models.js";
 import { authorize, hostAllowedFor, hostAllowedIn, isLoopbackAddress, isProxyForwarded } from "./origin.js";
 import { addProjectFromOrca, addProjectFromPath, removeProject, type GitRun } from "./projects-api.js";
-import { listOrcaRepos } from "../projects.js";
 import { clearRun } from "./runs.js";
 import { runTodoSend, type TodoSendSettings } from "./runner.js";
 import {
   attachStream, safeJsonParse, settingsPatch, snapshotFrame,
   type JsonBody, type Log, type Snapshot,
 } from "./snapshot.js";
-import { type SseClient } from "./sse.js";
+import type { SseClient } from "./sse.js";
 
 const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -58,6 +64,22 @@ export function sendJson(res: http.ServerResponse, status: number, body: unknown
   const text = JSON.stringify(body);
   res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
   res.end(text);
+}
+
+type ApiErrorCode = 'INVALID_TRANSITION' | 'UNAUTHORIZED' | 'NOT_FOUND' | 'BAD_REQUEST' | 'CONFLICT' | 'INTERNAL_ERROR';
+
+function sendApiError(
+  res: http.ServerResponse,
+  status: number,
+  code: ApiErrorCode,
+  message: string,
+  details?: Record<string, unknown>,
+): void {
+  sendJson(res, status, {
+    schemaVersion: '1',
+    ok: false,
+    error: { code, message, ...(details === undefined ? {} : { details }) },
+  });
 }
 
 function readText(req: http.IncomingMessage): Promise<string> {
@@ -173,6 +195,7 @@ export interface RouterContext {
   snapshot: () => Snapshot;
   broadcast: (force?: boolean) => void;
   capacityMonitor: CapacityMonitor;
+  statsCollector?: PreviewStatsCollector;
   close: () => Promise<void>;
 }
 
@@ -216,9 +239,9 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
         const { item, unlocked } = approveTodo(ctx.home, id);
         sendJson(res, 200, { ok: true, item, unlocked });
       } else if (action === "cancel") {
-        sendJson(res, 200, { ok: true, item: cancelTodo(ctx.home, id) });
+        sendJson(res, 200, { ok: true, item: cancelTodo(ctx.home, id, { actor: "dashboard" }) });
       } else if (action === "retry") {
-        const item = retryTodo(ctx.home, id);
+        const item = retryTodo(ctx.home, id, { actor: "dashboard" });
         clearRun(ctx.home, id);
         sendJson(res, 200, { ok: true, item });
       } else {
@@ -291,6 +314,36 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
         ctx.broadcast(true);
       } catch (e) {
         sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+    "/api/queue/pause": async ({ res, body }) => {
+      try {
+        const rawProject = body.project;
+        if (rawProject !== undefined && (typeof rawProject !== "string" || !rawProject.trim())) {
+          sendApiError(res, 400, "BAD_REQUEST", "project must be a non-empty string when provided");
+          return;
+        }
+        const project = typeof rawProject === "string" ? rawProject.trim() : undefined;
+        const queue = setQueuePaused(ctx.home, { global: !project, project, paused: true, actor: "dashboard" });
+        sendJson(res, 200, { schemaVersion: "1", ok: true, paused: queue.paused ?? {} });
+        ctx.broadcast(true);
+      } catch (e) {
+        sendApiError(res, 400, "BAD_REQUEST", e instanceof Error ? e.message : String(e));
+      }
+    },
+    "/api/queue/resume": async ({ res, body }) => {
+      try {
+        const rawProject = body.project;
+        if (rawProject !== undefined && (typeof rawProject !== "string" || !rawProject.trim())) {
+          sendApiError(res, 400, "BAD_REQUEST", "project must be a non-empty string when provided");
+          return;
+        }
+        const project = typeof rawProject === "string" ? rawProject.trim() : undefined;
+        const queue = setQueuePaused(ctx.home, { global: !project, project, paused: false, actor: "dashboard" });
+        sendJson(res, 200, { schemaVersion: "1", ok: true, paused: queue.paused ?? {} });
+        ctx.broadcast(true);
+      } catch (e) {
+        sendApiError(res, 400, "BAD_REQUEST", e instanceof Error ? e.message : String(e));
       }
     },
     "/api/models/refresh": async ({ res }) => {
@@ -384,9 +437,36 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
 
     if ((req.method ?? "GET") === "GET" && url.pathname === "/api/capacity") {
       try {
-        sendJson(res, 200, ctx.capacityMonitor.peek());
+        sendJson(res, 200, buildExtendedCapacityPayload({
+          home: ctx.home,
+          base: ctx.capacityMonitor.peek(),
+          statsCollector: ctx.statsCollector,
+          now: ctx.now(),
+        }));
       } catch (e) {
         sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if ((req.method ?? "GET") === "GET" && url.pathname === "/api/queue") {
+      try {
+        sendJson(res, 200, buildQueuePayload({ home: ctx.home, now: ctx.now() }));
+      } catch (e) {
+        sendApiError(res, 500, "INTERNAL_ERROR", e instanceof Error ? e.message : String(e));
+      }
+      return;
+    }
+
+    if ((req.method ?? "GET") === "GET" && url.pathname === "/api/todos") {
+      try {
+        sendJson(res, 200, buildTodosPayload({
+          home: ctx.home,
+          statsCollector: ctx.statsCollector,
+          now: ctx.now(),
+        }));
+      } catch (e) {
+        sendApiError(res, 500, "INTERNAL_ERROR", e instanceof Error ? e.message : String(e));
       }
       return;
     }
@@ -433,6 +513,76 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
       return;
     }
 
+    const todoPreviewLog = /^\/api\/todos\/([^/]+)\/preview-log$/.exec(url.pathname);
+    if ((req.method ?? "GET") === "GET" && todoPreviewLog) {
+      const rawId = todoPreviewLog[1];
+      if (!/^\d+$/.test(rawId) || Number(rawId) <= 0) {
+        sendApiError(res, 400, "BAD_REQUEST", "todo id must be a positive integer");
+        return;
+      }
+      const id = Number(rawId);
+      const rawRound = url.searchParams.get("round");
+      if (rawRound !== null && (!/^\d+$/.test(rawRound) || Number(rawRound) <= 0)) {
+        sendApiError(res, 400, "BAD_REQUEST", "round must be a positive integer");
+        return;
+      }
+      try {
+        const queue = loadTodosTolerant(ctx.home);
+        const item = queue.items.find((t) => t.id === id);
+        if (!item) {
+          sendApiError(res, 404, "NOT_FOUND", `todo #${id} not found`);
+          return;
+        }
+        const round = rawRound !== null ? Number(rawRound) : (item.preview?.round && item.preview.round > 0 ? item.preview.round : 1);
+        const logsRoot = path.resolve(ctx.home, ".config", "intec", "preview-logs");
+        const logFile = path.resolve(previewLogPath(ctx.home, id, round));
+        if (!logFile.startsWith(`${logsRoot}${path.sep}`)) {
+          sendApiError(res, 400, "BAD_REQUEST", "invalid preview log path");
+          return;
+        }
+        const exists = fs.existsSync(logFile);
+        const tail = exists ? readTailLog(logFile, PREVIEW_LOG_MAX_BYTES) : { log: "", truncated: false };
+        sendJson(res, 200, {
+          schemaVersion: "1",
+          ok: true,
+          todoId: id,
+          round,
+          exists,
+          truncated: tail.truncated,
+          log: tail.log,
+        });
+      } catch (e) {
+        sendApiError(res, 500, "INTERNAL_ERROR", e instanceof Error ? e.message : String(e));
+      }
+      return;
+    }
+
+    const todoDetail = /^\/api\/todos\/(\d+)$/.exec(url.pathname);
+    if ((req.method ?? "GET") === "GET" && todoDetail) {
+      try {
+        const id = Number(todoDetail[1]);
+        const queue = loadTodosTolerant(ctx.home);
+        const item = queue.items.find((t) => t.id === id);
+        if (!item) {
+          sendApiError(res, 404, "NOT_FOUND", `todo #${id} not found`);
+          return;
+        }
+        let reg: ProjectRegistry | null = null;
+        try { reg = loadRegistry(ctx.home); } catch { reg = null; }
+        sendJson(res, 200, serializeTodoDetail({
+          home: ctx.home,
+          item,
+          queue,
+          registry: reg,
+          statsCollector: ctx.statsCollector,
+          now: ctx.now(),
+        }));
+      } catch (e) {
+        sendApiError(res, 500, "INTERNAL_ERROR", e instanceof Error ? e.message : String(e));
+      }
+      return;
+    }
+
     if ((req.method ?? "GET") === "GET" && (url.pathname === "/api/state.md" || url.pathname === "/index.md")) {
       try {
         sendText(res, 200, renderStateMarkdown(ctx.snapshot()), "text/markdown; charset=utf-8");
@@ -457,6 +607,68 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
         refresh: url.searchParams.get("refresh") === "1",
       });
       sendJson(res, 200, cache);
+      return;
+    }
+
+    const todoPreviewAccess = /^\/api\/todos\/([^/]+)\/preview-access$/.exec(url.pathname);
+    if (req.method === "POST" && todoPreviewAccess) {
+      const rawId = todoPreviewAccess[1];
+      if (!/^\d+$/.test(rawId) || Number(rawId) <= 0) {
+        sendApiError(res, 400, "BAD_REQUEST", "todo id must be a positive integer");
+        return;
+      }
+      const id = Number(rawId);
+      try {
+        const queue = loadTodosTolerant(ctx.home);
+        const item = queue.items.find((t) => t.id === id);
+        if (!item) {
+          sendApiError(res, 404, "NOT_FOUND", `todo #${id} not found`);
+          return;
+        }
+        const loaded = loadBasicAuthCredentials(ctx.home);
+        if (!loaded.credentials) {
+          sendApiError(res, 500, "INTERNAL_ERROR", loaded.error ?? "preview basic auth credentials unavailable");
+          return;
+        }
+        sendJson(res, 200, {
+          schemaVersion: "1",
+          ok: true,
+          todoId: id,
+          previewUrl: stripUrlCredentials(item.preview?.previewUrl),
+          username: loaded.credentials.username,
+          password: loaded.credentials.password,
+        });
+      } catch (e) {
+        sendApiError(res, 500, "INTERNAL_ERROR", e instanceof Error ? e.message : String(e));
+      }
+      return;
+    }
+
+    const todoPriority = /^\/api\/todos\/([^/]+)\/priority$/.exec(url.pathname);
+    if (req.method === "POST" && todoPriority) {
+      const rawId = todoPriority[1];
+      if (!/^\d+$/.test(rawId) || Number(rawId) <= 0) {
+        sendApiError(res, 400, "BAD_REQUEST", "todo id must be a positive integer");
+        return;
+      }
+      const id = Number(rawId);
+      void readBody(req)
+        .then((body) => {
+          const priority = body.priority;
+          if (typeof priority !== "number" || !Number.isFinite(priority)) {
+            sendApiError(res, 400, "BAD_REQUEST", "priority must be a finite number");
+            return;
+          }
+          const item = setTodoPriority(ctx.home, id, priority, "dashboard");
+          sendJson(res, 200, { schemaVersion: "1", ok: true, id: item.id, priority: item.priority ?? 0 });
+          ctx.broadcast(true);
+        })
+        .catch((e) => {
+          const msg = e instanceof Error ? e.message : String(e);
+          const code: ApiErrorCode = msg.includes("no todo #") ? "NOT_FOUND" : "BAD_REQUEST";
+          const status = code === "NOT_FOUND" ? 404 : 400;
+          sendApiError(res, status, code, msg);
+        });
       return;
     }
 

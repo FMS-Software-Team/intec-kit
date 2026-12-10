@@ -1,8 +1,8 @@
 import {
-  AlertTriangle, Ban, CheckCircle2, Clock, CircleDashed, Loader2, PauseCircle, ShieldAlert, ThumbsUp,
+  AlertTriangle, Ban, CheckCircle2, CircleDashed, type Clock, Loader2, PauseCircle, ShieldAlert, ThumbsUp,
 } from 'lucide-react';
 import { attentionReason, type AttentionReason } from './dashboard';
-import type { TodoView } from './types';
+import type { BlockedReason, PreviewData, PreviewPhase, PreviewState, TodoView } from './types';
 
 export type Tone = 'attention' | 'progress' | 'ok' | 'danger' | 'muted';
 
@@ -31,6 +31,112 @@ const ICONS = {
   approved: CheckCircle2,
 } as const;
 
+export const PREVIEW_PHASE_LABELS: Record<PreviewState, string> = {
+  queued: 'Chờ slot',
+  running: 'Đang chạy',
+  linting: 'Đang lint',
+  fixing: 'Worker đang sửa',
+  building: 'Đang build preview',
+  starting: 'Đang khởi động',
+  testing: 'Đang AI test',
+  reviewing: 'Đang review',
+  pr_open: 'PR đang mở',
+  ready: 'Sẵn sàng',
+  blocked: 'Bị chặn',
+  merged: 'Đã merge',
+  cancelled: 'Đã huỷ',
+};
+
+export const BLOCKED_REASON_LABELS: Record<BlockedReason, string> = {
+  'preview-config': 'Lỗi cấu hình preview',
+  infrastructure: 'Lỗi hạ tầng Docker',
+  proxy: 'Lỗi Caddy proxy',
+  lint: 'Lỗi lint/typecheck',
+  push: 'Lỗi git push',
+  rebase: 'Xung đột rebase',
+  ci: 'CI thất bại',
+  'test-fail': 'AI test thất bại',
+  review: 'Review chưa thống nhất',
+  'pr-closed': 'PR đã đóng',
+  'pr-in-use': 'PR đang gắn preview khác',
+  capacity: 'Quá giới hạn tài nguyên',
+  disk: 'Thiếu dung lượng ổ đĩa',
+  'verify-spec': 'Thiếu hoặc sai khối verify',
+  reconcile: 'Sai lệch container preview',
+};
+
+export function blockedReasonLabel(reason: BlockedReason | string | null | undefined): string {
+  if (!reason) return 'Bị chặn';
+  return (BLOCKED_REASON_LABELS as Record<string, string>)[reason] ?? reason;
+}
+
+export function previewPhaseTone(phase: PreviewState | PreviewPhase | string): Tone {
+  switch (phase) {
+    case 'ready':
+    case 'merged':
+    case 'pr-ready':
+      return 'ok';
+    case 'blocked':
+      return 'danger';
+    case 'queued':
+    case 'fixing':
+    case 'pr_open':
+      return 'attention';
+    case 'cancelled':
+      return 'muted';
+    default:
+      return 'progress';
+  }
+}
+
+export function previewPhaseLabel(
+  phase: PreviewState | PreviewPhase | string,
+  round?: number,
+  maxRounds?: number,
+): string {
+  const max = maxRounds && maxRounds > 0 ? maxRounds : 3;
+  const currentRound = round !== undefined ? Math.min(round + 1, max) : undefined;
+  switch (phase) {
+    case 'queued':
+      return PREVIEW_PHASE_LABELS.queued;
+    case 'running':
+      return PREVIEW_PHASE_LABELS.running;
+    case 'linting':
+      return PREVIEW_PHASE_LABELS.linting;
+    case 'building':
+    case 'pr-draft':
+    case 'preview-building':
+      return PREVIEW_PHASE_LABELS.building;
+    case 'starting':
+      return PREVIEW_PHASE_LABELS.starting;
+    case 'testing':
+    case 'ai-testing':
+      return currentRound !== undefined ? `AI test ${currentRound}/${max}` : PREVIEW_PHASE_LABELS.testing;
+    case 'fixing':
+      return round !== undefined ? `Worker sửa ${Math.min(round, max)}/${max}` : PREVIEW_PHASE_LABELS.fixing;
+    case 'reviewing':
+      return PREVIEW_PHASE_LABELS.reviewing;
+    case 'pr_open':
+      return PREVIEW_PHASE_LABELS.pr_open;
+    case 'ready':
+    case 'pr-ready':
+      return PREVIEW_PHASE_LABELS.ready;
+    case 'merged':
+      return PREVIEW_PHASE_LABELS.merged;
+    case 'blocked':
+      return PREVIEW_PHASE_LABELS.blocked;
+    case 'cancelled':
+      return PREVIEW_PHASE_LABELS.cancelled;
+    default:
+      return 'Preview';
+  }
+}
+
+/** Human-readable Vietnamese label for a todo's Docker preview substate. */
+export function previewStatusLabel(preview: PreviewData): string {
+  return previewPhaseLabel(preview.phase, preview.round, preview.maxRounds);
+}
+
 /**
  * One row has many signals (queue state, run phase, agent state, staleness). The reason
  * comes from `attentionReason()` in dashboard.ts so the badge, the cards and the chips all
@@ -43,7 +149,10 @@ export function statusOf(todo: TodoView): UiStatus {
     return { attention, key: 'failed', label: 'Thất bại', tone: 'danger', Icon: ICONS.failed };
   }
   if (todo.state === 'blocked') {
-    return { attention, key: 'blocked', label: 'Bị chặn', tone: 'danger', Icon: ICONS.blocked, hint: todo.error ?? undefined };
+    const reasonText = todo.preview?.blockedReason ? blockedReasonLabel(todo.preview.blockedReason) : null;
+    const message = todo.preview?.blockedMessage ?? todo.error ?? null;
+    const hint = reasonText && message ? `${reasonText} · ${message}` : reasonText ?? message ?? undefined;
+    return { attention, key: 'blocked', label: 'Bị chặn', tone: 'danger', Icon: ICONS.blocked, hint };
   }
   if (todo.state === 'cancelled') {
     return { attention, key: 'cancelled', label: 'Đã huỷ', tone: 'muted', Icon: ICONS.cancelled };
@@ -59,6 +168,26 @@ export function statusOf(todo: TodoView): UiStatus {
       tone: 'muted',
       Icon: ICONS.ready,
       hint: todo.after.length ? `sau ${todo.after.map((id) => `#${id}`).join(', ')}` : undefined,
+    };
+  }
+  if (todo.preview) {
+    const label = previewStatusLabel(todo.preview);
+    const tone = previewPhaseTone(todo.preview.phase);
+    const activePhase =
+      todo.preview.phase === 'linting'
+      || todo.preview.phase === 'building'
+      || todo.preview.phase === 'starting'
+      || todo.preview.phase === 'testing'
+      || todo.preview.phase === 'fixing'
+      || todo.preview.phase === 'reviewing';
+    const icon = todo.preview.phase === 'queued' ? ICONS.ready : activePhase ? ICONS.working : ICONS.done;
+    return {
+      attention,
+      key: `preview-${todo.preview.phase}`,
+      label,
+      tone,
+      Icon: icon,
+      hint: todo.preview.previewUrl ?? todo.previewUrl ?? undefined,
     };
   }
   // The agent stopped; the project's own verify commands have not concluded yet.

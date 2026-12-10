@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import YAML from "yaml";
 import { expandHome } from "../paths.js";
 import { acquireFileLock } from "../flock.js";
-import { type ProjectEntry, type ProjectRegistry } from "../projects.js";
+import { parsePreviewData, serializePreviewData, type QueuePausedState } from "../preview-lifecycle.js";
+import type { ProjectEntry, ProjectRegistry } from "../projects.js";
 import {
   ALLOWED_RUNNERS, DEFAULT_AGENT, DEFAULT_DEFAULTS, DEFAULT_MAX_PARALLEL,
   DEFAULT_NOTIFY_PROMPT, MISSING_MODEL_ERROR, NOTIFY_DEFAULT_MAX_ATTEMPTS,
@@ -484,6 +485,8 @@ function parseItem(raw: unknown, where: string): TodoItem {
   const session = o.session === undefined ? null : parseAgentSession(o.session, `${where}.session`);
   const stopEligibleAt = optionalString(o.stopEligibleAt);
   const stoppedAt = optionalString(o.stoppedAt);
+  const priority = typeof o.priority === 'number' && Number.isFinite(o.priority) ? o.priority : undefined;
+  const preview = parsePreviewData(o.preview, `${where}.preview`);
   return {
     id,
     projects: stringList(o.projects, `${where}.projects`),
@@ -521,6 +524,8 @@ function parseItem(raw: unknown, where: string): TodoItem {
     ...(session ? { session } : {}),
     ...(stopEligibleAt ? { stopEligibleAt } : {}),
     ...(stoppedAt ? { stoppedAt } : {}),
+    ...(priority === undefined ? {} : { priority }),
+    ...(preview ? { preview } : {}),
   };
 }
 
@@ -593,6 +598,17 @@ export function isWithinWindow(window: string, date: Date): boolean {
   return now >= start || now < end;
 }
 
+function parsePaused(raw: unknown): QueuePausedState | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  const global = o.global === true;
+  const projects = Array.isArray(o.projects)
+    ? o.projects.filter((p): p is string => typeof p === 'string' && Boolean(p.trim()))
+    : [];
+  if (!global && projects.length === 0) return undefined;
+  return { ...(global ? { global: true } : {}), ...(projects.length ? { projects } : {}) };
+}
+
 /** Absent file = an empty queue with the default slot count. */
 export function loadTodos(home: string): TodoQueue {
   const file = todosPath(home);
@@ -616,12 +632,14 @@ export function loadTodos(home: string): TodoQueue {
   assertDependencies(items);
   const defaults = parseDefaults(raw.defaults, `${file}: defaults`);
   const timer = raw.timer === undefined || raw.timer === null ? undefined : parseTimer(raw.timer, `${file}: timer`);
+  const paused = parsePaused(raw.paused);
   return {
     version: 1,
     maxParallel,
     defaults,
     items,
     ...(timer && Object.keys(timer).length ? { timer } : {}),
+    ...(paused ? { paused } : {}),
   };
 }
 
@@ -663,6 +681,8 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.session ? { session: item.session } : {}),
     ...(item.stopEligibleAt ? { stopEligibleAt: item.stopEligibleAt } : {}),
     ...(item.stoppedAt ? { stoppedAt: item.stoppedAt } : {}),
+    ...(item.priority === undefined ? {} : { priority: item.priority }),
+    ...(item.preview ? { preview: serializePreviewData(item.preview) } : {}),
   };
 }
 
@@ -722,23 +742,38 @@ function parseVerifyResult(raw: unknown, where: string): TodoVerifyResult {
   };
 }
 
-/** Temp file + rename, so a killed run never leaves a half-written queue. */
+/** Temp file + fsync + rename, so a killed run or ENOSPC never leaves a half-written queue. */
 export function saveTodos(home: string, queue: TodoQueue): string {
   const file = todosPath(home);
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  const paused = queue.paused && (queue.paused.global || queue.paused.projects?.length) ? queue.paused : undefined;
   const text = YAML.stringify(
     {
       version: queue.version,
       maxParallel: queue.maxParallel,
       defaults: queue.defaults ?? DEFAULT_DEFAULTS,
       ...(queue.timer && Object.keys(queue.timer).length ? { timer: queue.timer } : {}),
+      ...(paused ? { paused } : {}),
       items: queue.items.map(serializeItem),
     },
     { lineWidth: 0 },
   );
   const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`;
-  fs.writeFileSync(tmp, text);
-  fs.renameSync(tmp, file);
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  let closed = false;
+  try {
+    fs.writeFileSync(fd, text, 'utf-8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    closed = true;
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    if (!closed) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    throw e;
+  }
   return file;
 }
 
@@ -896,6 +931,10 @@ export function acquireTodoLock(home: string, id: number, log: (line: string) =>
 
 /** A queued request may only go out while the todo could still accept a send at all. */
 export function sendableNow(item: TodoItem): boolean {
+  if (item.preview && (item.preview.phase === 'fixing' || item.preview.phase === 'testing')
+    && (item.state === 'work-done' || item.state === 'done')) {
+    return Boolean(item.worktreePath);
+  }
   return (item.state === 'done' || item.state === 'failed') && Boolean(item.worktreePath);
 }
 

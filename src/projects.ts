@@ -4,6 +4,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
+import {
+  assertNoLegacyProviderKey, loadPreviewGlobalConfig, parsePreviewConfig, type PreviewProjectConfig,
+} from './preview-config.js';
 import { parseCapacity, parseVerifyConfig, type Capacity, type VerifyConfig } from './verify.js';
 
 /**
@@ -50,6 +53,8 @@ export interface ProjectEntry {
   review?: AgentModelConfig;
   /** How this project proves a change works; absent means the verify step is skipped entirely. */
   verify?: VerifyConfig;
+  /** Docker self-hosted preview & AI verification configuration. */
+  preview?: PreviewProjectConfig;
 }
 
 export interface ProjectRegistry {
@@ -117,10 +122,23 @@ export function loadRegistry(home: string): ProjectRegistry | null {
   if (o.version !== 1) throw new Error(`${file}: unsupported version ${String(o.version)} (expected 1)`);
   const list = o.sessions ?? [];
   if (!Array.isArray(list)) throw new Error(`${file}: sessions must be a list`);
-  const seen = new Set<string>();
+    const seen = new Set<string>();
+  let globalPreviewCfg: { previewBaseDomain: string; proxyPort: number } | undefined;
+  const readGlobalPreview = () => {
+    if (!globalPreviewCfg) {
+      try {
+        const loaded = loadPreviewGlobalConfig(home);
+        globalPreviewCfg = { previewBaseDomain: loaded.previewBaseDomain, proxyPort: loaded.proxyPort };
+      } catch {
+        globalPreviewCfg = undefined;
+      }
+    }
+    return globalPreviewCfg;
+  };
   const sessions = list.map((item, i): ProjectEntry => {
     const e = (item ?? {}) as Record<string, unknown>;
     const where = `${file}: sessions[${i}]`;
+    assertNoLegacyProviderKey(e, where);
     if (typeof e.name !== 'string' || !NAME_RE.test(e.name)) throw new Error(`${where}.name must be lowercase-kebab`);
     if (typeof e.cwd !== 'string' || !e.cwd) throw new Error(`${where}.cwd is required`);
     if (seen.has(e.name)) throw new Error(`${where}: duplicate name "${e.name}"`);
@@ -134,6 +152,9 @@ export function loadRegistry(home: string): ProjectRegistry | null {
     }
     if (e.verify !== undefined && e.verify !== null) {
       entry.verify = parseVerifyConfig(e.verify, `${where}.verify`, e.name);
+    }
+    if (e.preview !== undefined && e.preview !== null) {
+      entry.preview = parsePreviewConfig(e.preview, `${where}.preview`, readGlobalPreview());
     }
     return entry;
   });
@@ -172,9 +193,16 @@ export function saveRegistry(home: string, reg: ProjectRegistry): string {
     if (node) {
       node.set('cwd', entry.cwd);
       node.set('role', entry.role);
+      if (entry.preview && !node.has('preview')) {
+        node.set('preview', doc.createNode(entry.preview));
+      }
       sessions.add(node);
     } else {
-      sessions.add(doc.createNode({ name: entry.name, cwd: entry.cwd, role: entry.role }, { flow: true }));
+      if (entry.preview) {
+        sessions.add(doc.createNode({ name: entry.name, cwd: entry.cwd, role: entry.role, preview: entry.preview }));
+      } else {
+        sessions.add(doc.createNode({ name: entry.name, cwd: entry.cwd, role: entry.role }, { flow: true }));
+      }
     }
   }
   doc.set('sessions', sessions);

@@ -52,3 +52,16 @@ Loopback agent control room for local Orca worktrees, queued briefs, and strict 
 - Zero em-dashes (`—`) in visible UI copy; use `·`, `:`, or plain sentences.
 - Every state change gives immediate feedback (toast, inline banner, or loading spinner).
 - Filters, view, search query, and open drawer live in URL query params.
+
+## Lifecycle and capacity
+- **13-State Lifecycle Projection:** Every todo projects deterministically from `todos.yaml` into `queued`, `running`, `linting`, `fixing`, `building`, `starting`, `testing`, `reviewing`, `pr_open`, `ready`, `blocked`, `merged`, or `cancelled`, backed by append-only `preview-journal.jsonl`.
+  - **7-Column Kanban Alignment:** `Queue` (`queued`), `Running` (`running`, `linting`), `Build/Test` (`building`, `starting`, `testing`), `Fixing` (`fixing`), `Review` (`reviewing`, `pr_open`), `Ready` (`ready`), and `Blocked` (`blocked`); `merged` and `cancelled` remain accessible outside the active columns via state filter.
+- **4-Tier Capacity Model:**
+  1. `intec-preview.slice` (`MemoryHigh=9G`, `MemoryMax=10G`, `CPUQuota=300%`) bounds all builder and preview containers (`degraded` warning banner when `slice.status === 'none'`).
+  2. `capacity.cpu_budget` (`3` cores) arbitrates `build` and L1 `verify` admission FIFO.
+  3. `preview.build` (`2` CPU / `3 GB` RAM, `slots.previewBuild = 1`) caps `docker buildx`.
+  4. `preview.run` (`1.5` CPU / `2 GB` RAM, `max_running_previews = 3`) caps each running preview container.
+- **Control-Room UI Alignment:**
+  - **Status tokens:** `--color-progress` (`running`, `linting`, `building`, `starting`, `testing`, `reviewing`), `--color-attention` (`queued`, `fixing`, `pr_open`, `75%` resource warning), `--color-accent` (`ready`, `merged`), `--color-danger` (`blocked`, `90%` resource critical).
+  - **Cards & Drawer:** Show `#id`, project, agent/model, round `n/3`, phase durations (`tabular-nums`), CPU/RAM/disk delta chip (`diskDelta = containerSize + imageSize`), `blocked_reason`, **"Mở preview"** action (reads `0600` basic auth server-side via `POST /api/todos/:id/preview-access`; password never rendered in DOM/JSON), build log drawer (`GET /api/todos/:id/preview-log`), and the test-data warning badge (`dữ liệu test, không phải môi trường thật`) when `dbState === 'shared'`.
+  - **Queue & Capacity Views:** Keep `pause`/`resume`/`priority` controls in Queue only (never on Kanban cards); display Queue build ETA p50 (`—` when `< 5` samples) alongside `intec-preview.slice` `memory.current / 10 GB` and `DockerRootDir` disk usage.

@@ -87,7 +87,8 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 | `intec remove <name>` | gỡ khỏi manifest + xoá bản cài trên **mọi** agent detect được (chỉ khi hash khớp lockfile); match theo `installAs`/basename hoặc `path` — một `installAs` dùng chung nhiều variant (khác `targets`) gỡ hết các entry khớp; `--delete-source` xoá luôn thư mục trong kit |
 | `intec new <name>` | scaffold skill mới (SKILL.md + frontmatter) và đăng ký vào manifest |
 | `intec project list\|add\|remove\|resolve` | quản lý registry dự án per-máy `~/.config/intec/projects.yaml` (chạy được từ mọi thư mục); `resolve <a,b> --json` trả `cwd` tuyệt đối + Orca repo id cho skill `advise-dispatch` |
-| `intec todo add\|list\|show\|review\|ask\|reply\|send\|run\|verify\|stack\|wait\|approve\|retry\|cancel\|unblock\|timer` | hàng đợi brief per-máy `~/.config/intec/todos.yaml`: xếp việc, giao qua Orca theo slot, khai báo phụ thuộc, giao thêm việc cho worker đã xong; `intec web` chạy `todo run` theo lịch cấu hình được (mặc định 90 giây) |
+| `intec preview plan\|rotate-auth` | `plan <repo>`: phân tích repo, in kế hoạch onboarding Docker preview + unit `intec-preview.slice` (dry-run, không tự `sudo`); `rotate-auth`: xoay mật khẩu basic auth proxy Caddy (`0600`) |
+| `intec todo add\|list\|show\|review\|ask\|reply\|send\|run\|verify\|test\|queue\|stack\|wait\|approve\|retry\|cancel\|unblock\|timer` | hàng đợi brief per-máy `~/.config/intec/todos.yaml`: xếp việc, giao qua Orca theo slot, `show <id> --json` (cùng serializer với `GET /api/todos/:id`), `test <id>` chạy AI tester, `queue pause\|resume\|priority`, `stack list\|reap` (QA + preview); `intec web` chạy `todo run` theo lịch cấu hình (mặc định 90 giây) |
 | `intec web` | dashboard để xem dự án, todo, task pi đang chạy; duyệt/huỷ/retry todo, đặt model/effort mặc định, và tự chạy `intec todo run` theo nhịp/khung giờ trong `todos.yaml` (mặc định 90 giây, 24/7). `passwd` đặt mật khẩu; `start`/`stop`/`status`/`restart`/`logs` chạy nền; `service install\|uninstall\|status` cài service tự khởi động |
 
 ## Flags
@@ -545,6 +546,34 @@ ghi log, không chặn review).
 Cách giao dùng đúng lệnh Orca của skill: `worktree create --repo id:<id> --name <name> --no-parent` cho từng repo phụ (`--setup skip`, không agent), rồi repo chính kèm `--agent/--model/--effort/--prompt "/ak-cook\n\n<ghi chú chạy không người trông>\n\n<brief + worktree repo phụ>"`. Ghi chú đó dặn agent tự quyết, ghi giả định vào báo cáo, và chỉ dừng hỏi khi thật sự bị chặn; câu hỏi khi đó hiện ở `intec todo ask`. Giao xong khi `result.launch.prompt.outcome` là `handed-to-terminal` hoặc `journaled`; mất phản hồi thì replay đúng lệnh cũ với `--retry-launch <operationId>`; lỗi khác thì đánh `failed` kèm nguyên văn lỗi và không tự retry.
 
 Slot chỉ đếm agent trong worktree do queue tạo. Agent đang `blocked`/`waiting` vẫn chiếm slot vì còn chờ người trả lời; mục đang chờ phụ thuộc thì không. Phụ thuộc `failed`/`cancelled` làm mục sau `blocked` cho tới khi `unblock`.
+
+### Docker Preview tự build & Verify qua UI/API
+
+> **CẢNH BÁO DỮ LIỆU TEST:** Mọi môi trường preview dùng cơ sở dữ liệu dùng chung là **dữ liệu test, không phải môi trường thật**. Dữ liệu được gắn tiền tố `ik<todo>r<vòng>-`; hệ thống chỉ seed và tuyệt đối không migrate/reset schema.
+
+Dự án khai báo khối `preview:` trong `~/.config/intec/projects.yaml` được queue chạy trọn vòng tự build Docker cục bộ từ `git archive <head-sha>`: `worker → lint gate → docker buildx → start + Caddy HTTPS proxy → seed → smoke → AI tester (verdict.md) → review 2 phiên → rebase → push + PR Ready → CI`. Xem đặc tả đầy đủ tại [docs/previews.md](docs/previews.md), HTTP API tại [docs/api.md](docs/api.md), và skill onboarding [skills/ik-preview-onboarding/SKILL.md](skills/ik-preview-onboarding/SKILL.md).
+
+**Điều kiện tiên quyết trên host (`intec-preview.slice` & `intec preview plan`):**
+- Cài unit systemd `/etc/systemd/system/intec-preview.slice` (`MemoryHigh=9G`, `MemoryMax=10G`, `MemorySwapMax=0`, `CPUQuota=300%`) và cấu hình Docker dùng `systemd` cgroup driver (`--cgroup-parent=intec-preview.slice`). Nếu thiếu slice, `intec preview plan` sẽ in sẵn nội dung file unit để cài một lần bằng root (không tự `sudo`), và preview chạy ở chế độ `degraded`.
+- Chạy `intec preview plan <repo>` trước khi bật `preview:` để kiểm tra port, `backendNetwork`, credential Mongo read-only, `/healthz` (với `apiOnly: true`), script `lint`/`typecheck`, và dọn xung đột cổng proxy cũ trên host mà không xoá dữ liệu DB.
+
+#### Verify a task yourself (agent recipe)
+
+Mọi agent hoặc PO đều có thể tự kiểm chứng lại preview đang chạy mà không cần mở worktree theo đúng 3 bước:
+
+```bash
+# 1. Gọi trực tiếp preview qua Caddy HTTPS proxy (basic auth 0600) và đọc header x-intec-image-digest
+curl -fsS -i -u "$QA_USERNAME:$QA_PASSWORD" \
+  "https://<tenant>.t<todo>.<previewBaseDomain>:9543/healthz"
+
+# 2. Đọc chi tiết todo từ intec API (hoặc CLI cùng serializer) và verdict.md
+curl -fsS -b cookies.txt "http://127.0.0.1:4317/api/todos/<todo>" | jq '{lifecycleState, preview}'
+intec todo show <todo> --json | jq '{lifecycleState, preview}'
+# Nếu truy cập được worktree: kiểm tra plans/reports/verdict.md
+
+# 3. Đối chiếu header x-intec-image-digest ở bước 1 với preview.image_digest ở bước 2,
+#    cùng lifecycleState và bằng chứng từng AC trong verdictSummary.
+```
 
 Ai giao việc định kỳ: `intec web` (kể cả khi chạy nền hoặc qua service) tự spawn một tiến trình con
 `intec todo run` mỗi 90 giây, bỏ qua lượt nếu lượt trước chưa xong, và ghi output vào `web.log`.
