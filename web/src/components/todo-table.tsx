@@ -169,7 +169,25 @@ export function TodoTable({
                       />
                     </td>
                   ) : null}
-                  <td className="px-3 py-2.5 font-mono text-xs text-ink-faint num">#{todo.id}</td>
+                  <td className="px-3 py-2.5 font-mono text-xs text-ink-faint num">
+                    <button
+                      type="button"
+                      title="Bấm để chép id"
+                      aria-label={`Chép id todo #${todo.id}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        copyText(String(todo.id))
+                          .then(() => toast.push(`Đã chép id #${todo.id}`, 'info'))
+                          .catch((e: unknown) =>
+                            toast.push(e instanceof Error ? e.message : 'Không chép được', 'error'),
+                          );
+                      }}
+                      onKeyDown={(event) => event.stopPropagation()}
+                      className="cursor-copy rounded px-0.5 hover:bg-panel-2 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
+                    >
+                      #{todo.id}
+                    </button>
+                  </td>
                   <td className="truncate px-3 py-2.5 text-xs text-ink-dim" title={todo.projects.join(', ')}>
                     {todo.projects.join(', ')}
                   </td>
