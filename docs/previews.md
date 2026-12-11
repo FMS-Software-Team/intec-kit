@@ -323,6 +323,13 @@ To offboard a project:
 3. Rotate the shared basic auth credential (`intec preview rotate-auth`).
 4. Keep shared test database data intact unless a human explicitly confirms dropping it.
 
+### Pilot Probe & Measurements (IK-26)
+
+Two commands back the real-host pilot (runbook: [pilots/ik-26-tms-web.md](pilots/ik-26-tms-web.md)):
+
+- `intec preview probe <project> [--todo <id>] [--image mongo:7] [--json]` runs `mongosh` in a throwaway container on `backendNetwork`, or inside the network namespace of todo `<id>`'s running preview container (`--network container:<name>`). It reads the URI named by `sharedDb.mongo.readOnlyUriEnv` from `envFile` and passes it through the container environment, never argv. It connects, lists the user's roles, tries one `insertOne` into `__intec_ro_probe` (deleted again if it succeeds) and TCP-checks every Mongo host plus `backendHost`. Verdict `pass` needs the insert to be refused and no built-in write role; `fail` (insert succeeded or a write role is held) and `error` exit 1. The redacted result is saved to `~/.config/intec/preview-probes/<project>.json` (`0600`).
+- `intec preview pilot-report <project> [--out <file>] [--json]` reads `preview-builds.jsonl`, the project's preview images, Docker disk, `intec-preview.slice` `memory.current`/`memory.peak`, the saved probe and the queue. It prints build p50/p90/max, image size, disk and slice RAM, recommends `previewTimeoutMin` (`max(p90×1.5, max×1.2)` rounded up to 5 min), `capacity.disk_floor_gb` (`max(25, image×3)`) and `capacity.max_running_previews` (`floor((sliceMax − build.memoryGb − 0.5) / run.memoryGb)`), and ticks the IK-26 DoD.
+
 ---
 
 ## 11. Backward Compatibility

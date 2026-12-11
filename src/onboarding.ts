@@ -484,8 +484,8 @@ export function planPreviewOnboarding(repoDir: string, options: PreviewPlanOptio
     commands: [
       { step: 'Cài systemd slice (cần root — không tự sudo)', command: 'sudo tee /etc/systemd/system/intec-preview.slice && sudo systemctl daemon-reload && sudo systemctl start intec-preview.slice', dryRun: '# in unit file bên dưới; giữ trần RAM 10G' },
       { step: 'Tạo envFile & testAccountFile quyền 0600', command: `install -m 0600 /dev/null ${defaultEnvPath} && install -m 0600 /dev/null ${defaultAccountPath}`, dryRun: `# lưu ở ~/.config/intec/, tuyệt đối không commit` },
-      { step: 'Kiểm tra read-only DB probe từ container', command: 'docker run --rm --env-file ... node -e "insertOne -> expect EACCES/Unauthorized"', dryRun: '# xác nhận user Mongo chỉ đọc' },
-      { step: 'Đo build đầu tiên & hiệu chỉnh previewTimeoutMin', command: 'intec todo run', dryRun: '# set previewTimeoutMin = ceil(buildMinutes * 1.5)' },
+      { step: 'Kiểm tra read-only DB probe từ container', command: 'intec preview probe <project> [--todo <id>]', dryRun: '# insert phải bị từ chối (Unauthorized); ghi được => đỏ, dừng' },
+      { step: 'Đo build đầu tiên & hiệu chỉnh previewTimeoutMin', command: 'intec preview pilot-report <project>', dryRun: '# đề xuất previewTimeoutMin, disk_floor_gb, max_running_previews từ số đo thật' },
       { step: 'Thêm khối preview: vào ~/.config/intec/projects.yaml', command: 'intec preview plan <repo> --apply', dryRun: '# chỉ ghi sau khi xác nhận' },
     ],
     testDb: {
