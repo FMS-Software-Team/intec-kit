@@ -48,6 +48,8 @@ commands:
   todo stack reap       dry run: print the stacks the reaper would remove (--apply, --preview, --qa)
   preview plan <repo>   inspect a repo and plan preview onboarding (--apply, --json)
   preview rotate-auth   rotate 0600 preview basic auth password and reload proxy
+  preview probe <proj>  real read-only Mongo probe from the preview network (--todo <id>, --json)
+  preview pilot-report <proj>  IK-26 measurements + threshold advice (--out <file>, --json)
   todo notify-test      check the notify setup without sending: --thread <id> runs
                         openmausbot send --dry-run and prints the CLI and send id
   todo retry|cancel|approve|unblock <id>   move one todo to another state

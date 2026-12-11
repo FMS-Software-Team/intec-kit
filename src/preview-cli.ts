@@ -8,13 +8,16 @@ import { parsePreviewConfig } from './preview-config.js';
 import { loadTodosTolerant } from './preview-lifecycle.js';
 import { removeProxyRoute, rotateProxyBasicAuth } from './preview-proxy.js';
 import { removePreviewWorkerPid, type PreviewWorkerPhase } from './preview-runner.js';
+import {
+  buildPilotReport, renderPilotReport, runMongoReadOnlyProbe, type PilotTodo,
+} from './preview-pilot.js';
 import { serializeTodoDetail } from './preview-view.js';
 import { runPreviewStep, testTodo } from './preview.js';
 import { loadRegistry, saveRegistry, type ProjectRegistry } from './projects.js';
 import { renderTable } from './table.js';
 import { acquireLock, loadTodos, saveTodos, setQueuePaused, setTodoPriority } from './todos.js';
 import {
-  PREVIEW_LABEL, QA_LABEL, applyReap, capacityOf, diskGate, execDocker, listStackContainers,
+  PREVIEW_LABEL, QA_LABEL, applyReap, capacityOf, diskGate, execDocker, listStackContainers, maxRunningPreviewsOf,
   planReap, previewContainers, previewRoundOf, previewTodoId, qaContainers, reapLine,
   suspectedOrphanStacks, unlabeledStackContainers, type StackContainer,
 } from './verify.js';
@@ -118,7 +121,48 @@ export function previewCommand(home: string, flags: Record<string, string | bool
     return;
   }
 
-  throw new Error('usage: intec preview <plan <repo> [--tenant <p>] [--mongo-ro-env <VAR>] [--apply] [--json] | rotate-auth [--json]>');
+  if (sub === 'probe' || sub === 'pilot-report') {
+    if (!target) throw new Error(`usage: intec preview ${sub} <project>`);
+    const reg = loadRegistry(home);
+    const config = reg?.sessions.find((s) => s.name === target)?.preview;
+    if (!config) throw new Error(`project "${target}" chưa có khối preview: trong projects.yaml (chạy intec preview plan <repo> --apply)`);
+
+    if (sub === 'probe') {
+      const rawTodo = flexFlag(flags, 'todo');
+      const res = runMongoReadOnlyProbe({
+        home, project: target, config,
+        todoId: rawTodo ? parseTodoId(rawTodo, 'usage: intec preview probe <project> [--todo <id>]') : undefined,
+        image: flexFlag(flags, 'image') ?? undefined,
+      });
+      if (flags.json === true) console.log(JSON.stringify(res, null, 2));
+      else {
+        console.log(`probe Mongo read-only (${res.network}): ${res.verdict}`);
+        console.log(res.detail);
+        for (const r of res.reach) console.log(`  ${r.ok ? 'ok ' : 'ERR'} ${r.target}${r.error ? ` (${r.error})` : ''}`);
+      }
+      if (res.verdict !== 'pass') process.exitCode = 1;
+      return;
+    }
+
+    const capacity = capacityOf(reg ?? {});
+    const queue = loadTodosTolerant(home);
+    const report = buildPilotReport({
+      home, project: target, config, floorGb: capacity.disk_floor_gb,
+      maxRunningPreviews: maxRunningPreviewsOf(capacity), todos: queue.items as unknown as PilotTodo[],
+    });
+    const out = flags.json === true ? JSON.stringify(report, null, 2) : renderPilotReport(report);
+    const file = flexFlag(flags, 'out');
+    if (file) {
+      fs.writeFileSync(file, `${out}\n`, 'utf-8');
+      console.log(`đã ghi báo cáo vào ${file}`);
+    } else {
+      console.log(out);
+    }
+    return;
+  }
+
+  throw new Error('usage: intec preview <plan <repo> [--tenant <p>] [--mongo-ro-env <VAR>] [--apply] [--json] | rotate-auth [--json]'
+    + ' | probe <project> [--todo <id>] [--image <img>] [--json] | pilot-report <project> [--out <file>] [--json]>');
 }
 
 export function todoShowJson(home: string, arg: string | undefined): void {

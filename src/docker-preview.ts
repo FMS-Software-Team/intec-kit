@@ -50,7 +50,7 @@ export interface DockerPreviewRunner {
   exec(
     cmd: string,
     args: string[],
-    opts?: { cwd?: string; timeoutMs?: number; input?: string },
+    opts?: { cwd?: string; timeoutMs?: number; input?: string; env?: Record<string, string> },
   ): DockerExecResult;
   spawnBuild?(
     cmd: string,
@@ -68,6 +68,7 @@ export const realDockerPreviewRunner: DockerPreviewRunner = {
       const stdout = execFileSync(cmd, args, {
         cwd: opts.cwd,
         input: opts.input,
+        env: opts.env ? { ...process.env, ...opts.env } : undefined,
         encoding: 'utf-8',
         timeout: opts.timeoutMs ?? 60_000,
         maxBuffer: 32 * 1024 * 1024,
