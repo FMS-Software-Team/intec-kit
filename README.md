@@ -888,3 +888,9 @@ Không dùng được registry thì cài từ tarball của release: `gh release
   }
 }
 ```
+
+## MCP server
+
+`intec mcp` chạy MCP server qua stdio để agent điều khiển hàng đợi todo. Tools: `project_list`, `todo_list`, `todo_show`, `todo_ask`, `todo_add`, `todo_reply`, `todo_send`, `todo_cancel`. Mỗi tool gọi lại CLI `intec ... --json`, nên kết quả trùng lệnh tay.
+
+Đăng ký (ví dụ Claude Code): `claude mcp add intec -- intec mcp`. CLI không tự sửa cấu hình MCP của agent.

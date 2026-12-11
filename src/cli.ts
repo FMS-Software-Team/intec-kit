@@ -56,6 +56,7 @@ commands:
   todo wait <id[,id]>   block until todos finish (exit 0 done, 2 failed/cancelled/blocked, 3 timeout)
   todo timer show       print the dispatch schedule: seconds between passes and the run window
   todo timer set        [--interval <30-900>] [--window <HH:MM-HH:MM>|off]; off/blank = 24/7
+  mcp                   MCP server (stdio) cho agent: project/todo list, show, ask, add, reply, send, cancel
   web                   dashboard for projects, todos and running pi tasks
   web start|stop|status|restart|logs   run it in the background and control that process
   web passwd            set/change the dashboard password (TTY or --password-stdin)
@@ -121,6 +122,10 @@ async function main(): Promise<void> {
   if (cmd === 'todo') {
     await commands.todo(home, flags, positional);
     return;
+  }
+  if (cmd === 'mcp') {
+    const { serveMcp, spawnCli } = await import('./mcp.js');
+    return serveMcp(spawnCli(typeof flags.home === 'string' ? flags.home : undefined));
   }
   if (cmd === 'preview') return commands.preview(home, flags, positional);
   // The dashboard is per-machine like `project`/`todo`; it only needs its built frontend.
