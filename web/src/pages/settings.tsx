@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle, CheckCircle2, Download, Loader2, Minus, Plus, RefreshCw, RotateCcw, Save, ShieldCheck,
 } from 'lucide-react';
-import { api, ApiError } from '../lib/api';
+import { api, ApiError, createMcpToken, fetchMcpTokens, revokeMcpToken, type McpTokenInfo } from '../lib/api';
 import { usePwaInstall } from '../lib/pwa';
 import type { ModelCache, Snapshot } from '../lib/types';
 import { relative } from '../lib/format';
@@ -611,8 +611,102 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
         </div>
       </section>
 
+      <McpSection />
+
       <InstallSection />
     </div>
+  );
+}
+
+/** Token cho MCP qua HTTP: tạo ở đây, giá trị chỉ hiện một lần. */
+function McpSection() {
+  const toast = useToast();
+  const [tokens, setTokens] = useState<McpTokenInfo[]>([]);
+  const [label, setLabel] = useState('');
+  const [fresh, setFresh] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const endpoint = `${window.location.origin}/mcp`;
+
+  const reload = useCallback(() => {
+    fetchMcpTokens().then((r) => setTokens(r.tokens)).catch((e: unknown) => {
+      toast.push(e instanceof Error ? e.message : String(e), 'error');
+    });
+  }, [toast]);
+  useEffect(reload, [reload]);
+
+  async function create() {
+    setBusy(true);
+    try {
+      const r = await createMcpToken(label);
+      setFresh(r.token);
+      setLabel('');
+      reload();
+    } catch (e) {
+      toast.push(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revoke(id: string) {
+    try {
+      await revokeMcpToken(id);
+      reload();
+    } catch (e) {
+      toast.push(e instanceof Error ? e.message : String(e), 'error');
+    }
+  }
+
+  const command = `claude mcp add --transport http intec ${endpoint} --header "Authorization: Bearer ${fresh ?? '<token>'}"`;
+  return (
+    <section className="space-y-4">
+      <SectionHead title="MCP" />
+      <div className="space-y-3 rounded-lg border border-line bg-panel p-4">
+        <p className="text-xs text-ink-dim">
+          Cho agent điều khiển hàng đợi todo qua MCP. Endpoint:{' '}
+          <code className="font-mono text-ink">{endpoint}</code> (gửi kèm{' '}
+          <code className="font-mono text-ink">Authorization: Bearer &lt;token&gt;</code>). Agent chạy cùng máy có thể
+          dùng <code className="font-mono text-ink">intec mcp</code> (stdio) mà không cần token.
+        </p>
+        <div className="flex gap-2">
+          <Input
+            value={label}
+            placeholder="Nhãn token, ví dụ: laptop-claude"
+            maxLength={60}
+            onChange={(e) => setLabel(e.target.value)}
+          />
+          <Button variant="primary" size="md" disabled={busy || label.trim() === ''} onClick={() => void create()}>
+            {busy ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />} Tạo token
+          </Button>
+        </div>
+        {fresh ? (
+          <div className="space-y-2 rounded-md border border-line p-3">
+            <p className="text-xs font-medium text-attention">Lưu token ngay, sẽ không hiện lại:</p>
+            <code className="block break-all font-mono text-xs text-ink">{fresh}</code>
+            <code className="block break-all font-mono text-xs text-ink-dim">{command}</code>
+            <Button size="md" onClick={() => setFresh(null)}>Đã lưu</Button>
+          </div>
+        ) : null}
+        {tokens.length === 0 ? (
+          <p className="text-xs text-ink-faint">Chưa có token nào.</p>
+        ) : (
+          <ul className="divide-y divide-line text-xs">
+            {tokens.map((t) => (
+              <li key={t.id} className="flex items-center justify-between gap-2 py-2">
+                <span>
+                  <span className="font-medium text-ink">{t.label}</span>{' '}
+                  <span className="font-mono text-ink-faint">{t.id}</span>
+                  <span className="block text-ink-faint">
+                    Tạo {relative(t.createdAt)} · dùng gần nhất {t.lastUsedAt ? relative(t.lastUsedAt) : 'chưa'}
+                  </span>
+                </span>
+                <Button variant="danger" size="sm" onClick={() => void revoke(t.id)}>Thu hồi</Button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </section>
   );
 }
 

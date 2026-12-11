@@ -227,3 +227,22 @@ export function openEvents(
     close,
   };
 }
+
+export interface McpTokenInfo {
+  id: string;
+  label: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export function fetchMcpTokens(): Promise<{ tokens: McpTokenInfo[] }> {
+  return request<{ tokens: McpTokenInfo[] }>('/api/mcp/tokens');
+}
+
+export function createMcpToken(label: string): Promise<{ token: string; info: McpTokenInfo }> {
+  return request('/api/mcp/tokens', { method: 'POST', body: JSON.stringify({ label }) });
+}
+
+export function revokeMcpToken(id: string): Promise<{ revoked: boolean }> {
+  return request('/api/mcp/tokens/revoke', { method: 'POST', body: JSON.stringify({ id }) });
+}

@@ -24,7 +24,9 @@ import {
   renderStateMarkdown,
 } from "./markdown.js";
 import { loadModels, type ModelCache, type ModelRun } from "./models.js";
-import { authorize, hostAllowedFor, hostAllowedIn, isLoopbackAddress, isProxyForwarded } from "./origin.js";
+import { authorize, hostAllowedFor, hostAllowedIn, isLoopbackAddress, isProxyForwarded, originAllowedIn } from "./origin.js";
+import { bearerOf, createToken, listTokens, revokeToken, verifyToken } from "../mcp-tokens.js";
+import { handleMessage, spawnCli, type Rpc } from "../mcp.js";
 import { addProjectFromOrca, addProjectFromPath, removeProject, type GitRun } from "./projects-api.js";
 import { clearRun } from "./runs.js";
 import { runTodoSend, type TodoSendSettings } from "./runner.js";
@@ -352,6 +354,17 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
         sendApiError(res, 400, "BAD_REQUEST", e instanceof Error ? e.message : String(e));
       }
     },
+    "/api/mcp/tokens": async ({ res, body }) => {
+      try {
+        const { token, info } = createToken(ctx.home, String(body.label ?? ""));
+        sendJson(res, 200, { ok: true, token, info });
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+    "/api/mcp/tokens/revoke": async ({ res, body }) => {
+      sendJson(res, 200, { ok: true, revoked: revokeToken(ctx.home, String(body.id ?? "")) });
+    },
     "/api/models/refresh": async ({ res }) => {
       try {
         const cache = loadModels({ home: ctx.home, command: ctx.piCommand, run: ctx.modelRun, refresh: true });
@@ -361,6 +374,51 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
       }
     },
   };
+
+  const mcpRun = spawnCli(ctx.home);
+
+  /** MCP qua HTTP: Bearer token thay cho cookie phiên; vẫn kiểm Host/Origin chống DNS rebinding. */
+  async function handleMcpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const reject = (status: number, error: string): void => sendJson(res, status, { ok: false, error });
+    if ((req.method ?? "GET") !== "POST") {
+      res.setHeader("allow", "POST");
+      reject(405, "chỉ nhận POST (JSON-RPC)");
+      return;
+    }
+    if (!hostAllowedFor(ctx.localAllowed(), ctx.publicAllowed, req.headers.host)) {
+      reject(403, `host "${req.headers.host ?? ""}" không phải địa chỉ intec web bind`);
+      return;
+    }
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    if (origin !== undefined && !originAllowedIn(ctx.localAllowed(), origin, ctx.publicAllowed)) {
+      reject(403, `origin "${origin}" không phải dashboard này`);
+      return;
+    }
+    const token = bearerOf(typeof req.headers.authorization === "string" ? req.headers.authorization : undefined);
+    if (!token || !verifyToken(ctx.home, token)) {
+      res.setHeader("www-authenticate", 'Bearer realm="intec-mcp"');
+      reject(401, "thiếu hoặc sai token: tạo ở intec web > Cài đặt > MCP, hoặc `intec mcp token create`");
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await readText(req));
+    } catch {
+      sendJson(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "JSON không hợp lệ" } });
+      return;
+    }
+    const replies: Record<string, unknown>[] = [];
+    for (const msg of Array.isArray(parsed) ? parsed : [parsed]) {
+      if (typeof msg !== "object" || msg === null) continue;
+      const out = await handleMessage(mcpRun, msg as Rpc);
+      if (out) replies.push(out);
+    }
+    if (replies.length === 0) {
+      res.writeHead(202, { "cache-control": "no-store" }).end();
+      return;
+    }
+    sendJson(res, 200, Array.isArray(parsed) ? replies : replies[0]);
+  }
 
   return async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const method = req.method ?? "GET";
@@ -408,6 +466,11 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
       return;
     }
 
+    if (url.pathname === "/mcp") {
+      await handleMcpRequest(req, res);
+      return;
+    }
+
     const config = loadAuth(ctx.home);
     const auth = authorize({
       method,
@@ -433,6 +496,11 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
         return;
       }
       res.writeHead(auth.status, { "content-type": "text/plain; charset=utf-8" }).end(auth.reason);
+      return;
+    }
+
+    if ((req.method ?? "GET") === "GET" && url.pathname === "/api/mcp/tokens") {
+      sendJson(res, 200, { ok: true, tokens: listTokens(ctx.home) });
       return;
     }
 

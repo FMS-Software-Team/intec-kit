@@ -3,7 +3,7 @@
  * todo của intec. Mỗi tool chạy lại chính CLI `intec` với `--json`, nên hành vi luôn trùng với
  * lệnh tay và không có đường ghi dữ liệu thứ hai.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -11,7 +11,7 @@ export const PROTOCOL_VERSION = '2025-06-18';
 
 export interface CliResult { status: number; stdout: string; stderr: string }
 /** Chạy `intec <args>`, đưa `stdin` vào nếu có. Tách ra để test không cần spawn thật. */
-export type CliRunner = (args: string[], stdin?: string) => CliResult;
+export type CliRunner = (args: string[], stdin?: string) => CliResult | Promise<CliResult>;
 
 interface ToolDef {
   name: string;
@@ -138,25 +138,32 @@ export const TOOLS: ToolDef[] = [
 
 export function spawnCli(home?: string): CliRunner {
   const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
-  return (args, stdin) => {
+  return (args, stdin) => new Promise((resolve) => {
     const full = home ? [...args, '--home', home] : args;
-    const r = spawnSync(process.execPath, [cli, ...full], { input: stdin, encoding: 'utf-8', maxBuffer: 32 * 1024 * 1024 });
-    return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
-  };
+    const child = spawn(process.execPath, [cli, ...full], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d: Buffer) => { stdout += d.toString('utf-8'); });
+    child.stderr.on('data', (d: Buffer) => { stderr += d.toString('utf-8'); });
+    child.on('error', (e) => resolve({ status: 1, stdout, stderr: `${stderr}${e.message}` }));
+    child.on('close', (code) => resolve({ status: code ?? 1, stdout, stderr }));
+    child.stdin.on('error', () => {});
+    child.stdin.end(stdin ?? '');
+  });
 }
 
-interface Rpc { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> }
+export interface Rpc { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> }
 
 function toolResult(text: string, isError: boolean) {
   return { content: [{ type: 'text', text }], isError };
 }
 
-export function callTool(run: CliRunner, name: unknown, input: unknown) {
+export async function callTool(run: CliRunner, name: unknown, input: unknown) {
   const tool = TOOLS.find((t) => t.name === name);
   if (!tool) return toolResult(`tool không tồn tại: ${String(name)}`, true);
   try {
     const { args, stdin } = tool.build((input ?? {}) as Record<string, unknown>);
-    const r = run(args, stdin);
+    const r = await run(args, stdin);
     const out = r.stdout.trim() || r.stderr.trim() || '(không có output)';
     return toolResult(r.status === 0 ? out : `${out}\n(exit ${r.status})`, r.status !== 0);
   } catch (e) {
@@ -165,7 +172,7 @@ export function callTool(run: CliRunner, name: unknown, input: unknown) {
 }
 
 /** Xử lý một message; trả undefined cho notification (không có id). */
-export function handleMessage(run: CliRunner, msg: Rpc): Record<string, unknown> | undefined {
+export async function handleMessage(run: CliRunner, msg: Rpc): Promise<Record<string, unknown> | undefined> {
   const reply = (result: unknown) => ({ jsonrpc: '2.0', id: msg.id, result });
   if (msg.id === undefined || msg.id === null) return undefined;
   switch (msg.method) {
@@ -187,7 +194,7 @@ export function handleMessage(run: CliRunner, msg: Rpc): Record<string, unknown>
           annotations: { readOnlyHint: t.readOnly },
         })),
       });
-    case 'tools/call': return reply(callTool(run, msg.params?.name, msg.params?.arguments));
+    case 'tools/call': return reply(await callTool(run, msg.params?.name, msg.params?.arguments));
     default:
       return { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `method không hỗ trợ: ${String(msg.method)}` } };
   }
@@ -195,15 +202,19 @@ export function handleMessage(run: CliRunner, msg: Rpc): Record<string, unknown>
 
 export function serveMcp(run: CliRunner, input = process.stdin, output = process.stdout): Promise<void> {
   const rl = readline.createInterface({ input });
+  let pending = Promise.resolve();
   rl.on('line', (line) => {
     if (!line.trim()) return;
-    let out: Record<string, unknown> | undefined;
-    try {
-      out = handleMessage(run, JSON.parse(line) as Rpc);
-    } catch {
-      out = { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'JSON không hợp lệ' } };
-    }
-    if (out) output.write(`${JSON.stringify(out)}\n`);
+    // Tuần tự để thứ tự trả lời khớp thứ tự gửi.
+    pending = pending.then(async () => {
+      let out: Record<string, unknown> | undefined;
+      try {
+        out = await handleMessage(run, JSON.parse(line) as Rpc);
+      } catch {
+        out = { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'JSON không hợp lệ' } };
+      }
+      if (out) output.write(`${JSON.stringify(out)}\n`);
+    });
   });
-  return new Promise((resolve) => rl.on('close', resolve));
+  return new Promise((resolve) => rl.on('close', () => { void pending.then(resolve); }));
 }

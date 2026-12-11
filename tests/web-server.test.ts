@@ -15,6 +15,7 @@ import { SseClient } from '../src/dashboard/sse.js';
 import {
   assertPublicHosts, canonicalPublicAuthority, normalizePublicHosts, publicHostAllowedIn,
 } from '../src/dashboard/authority.js';
+import { createToken } from '../src/mcp-tokens.js';
 import { SESSION_COOKIE, issueSession, setPassword } from '../src/dashboard/auth.js';
 import { CONTROL_HEADER, CONTROL_SHUTDOWN_PATH, readWebState } from '../src/dashboard/daemon.js';
 import { sameControlKey } from '../src/dashboard/server.js';
@@ -1917,5 +1918,43 @@ describe('capacity api', () => {
     const data = JSON.parse(frame.slice(frame.indexOf('data: ') + 6).split('\n')[0]);
     expect(data.schemaVersion).toBe('1');
     expect(data.agents[0].todoId).toBe(1);
+  });
+});
+
+describe('mcp over http', () => {
+  const rpc = (method: string, id: number | null = 1) => JSON.stringify({ jsonrpc: '2.0', ...(id === null ? {} : { id }), method });
+  const post = (handle: WebServerHandle, headers: Record<string, string>, body: string) =>
+    fetch(`http://127.0.0.1:${handle.port}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body });
+
+  it('đòi Bearer token: không token, token sai và cookie phiên đều bị từ chối', async () => {
+    const handle = await start();
+    expect((await post(handle, {}, rpc('tools/list'))).status).toBe(401);
+    expect((await post(handle, { authorization: 'Bearer intec_mcp_wrong' }, rpc('tools/list'))).status).toBe(401);
+    const cookie = `${SESSION_COOKIE}=${issueSession(JSON.parse(fs.readFileSync(path.join(home, '.config', 'intec', 'web.json'), 'utf-8')).secret)}`;
+    expect((await post(handle, { cookie }, rpc('tools/list'))).status).toBe(401);
+    expect((await fetch(`http://127.0.0.1:${handle.port}/mcp`)).status).toBe(405);
+  });
+
+  it('token đúng gọi được initialize và tools/list; notification trả 202; origin lạ bị chặn', async () => {
+    const handle = await start();
+    const { token } = createToken(home, 'test');
+    const auth = { authorization: `Bearer ${token}` };
+    const list = await post(handle, auth, rpc('tools/list'));
+    expect(list.status).toBe(200);
+    const body = (await list.json()) as { result: { tools: { name: string }[] } };
+    expect(body.result.tools.map((t) => t.name)).toContain('todo_add');
+    expect((await post(handle, auth, rpc('notifications/initialized', null))).status).toBe(202);
+    expect((await post(handle, { ...auth, origin: 'http://evil.example' }, rpc('tools/list'))).status).toBe(403);
+  });
+
+  it('API quản lý token cần cookie phiên, và không bao giờ trả lại hash', async () => {
+    const handle = await start();
+    expect((await fetch(`http://127.0.0.1:${handle.port}/api/mcp/tokens`)).status).toBe(401);
+    const created = await (await get(handle, '/api/mcp/tokens', { method: 'POST', body: JSON.stringify({ label: 'ui' }) })).json() as { token: string; info: { id: string } };
+    expect(created.token.startsWith('intec_mcp_')).toBe(true);
+    const listed = await (await get(handle, '/api/mcp/tokens')).text();
+    expect(listed).toContain('"ui"');
+    expect(listed).not.toContain(created.token);
+    expect(listed).not.toContain('hash');
   });
 });
