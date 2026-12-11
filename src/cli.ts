@@ -56,6 +56,9 @@ commands:
   todo wait <id[,id]>   block until todos finish (exit 0 done, 2 failed/cancelled/blocked, 3 timeout)
   todo timer show       print the dispatch schedule: seconds between passes and the run window
   todo timer set        [--interval <30-900>] [--window <HH:MM-HH:MM>|off]; off/blank = 24/7
+  mcp                   MCP server (stdio) cho agent: project/todo list, show, ask, add, reply, send, cancel
+  mcp token create      tạo token cho MCP qua HTTP (POST /mcp của intec web): --label <tên>
+  mcp token list|revoke <id>   xem hoặc thu hồi token (web cũng có mục Cài đặt > MCP)
   web                   dashboard for projects, todos and running pi tasks
   web start|stop|status|restart|logs   run it in the background and control that process
   web passwd            set/change the dashboard password (TTY or --password-stdin)
@@ -86,6 +89,7 @@ options:
   --attempt <n>         todo review: claim the attempt a detached child was spawned for
   --review-timeout <giây>  todo review: ceiling of one review turn in seconds (60-7200, default 1800
                         or defaults.review.turnTimeoutSeconds)
+  --label <tên>         mcp token create: nhãn để nhận ra token
   --thread <id>         todo notify-test: chat thread id to dry-run against
   --now                 todo add: xét trước hàng đợi (vẫn tôn trọng maxParallel và capacity)
   --verify              todo add: chạy verify của dự án sau khi worker xong (chỉ ghi chú khi
@@ -121,6 +125,12 @@ async function main(): Promise<void> {
   if (cmd === 'todo') {
     await commands.todo(home, flags, positional);
     return;
+  }
+  if (cmd === 'mcp') {
+    const mcpHome = typeof flags.home === 'string' ? flags.home : undefined;
+    if (positional[0] === 'token') return (await import('./commands/mcp.js')).mcpToken(home, flags, positional.slice(1));
+    const { serveMcp, spawnCli } = await import('./mcp.js');
+    return serveMcp(spawnCli(mcpHome));
   }
   if (cmd === 'preview') return commands.preview(home, flags, positional);
   // The dashboard is per-machine like `project`/`todo`; it only needs its built frontend.
