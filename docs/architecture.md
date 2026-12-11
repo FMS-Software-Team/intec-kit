@@ -14,7 +14,7 @@ flowchart TB
     end
 
     subgraph ControlPlane["intec-kit Control Plane"]
-        CLI["intec CLI (src/cli.ts, src/commands.ts)"]
+        CLI["intec CLI (src/cli.ts, src/commands/)"]
         Web["intec web Server (src/dashboard/server.ts)"]
         Runner["TodoRunner Tick (src/dashboard/runner.ts)"]
         WebUI["React PWA Control Room (web/src/)"]
