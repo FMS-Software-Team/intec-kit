@@ -118,7 +118,7 @@ async function webForeground(home: string, port: number, host: string, publicHos
   if (!loadAuth(home)) {
     throw new Error('intec web cần mật khẩu kể cả trên loopback; chạy `intec web passwd` trước');
   }
-  const webRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), 'web');
+  const webRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
   const release = acquireFileLock(webLockPath(home), {
     stealIfDead: true,
     label: 'intec web',
