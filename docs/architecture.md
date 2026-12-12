@@ -87,7 +87,7 @@ flowchart TB
 ### 2.3 Giao diện Web, Extensions, Skills & Evals
 
 - **Frontend Control Room (`web/src/`):** Thiết kế theo [DESIGN.md](../DESIGN.md). Entry tại [web/src/App.tsx](../web/src/App.tsx) với 4 trang: `overview` (`Cần bạn xử lý`), `todos` (`Todos`), `projects` (`Dự án`), `settings` (`Cài đặt`), kèm `TodoDrawer`, `CommandPalette` (`Ctrl/Cmd+K`), `AddProjectDialog` và `PwaInstallBanner`. Logic lọc/bucket tại [web/src/lib/dashboard.ts](../web/src/lib/dashboard.ts) giữ đồng bộ hành vi với [src/dashboard/ax.ts](../src/dashboard/ax.ts) (được khóa bởi test parity).
-- **Pi Extensions (`extensions/`):** [intec-status](../extensions/intec-status/index.ts), [intec-guard](../extensions/intec-guard/index.ts), [pi-footer-cache-tps.ts](../extensions/pi-footer-cache-tps.ts).
+- **Pi Extensions (`extensions/`):** [intec-status](../extensions/intec-status/index.ts), [intec-guard](../extensions/intec-guard/index.ts), [intec-compact](../extensions/intec-compact/index.ts), [pi-footer-cache-tps.ts](../extensions/pi-footer-cache-tps.ts).
 - **Skills (`skills/`):** Toàn bộ danh mục và target harness khai báo tại [kit.manifest.json](../kit.manifest.json).
 - **Evals (`evals/`):** Live browser/API eval cho dashboard tại [evals/intec-web/live.mjs](../evals/intec-web/live.mjs) và bộ eval cho skill `vt-fastendpoint` tại [evals/vt-fastendpoint/](../evals/vt-fastendpoint/).
 
@@ -132,6 +132,7 @@ Chủ sở hữu định tuyến là [src/dashboard/server.ts](../src/dashboard/
 |---|---|---|
 | **Copy + Hash Lockfile (`.intec-lock.json`) thay vì Symlink** | Một số harness/tool hoặc môi trường Windows/sandbox xử lý symlink kém ổn định; hash nội dung thư mục phát hiện chính xác `local-modified` để không ghi đè chỉnh sửa tay ngoài ý muốn (trừ khi `--force`). | [src/sync.ts](../src/sync.ts), [src/lockfile.ts](../src/lockfile.ts) |
 | **Lưu state bằng YAML/JSON cục bộ + `flock` thay vì SQLite/DB** | Dữ liệu mang tính per-machine, dễ đọc/sửa/backup trực tiếp bằng editor hoặc CLI; lock `O_CREAT|O_EXCL` + ghi atomic đủ đảm bảo an toàn giữa `intec web`, `todo run` và các lệnh CLI. | [src/flock.ts](../src/flock.ts), [src/todos.ts](../src/todos.ts) |
+| **`intec-compact` nén ở trần tuyệt đối 300k tại `agent_settled` thay vì hạ `compaction.reserveTokens` của `pi`** | Ngưỡng tuyệt đối không phụ thuộc cửa sổ model (model 1M vẫn nén ở 300k) và không sửa settings của máy; chỉ nén khi run đã settle vì `ctx.compact()` abort run đang chạy, nên extension không cắt ngang worker tự động. | [extensions/intec-compact/index.ts](../extensions/intec-compact/index.ts) |
 | **`intec-status` ghi file JSON thay vì gọi HTTP về dashboard** | Phiên `pi` vẫn báo trạng thái hoạt động ngay cả khi `intec web` đang tắt/restart, không cần token HTTP bên trong môi trường chạy agent. | [extensions/intec-status/index.ts](../extensions/intec-status/index.ts) |
 | **Spawning `intec todo run` ở tiến trình con thay vì chạy in-process trong `intec web`** | Lệnh gọi `orca-ide` mang tính đồng bộ; tách sang tiến trình con ngăn đứng event loop của HTTP server và SSE. | [src/dashboard/runner.ts](../src/dashboard/runner.ts) |
 | **Chạy review 2 phiên trong tiến trình con detached** | Khởi động lại dịch vụ `intec web` (`web service restart`) không giết ngang các phiên review đang chạy; cơ chế `lastSeenAt` bảo vệ phiên sống không bị đánh dấu `blocked` nhầm. | [src/todos.ts](../src/todos.ts) |
