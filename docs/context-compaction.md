@@ -31,7 +31,9 @@ Cửa sổ ≤ `FLOOR` không còn chỗ cho lượt trả lời, nên ngưỡng
 
 ## 3. Khi nào extension nén
 
-Chỉ ở ranh giới run đã settle (`agent_settled`) và chỉ khi `ctx.isIdle()` đúng. Lý do: `ctx.compact()` trong API extension gọi `abort()` trước khi nén, nên nén giữa các turn của một run tự động sẽ **kết thúc run đó** — worker dừng giữa việc. Vì vậy extension không chen vào giữa run; trong một run dài không nghỉ, `pi` vẫn tự nén theo ngưỡng `contextWindow - reserveTokens` của nó.
+Chỉ ở ranh giới run đã settle (`agent_settled`), khi `pi` đã đặt `_isAgentRunActive = false` và `ctx.isIdle()` đúng. Lý do: `ctx.compact()` trong API extension gọi `abort()` trước khi nén. Trong một run đang chạy, `abort()` đặt cờ huỷ run và vòng lặp `_startRun` dừng ngay — nén giữa các turn sẽ **kết thúc run đó**, worker dừng giữa việc.
+
+**Giới hạn cần biết:** một run tự động không bao giờ settle (ví dụ worker chạy liên tục hàng chục turn) thì extension **không** nén sớm được. Trong trường hợp đó `pi` tự nén ở `contextWindow - reserveTokens`; muốn nén sớm cho loại phiên này, hạ `reserveTokens` theo hướng dẫn ở §5.
 
 Ngay trước và sau mỗi lần nén, extension in đúng một dòng (TUI notification, hoặc `stderr` khi chạy worker không có UI):
 
@@ -47,10 +49,10 @@ Không có thông báo lặp cho cùng một ngưỡng đã vượt, và không 
 Sau một lần nén, extension ghi một entry `custom` vào session với `customType: "intec-compact-state"`:
 
 ```json
-{ "type": "custom", "customType": "intec-compact-state", "data": { "tokensAfter": 58000, "outcome": "compacted", "at": "..." } }
+{ "type": "custom", "customType": "intec-compact-state", "data": { "baselineTokens": 58000, "outcome": "compacted", "at": "..." } }
 ```
 
-Lần nén kế tiếp chỉ được phép khi context đã **tăng thêm ít nhất `FLOOR` (32k) token** so với kích thước sau lần nén trước. Marker nằm trong session nên sống qua reload; module không giữ state quyết định trong biến toàn cục.
+`baselineTokens` là **kích thước sau khi nén** (`CompactionResult.estimatedTokensAfter`). Nếu `pi` không trả về con số đó, extension ghi kích thước **trước khi nén** — bảo thủ hơn, nhưng không bao giờ để hai lần nén chạy sát nhau. Lần nén kế tiếp chỉ được phép khi context đã **tăng thêm ít nhất `FLOOR` (32k) token** so với baseline. Marker nằm trong session nên sống qua reload; module không giữ state quyết định trong biến toàn cục.
 
 Nén thất bại cũng ghi marker (`outcome: "failed"`) với kích thước tại thời điểm lỗi, nên extension không thử lại ngay ở lần settle sau. Nếu chính `pi` đang nén (manual/threshold/overflow) hoặc vừa nén lỗi, extension bỏ qua lượt đó và để `pi` tự phục hồi.
 
@@ -58,8 +60,8 @@ Nén thất bại cũng ghi marker (`outcome: "failed"`) với kích thước t�
 
 | Khoá `pi` | Ảnh hưởng | Ghi chú |
 |---|---|---|
-| `compaction.reserveTokens` | Ngưỡng nén của chính `pi` (`window - reserveTokens`) | Extension **không** đọc và không sửa khoá này; nó chỉ thêm một lần nén sớm hơn |
-| `compaction.modelOverrides.<provider>/<modelId>.reserveTokens` | Ngưỡng nén của `pi` riêng cho từng model | Dùng khi muốn lưới an toàn của `pi` cũng sớm hơn trên model 1M; không thay đổi trần 300k của extension |
+| `compaction.reserveTokens` | Ngưỡng nén của chính `pi` (`window - reserveTokens`), chạy được **giữa run** | Extension **không** đọc và không sửa khoá này; nó chỉ thêm một lần nén sớm hơn ở ranh giới run |
+| `compaction.modelOverrides.<provider>/<modelId>.reserveTokens` | Ngưỡng nén của `pi` riêng cho từng model | **Bắt buộc** với worker chạy dài không settle trên model cửa sổ lớn (xem dưới); không thay đổi trần 300k của extension |
 | `compaction.keepRecentTokens` | Số token gần nhất được giữ lại, không bị tóm tắt | API `ctx.compact({ customInstructions, onComplete, onError })` **không** có tham số này, nên extension không tự đặt được: operator đặt `compaction.keepRecentTokens: 40000` trong `~/.pi/agent/settings.json` (hoặc `.pi/settings.json` của project) nếu muốn giữ nhiều ngữ cảnh gần hơn mặc định 20k |
 
 Ví dụ settings của operator (file do `pi` quản lý — `intec` không bao giờ ghi file này):
@@ -69,13 +71,15 @@ Ví dụ settings của operator (file do `pi` quản lý — `intec` không bao
   "compaction": {
     "keepRecentTokens": 40000,
     "modelOverrides": {
-      "9router/deepseek": { "reserveTokens": 400000 }
+      "9router/deepseek": { "reserveTokens": 700000 }
     }
   }
 }
 ```
 
-Với `reserveTokens` 400.000 trên model 1M, `pi` nén ở 600k; extension vẫn nén sớm hơn ở 300k. Hai ngưỡng độc lập, cái nào tới trước thì nén trước.
+Hai ngưỡng độc lập, cái nào tới trước thì nén trước: extension nén ở 300k khi phiên settle, `pi` nén ở `1000000 - 700000 = 300k` giữa run. `keepRecentTokens: 40000` là phần operator phải tự đặt vì API extension không có tham số này.
+
+**Vì sao `reserveTokens` là bắt buộc cho worker chạy dài:** extension chỉ nén ở ranh giới run (§3), nên một worker chạy liên tục trên model cửa sổ lớn vẫn phình tới ngưỡng của `pi`. Hạ `reserveTokens` cho đúng model đó để chính `pi` nén **ngay trong run** (không abort run) ở mức tương đương trần 300k. Với model cửa sổ nhỏ hơn `CAP + FLOOR` (272k, 200k), `pi` đã nén ở `window - 16384`, sát ngưỡng của extension, nên không cần chỉnh.
 
 ## 6. Đổi `CAP` / `FLOOR`
 
@@ -100,5 +104,5 @@ Giá trị được đọc **lúc dùng**, không cache lúc import, nên đổi
 
 ## 8. Kiểm chứng
 
-- `tests/intec-compact.test.ts` — ngưỡng cho từng cửa sổ, cooldown, opt-out, và đường dây extension qua một `pi` giả (nén ở settle, không nén khi đang bận/đang nén, không thử lại ngay sau lỗi).
+- `tests/intec-compact.test.ts` — ngưỡng cho từng cửa sổ, cooldown, opt-out, và đường dây extension qua một `pi` giả (nén ở settle, không nén khi đang bận/đang nén, không thử lại ngay sau lỗi, tự mở khoá khi một lần nén lạ không báo kết quả).
 - `tests/manifest.test.ts` — khẳng định `kit.manifest.json` khai báo resource `extensions/intec-compact` với `targets: ["pi"]`, tức `intec install` sẽ copy extension này vào `~/.pi/agent/extensions/intec-compact/index.ts`.
