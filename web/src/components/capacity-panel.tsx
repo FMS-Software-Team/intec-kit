@@ -1,5 +1,17 @@
 import { Activity, AlertTriangle, HardDrive, RefreshCw, Server } from 'lucide-react';
 import { formatBytesMb } from '../lib/kanban';
+import {
+  containerCpuSummary,
+  diskBuildCacheSummary,
+  diskFreeSummary,
+  diskRootSummary,
+  sliceHighSummary,
+  sliceMemorySummary,
+  slicePercentSummary,
+  sliceQuotaSummary,
+  sliceStatusTitle,
+  sliceUsedPercent,
+} from '../lib/capacity-text';
 import type { CapacityPayload, CapacityWarnLevel } from '../lib/types';
 import { cn } from '../lib/cn';
 import { Badge } from './ui/badge';
@@ -32,11 +44,8 @@ export function CapacityPanel({ capacity, onRefresh }: CapacityPanelProps) {
   }
 
   const slice = capacity.slice;
-  const sliceCur = slice?.memoryCurrentBytes ?? null;
-  const sliceMax = slice?.memoryMaxBytes ?? null;
-  const slicePct = sliceCur !== null && sliceMax && sliceMax > 0
-    ? Math.min(100, Math.round((sliceCur / sliceMax) * 100))
-    : null;
+  const slicePctValue = sliceUsedPercent(slice);
+  const slicePct = slicePctValue === null ? null : Number.parseInt(slicePctValue, 10);
   const disk = capacity.disk;
   const containers = capacity.containers ?? [];
   const diskDeltas = Object.entries(disk?.perTodoDelta ?? {});
@@ -45,9 +54,9 @@ export function CapacityPanel({ capacity, onRefresh }: CapacityPanelProps) {
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="flex items-center gap-2 text-base font-semibold tracking-tight text-ink">
-            <Activity size={16} className="text-accent" /> Tài nguyên & Capacity
-          </h1>
+          <h2 className="flex items-center gap-2 text-sm font-semibold tracking-tight text-ink">
+            <Activity size={16} className="text-accent" /> Mức sử dụng hiện tại
+          </h2>
           <p className="mt-0.5 text-xs text-ink-dim">
             Theo dõi intec-preview.slice, ổ đĩa Docker, mức tiêu thụ container (cảnh báo tại 75% và 90%) và ngân sách RAM agent.
           </p>
@@ -79,16 +88,19 @@ export function CapacityPanel({ capacity, onRefresh }: CapacityPanelProps) {
             <span className="flex items-center gap-1.5 text-xs font-medium text-ink">
               <Server size={14} className="text-accent" /> {slice?.name ?? 'intec-preview.slice'}
             </span>
-            <Badge tone={slice?.status === 'active' ? warnTone(slice.warnLevel) : 'attention'}>
+            <Badge
+              tone={slice?.status === 'active' ? warnTone(slice.warnLevel) : 'attention'}
+              title={sliceStatusTitle(slice)}
+            >
               {slice?.status === 'active' ? `${slice.warnLevel}` : 'degraded'}
             </Badge>
           </div>
 
           <div className="flex items-baseline justify-between font-mono text-xs text-ink-dim num">
             <span>
-              RAM: {formatBytesMb(sliceCur)} / {formatBytesMb(sliceMax)}
+              RAM: {sliceMemorySummary(slice)}
             </span>
-            <span>{slicePct !== null ? `${slicePct}%` : 'n/a'}</span>
+            <span>{slicePercentSummary(slice)}</span>
           </div>
 
           <div className="h-2 w-full overflow-hidden rounded-full bg-sunken">
@@ -99,8 +111,8 @@ export function CapacityPanel({ capacity, onRefresh }: CapacityPanelProps) {
           </div>
 
           <div className="flex flex-wrap gap-3 font-mono text-xs text-ink-faint num">
-            <span>High: {formatBytesMb(slice?.memoryHighBytes)}</span>
-            <span>CPUQuota: {slice?.cpuQuotaPct ?? 'n/a'}%</span>
+            <span>High: {sliceHighSummary(slice)}</span>
+            <span>CPUQuota: {sliceQuotaSummary(slice)}</span>
             <span>Host RAM trống: {capacity.host.availableMb}/{capacity.host.totalMb} MB</span>
           </div>
         </div>
@@ -124,16 +136,16 @@ export function CapacityPanel({ capacity, onRefresh }: CapacityPanelProps) {
           <div className="grid grid-cols-2 gap-2 font-mono text-xs text-ink-dim num">
             <div>
               <span className="text-ink-faint">Trống:</span>{' '}
-              <span className="text-ink">{disk?.freeGb ?? 'n/a'} GB</span>
+              <span className="text-ink">{diskFreeSummary(disk)}</span>
             </div>
             <div>
               <span className="text-ink-faint">Build cache:</span>{' '}
-              <span className="text-ink">{disk?.buildCacheGb ?? 'n/a'} GB</span>
+              <span className="text-ink">{diskBuildCacheSummary(disk)}</span>
             </div>
           </div>
 
-          <div className="truncate font-mono text-xs text-ink-faint">
-            DockerRootDir: {disk?.dockerRootDir ?? 'n/a'}
+          <div className="truncate font-mono text-xs text-ink-faint" title={disk?.dockerRootDir ?? undefined}>
+            DockerRootDir: {diskRootSummary(disk)}
           </div>
 
           {diskDeltas.length > 0 ? (
@@ -178,7 +190,7 @@ export function CapacityPanel({ capacity, onRefresh }: CapacityPanelProps) {
                       <Badge tone={warnTone(c.warnLevel)}>{c.warnLevel}</Badge>
                     </td>
                     <td className="py-2 pr-3 text-ink-dim">
-                      {c.latest ? `${c.latest.cpuPct}%` : 'n/a'} / {c.max10m ? `${c.max10m.cpuPct}%` : 'n/a'}
+                      {containerCpuSummary(c.latest, c.max10m)}
                     </td>
                     <td className="py-2 pr-3 text-ink-dim">
                       {c.latest
