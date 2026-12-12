@@ -12,7 +12,7 @@ import {
   buildNotificationText, DEFAULT_NOTIFY_PROMPT, NOTIFY_PROMPT_MAX_CHARS,
   findAgent, isEligible, isWithinWindow, listAgents, loadTodos, MISSING_MODEL_ERROR, notificationSendId,
   parseWorktreeCreate, pendingNotifications, resolveNotifyPrompt, resolveTimer, SEND_ID_PATTERN, todosPath, closeTodo,
-  parseWorktreeRemoval, removeWorktree,
+  parseWorktreeRemoval, removeWorktree, isDirtyWorktreeRefusal,
   reconcileQueue, reconcileReviewChildren, retryLaunchId, retryTodo, reviewsToStart, reviewLockPath,
   runQueue, saveTodos, unblockTodo, resolveNotifyMaxAttempts,
   resolveRunner, resolveReviewer, maxParallelReviews, reviewLogPath, warnLegacyModelFields,
@@ -591,6 +591,23 @@ describe('close a finished todo', () => {
     ]);
     expect(fs.readFileSync(todosPath(home), 'utf-8')).toBe(before);
     expect(loadTodos(home).items[0].state).toBe('done');
+  });
+
+  it('reads a reworded dirty refusal as local work', () => {
+    expect(isDirtyWorktreeRefusal('fatal: cannot remove: untracked files present')).toBe(true);
+    expect(isDirtyWorktreeRefusal('Worktree has uncommitted changes.')).toBe(true);
+    expect(isDirtyWorktreeRefusal('worktrees containing submodules cannot be moved or removed')).toBe(true);
+    expect(isDirtyWorktreeRefusal('worktree not found')).toBe(false);
+  });
+
+  it('keeps the first closedAt when an already clean todo is closed again', () => {
+    seed([baseItem(1, { state: 'approved', worktreePath: wt('a') })]);
+    const first = closeTodo(home, 1, { run: fakeRemove([]) });
+    expect(first.item.closedAt).toBeTruthy();
+    const second = closeTodo(home, 1, { run: fakeRemove([]) });
+    expect(second.removed).toEqual([]);
+    expect(second.item.state).toBe('approved');
+    expect(second.item.closedAt).toBe(first.item.closedAt);
   });
 
   it('loads an old queue that has neither closedAt nor closed', () => {

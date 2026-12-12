@@ -116,10 +116,12 @@ export interface WorktreeRemoval {
 /**
  * Text Orca prints when it refuses a removal over local work. It raises a plain Error for this
  * case (no error code), so the message is the only thing that tells it apart from other failures.
+ * Each signal is matched on its own, so a reworded sentence still reads as "local work here".
  */
 const DIRTY_WORKTREE_PATTERNS: readonly RegExp[] = [
-  /uncommitted or untracked changes/i,
-  /working trees containing submodules cannot be moved or removed/i,
+  /uncommitted/i,
+  /untracked/i,
+  /containing submodules cannot be moved or removed/i,
 ];
 
 export function isDirtyWorktreeRefusal(message: string): boolean {

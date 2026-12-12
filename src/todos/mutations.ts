@@ -405,7 +405,8 @@ export function closeTodo(home: string, id: number, opts: CloseTodoOptions = {})
       item.error = null;
       // The close is the newer decision; a request typed before it must not revive the todo.
       item.pendingSend = undefined;
-      item.closedAt = new Date().toISOString();
+      // `closedAt` marks when the worktrees went away; re-closing an already clean todo keeps it.
+      item.closedAt ??= new Date().toISOString();
       item.worktreePath = null;
       item.worktrees = [];
       settleOpenReview(item);
