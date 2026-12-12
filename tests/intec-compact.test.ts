@@ -152,7 +152,7 @@ describe('cooldownPassed', () => {
   });
 
   it('blocks until the context grew by the floor above the post-compaction size', () => {
-    const last: CompactState = { tokensAfter: 290_000, outcome: 'compacted' };
+    const last: CompactState = { baselineTokens: 290_000, outcome: 'compacted' };
     expect(cooldownPassed(300_000, last)).toBe(false);
     expect(cooldownPassed(321_999, last)).toBe(false);
     expect(cooldownPassed(322_000, last)).toBe(true);
@@ -181,7 +181,7 @@ describe('decideCompaction', () => {
   });
 
   it('blocks a second compaction below the cooldown growth', () => {
-    const last: CompactState = { tokensAfter: 290_000, outcome: 'compacted' };
+    const last: CompactState = { baselineTokens: 290_000, outcome: 'compacted' };
     const blocked = decideCompaction({ tokens: 302_000, contextWindow: 1_000_000, last, enabled: true });
     expect(blocked.compact).toBe(false);
     expect(blocked.reason).toBe('cooldown');
@@ -192,7 +192,7 @@ describe('decideCompaction', () => {
   });
 
   it('applies the cooldown to a small window too', () => {
-    const last: CompactState = { tokensAfter: 150_000, outcome: 'compacted' };
+    const last: CompactState = { baselineTokens: 150_000, outcome: 'compacted' };
     expect(decideCompaction({ tokens: 170_000, contextWindow: 200_000, last, enabled: true }).reason).toBe('cooldown');
     expect(decideCompaction({ tokens: 183_000, contextWindow: 200_000, last, enabled: true }).compact).toBe(true);
   });
@@ -223,12 +223,12 @@ describe('state marker', () => {
   it('reads the newest marker and ignores other custom entries', () => {
     const entries = [
       { type: 'custom', customType: 'pi-todo-state', data: { tasks: [] } },
-      { type: 'custom', customType: STATE_ENTRY_TYPE, data: { tokensAfter: 58_000, outcome: 'compacted' } },
+      { type: 'custom', customType: STATE_ENTRY_TYPE, data: { baselineTokens: 58_000, outcome: 'compacted' } },
       { type: 'message', role: 'user' },
-      { type: 'custom', customType: STATE_ENTRY_TYPE, data: { tokensAfter: 61_000, outcome: 'failed' } },
-      { type: 'custom', customType: STATE_ENTRY_TYPE, data: { tokensAfter: 'nope' } },
+      { type: 'custom', customType: STATE_ENTRY_TYPE, data: { baselineTokens: 61_000, outcome: 'failed' } },
+      { type: 'custom', customType: STATE_ENTRY_TYPE, data: { baselineTokens: 'nope' } },
     ];
-    expect(lastCompactState(entries)).toEqual({ tokensAfter: 61_000, outcome: 'failed', at: undefined });
+    expect(lastCompactState(entries)).toEqual({ baselineTokens: 61_000, outcome: 'failed', at: undefined });
     expect(lastCompactState([])).toBeNull();
     expect(lastCompactState([{ type: 'custom', customType: 'other' }])).toBeNull();
   });
@@ -262,7 +262,7 @@ describe('extension wiring', () => {
       {
         type: 'custom',
         customType: STATE_ENTRY_TYPE,
-        data: { tokensAfter: 58_000, outcome: 'compacted', at: expect.any(String) },
+        data: { baselineTokens: 58_000, outcome: 'compacted', at: expect.any(String) },
       },
     ]);
   });
@@ -285,7 +285,7 @@ describe('extension wiring', () => {
     expect(live.calls).toHaveLength(2);
   });
 
-  it('never compacts while the agent is busy or while pi compacts', async () => {
+  it('never compacts while the agent is busy or while pi is compacting', async () => {
     const host = fakePi();
     intecCompact(host.pi);
 
@@ -293,14 +293,38 @@ describe('extension wiring', () => {
     await host.emit('agent_settled', {}, busy.ctx);
     expect(busy.calls).toHaveLength(0);
 
-    const live = fakeCtx({ tokens: 900_000 });
+    const piCompacting = fakeCtx({ tokens: 900_000, idle: false });
+    await host.emit('session_before_compact', {}, piCompacting.ctx);
+    await host.emit('agent_settled', {}, piCompacting.ctx);
+    expect(piCompacting.calls).toHaveLength(0);
+  });
+
+  it('drops a stale compaction gate instead of going silent for the process', async () => {
+    const host = fakePi();
+    intecCompact(host.pi);
+    const live = fakeCtx({ tokens: 400_000 });
+
+    // pi announced a compaction that never reported success or failure.
     await host.emit('session_before_compact', {}, live.ctx);
     await host.emit('agent_settled', {}, live.ctx);
-    expect(live.calls).toHaveLength(0);
-
-    await host.emit('session_compact', {}, live.ctx);
-    await host.emit('agent_settled', {}, live.ctx);
     expect(live.calls).toHaveLength(1);
+  });
+
+  it('keeps the pre-compaction size as the baseline when the result omits the estimate', async () => {
+    const host = fakePi();
+    intecCompact(host.pi);
+    const live = fakeCtx({ tokens: 305_000 });
+
+    await host.emit('agent_settled', {}, live.ctx);
+    expect(lastCompactState(host.entries)).toEqual({
+      baselineTokens: 305_000,
+      outcome: 'compacted',
+      at: expect.any(String),
+    });
+    expect(live.notices).toEqual([
+      'intec-compact: context 305k ≥ cap 300k → compacting…',
+      'intec-compact: compacting done: 305k → ?',
+    ]);
   });
 
   it('leaves recovery to pi after its own compaction failed', async () => {
@@ -331,7 +355,7 @@ describe('extension wiring', () => {
     await host.emit('agent_settled', {}, live.ctx);
     expect(live.notices).toEqual(['intec-compact: context 400k ≥ cap 300k → compacting…']);
     expect(lastCompactState(host.entries)).toEqual({
-      tokensAfter: 400_000,
+      baselineTokens: 400_000,
       outcome: 'failed',
       at: expect.any(String),
     });
