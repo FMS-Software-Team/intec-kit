@@ -134,6 +134,29 @@ export const TOOLS: ToolDef[] = [
     readOnly: false,
     build: (i) => ({ args: ['todo', 'cancel', todoId(i)] }),
   },
+  {
+    name: 'todo_close',
+    description: 'Đóng một todo đã xong (done/approved/cancelled): xoá worktree của nó qua Orca rồi đánh dấu đã đóng. '
+      + 'force=true xoá luôn thay đổi chưa commit trong worktree (mất phần việc đó); '
+      + 'keepBranch=true giữ nhánh local dù Orca chứng minh được nhánh đã merge.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'integer', minimum: 1 },
+        force: { type: 'boolean' },
+        keepBranch: { type: 'boolean' },
+      },
+      required: ['id'],
+    },
+    readOnly: false,
+    build: (i) => ({
+      args: [
+        'todo', 'close', todoId(i), '--json',
+        ...(i.force === true ? ['--force'] : []),
+        ...(i.keepBranch === true ? ['--keep-branch'] : []),
+      ],
+    }),
+  },
 ];
 
 export function spawnCli(home?: string): CliRunner {

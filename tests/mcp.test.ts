@@ -9,6 +9,8 @@ describe('intec mcp', () => {
     expect((init?.result as { protocolVersion: string } | undefined)?.protocolVersion).toBe('2025-03-26');
     const list = await handleMessage(ok(''), { jsonrpc: '2.0', id: 2, method: 'tools/list' });
     expect((list?.result as { tools: unknown[] } | undefined)?.tools).toHaveLength(TOOLS.length);
+    const names = (list?.result as { tools: { name: string }[] } | undefined)?.tools.map((t) => t.name) ?? [];
+    expect(names).toContain('todo_close');
   });
   it('notification không trả lời; method lạ báo lỗi', async () => {
     expect(await handleMessage(ok(''), { jsonrpc: '2.0', method: 'notifications/initialized' })).toBeUndefined();
@@ -23,6 +25,20 @@ describe('intec mcp', () => {
       args: ['todo', 'add', '--brief-file', '-', '--project', 'a,b', '--after', '1,2', '--review'],
       stdin: 'làm X',
     });
+  });
+  it('todo_close maps to the CLI flags and names the worktree removal', async () => {
+    let seen: { args: string[]; stdin?: string } | undefined;
+    const run: CliRunner = (args, stdin) => { seen = { args, stdin }; return { status: 0, stdout: '{"ok":true}', stderr: '' }; };
+    const r = await callTool(run, 'todo_close', { id: 7, force: true, keepBranch: true });
+    expect(r.isError).toBe(false);
+    expect(seen).toEqual({ args: ['todo', 'close', '7', '--json', '--force', '--keep-branch'], stdin: undefined });
+    const plain = await callTool(run, 'todo_close', { id: 8 });
+    expect(plain.isError).toBe(false);
+    expect(seen?.args).toEqual(['todo', 'close', '8', '--json']);
+    const tool = TOOLS.find((t) => t.name === 'todo_close');
+    expect(tool?.description).toMatch(/worktree/i);
+    expect(tool?.description).toMatch(/force/i);
+    expect(tool?.readOnly).toBe(false);
   });
   it('input sai hoặc CLI lỗi trả isError', async () => {
     expect((await callTool(ok(''), 'todo_show', { id: 0 })).isError).toBe(true);
