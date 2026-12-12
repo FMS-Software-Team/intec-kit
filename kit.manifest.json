@@ -167,6 +167,13 @@
       ]
     },
     {
+      "type": "extension",
+      "path": "extensions/intec-compact",
+      "targets": [
+        "pi"
+      ]
+    },
+    {
       "type": "skill",
       "path": "skills/todo-inbox",
       "targets": [

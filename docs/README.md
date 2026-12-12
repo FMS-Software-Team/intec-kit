@@ -18,6 +18,7 @@ Các tài liệu này mô tả đúng những gì đang chạy trên nhánh `dev
 | [Docker Preview (`IK-25a`)](previews.md) | Hướng dẫn cấu hình `preview:`, bảo mật container & Caddy basic auth, AI tester `verdict.md` và vận hành stack | PO, kỹ sư, AI agent |
 | [Kanban, Queue & Capacity (`IK-25b`)](kanban.md) | Ánh xạ 13 trạng thái -> 7 cột Kanban, hàng đợi FIFO & ETA p50, cảnh báo tài nguyên 75%/90% và AX endpoints | PO, kỹ sư, AI agent |
 | [HTTP API Control Room](api.md) | Hợp đồng JSON `schemaVersion: "1"`, mã lỗi có cấu trúc và các route `/api/*` | Kỹ sư, AI agent |
+| [Nén context theo ngưỡng tuyệt đối](context-compaction.md) | Extension `intec-compact`: trần 300k token, cách đổi `CAP`/`FLOOR`, cooldown, quan hệ với `compaction.reserveTokens`/`modelOverrides` và biến tắt `INTEC_COMPACT=off` | Kỹ sư, maintainer, AI agent |
 
 ### Tài liệu gốc nằm ngoài `docs/` (Chủ sở hữu chuyên biệt)
 

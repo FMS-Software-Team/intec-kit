@@ -789,21 +789,26 @@ với thao tác đó bị bỏ qua và được báo rõ. Trang Cài đặt dùn
 hiện "Đã lưu" cùng nút "Hoàn tác" sau khi lưu, và có trường `defaults.notifyThread` (để trống = không
 báo) mà `intec todo add` dùng khi không truyền `--notify-thread`.
 
-## Hai extension pi
+## Ba extension pi
 
 | extension | việc |
 |---|---|
 | `intec-status` | ghi `runs/<todoId>.json` (phase, model thực tế, token, checklist, hoạt động cuối); ngoài worktree của todo thì no-op; không gọi HTTP |
 | `intec-guard` | chặn `write`/`edit`/`patch` trỏ ra ngoài worktree chính + worktree phụ (theo realpath, symlink tính đúng), bắt best-effort các lệnh bash ghi rõ ràng (`>`, `tee`, `cp/mv` đích, `rm` đường dẫn tuyệt đối); đăng ký tool `intec_report({status, summary, doneMeans})` và nhắc tối đa 2 lần ở `agent_before_settle`, sau đó ghi `reportMissing` |
+| `intec-compact` | nén phiên sớm khi context vượt trần tuyệt đối `min(300000, contextWindow - 32000)` tại ranh giới run đã settle, cooldown 32k token sau mỗi lần nén; `INTEC_COMPACT=off` để tắt |
 
-Cả hai nằm trong `kit.manifest.json` với `type: extension`, `targets: ["pi"]`, nên `intec install`
+Cả ba nằm trong `kit.manifest.json` với `type: extension`, `targets: ["pi"]`, nên `intec install`
 copy vào `~/.pi/agent/extensions/<tên>/index.ts`. Kiểm trước khi cài:
 
 ```bash
-intec install --dry-run --agent pi     # thấy dòng extension intec-status / intec-guard
+intec install --dry-run --agent pi     # thấy dòng extension intec-status / intec-guard / intec-compact
 ```
 
-Hai extension này cần `INTEC_HOME` (không bắt buộc) khi bạn muốn chúng đọc/ghi ở home khác.
+`intec-status` và `intec-guard` cần `INTEC_HOME` (không bắt buộc) khi bạn muốn chúng đọc/ghi ở home khác.
+
+`intec-compact` chỉ dùng env `INTEC_COMPACT` (`off` = tắt, mặc định bật) và không đọc/ghi file cấu hình nào.
+Ngưỡng trần, cách đổi `CAP`/`FLOOR`, cooldown và quan hệ với `compaction.reserveTokens`,
+`compaction.modelOverrides`, `compaction.keepRecentTokens` nằm ở [docs/context-compaction.md](docs/context-compaction.md).
 
 ## Gói pi
 
