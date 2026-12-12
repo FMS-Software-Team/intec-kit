@@ -101,3 +101,16 @@ describe('piPackages in kit.manifest.json', () => {
     expect(loadManifest(kitRoot).piPackages).toEqual(['npm:pi-web-access']);
   });
 });
+
+describe('shipped kit resources', () => {
+  const root = process.cwd();
+
+  it('registers the intec-compact extension for pi', () => {
+    const manifest = loadManifest(root);
+    const resource = manifest.resources.find((entry) => entry.path === 'extensions/intec-compact');
+
+    expect(resource).toEqual({ type: 'extension', path: 'extensions/intec-compact', targets: ['pi'] });
+    expect(destName(resource!)).toBe('intec-compact');
+    expect(fs.existsSync(path.join(root, 'extensions', 'intec-compact', 'index.ts'))).toBe(true);
+  });
+});
