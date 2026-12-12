@@ -38,6 +38,7 @@ import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Dialog } from './ui/dialog';
 import { useToast } from './ui/toast';
+import { ModelRef } from './model-ref';
 
 interface KanbanBoardProps {
   todos: TodoView[];
@@ -185,32 +186,42 @@ export function KanbanBoard({
       >
         {KANBAN_COLUMNS.map((col) => {
           const colCards = cards.filter((c) => c.column === col);
+          const empty = colCards.length === 0;
           return (
             <section
               key={col}
-              aria-label={`Cột ${col}`}
+              aria-label={empty ? `Cột ${col} (trống)` : `Cột ${col}`}
               data-column={col}
-              className="flex min-w-[272px] max-w-[320px] flex-1 shrink-0 snap-start flex-col rounded-lg border border-line bg-panel p-2.5"
+              data-empty={empty ? 'true' : undefined}
+              className={cn(
+                'flex shrink-0 snap-start flex-col rounded-lg border border-line bg-panel p-2.5',
+                // An empty column keeps its place in the lifecycle order as a narrow strip,
+                // so the four columns with work get the width.
+                empty ? 'w-[96px] min-w-[96px]' : 'min-w-[272px] max-w-[320px] flex-1',
+              )}
             >
-              <header className="mb-2.5 flex items-center justify-between gap-2 border-b border-line pb-2">
+              <header
+                className={cn(
+                  'flex items-center justify-between gap-2 border-b border-line pb-2',
+                  empty ? 'mb-0 flex-col' : 'mb-2.5',
+                )}
+              >
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <span className={cn('rounded border px-1.5 py-0.5 text-[11px] font-semibold', columnToneClass(col))}>
                       {col}
                     </span>
-                    <span className="truncate text-xs text-ink-dim">{KANBAN_COLUMN_LABELS[col]}</span>
+                    {empty ? null : <span className="truncate text-xs text-ink-dim">{KANBAN_COLUMN_LABELS[col]}</span>}
                   </div>
                 </div>
-                <span className="num rounded bg-sunken px-1.5 py-0.5 font-mono text-xs text-ink-faint">
+                <span className="num rounded bg-sunken px-1.5 py-0.5 font-mono text-xs text-ink-faint" title={`${colCards.length} todo`}>
                   {colCards.length}
                 </span>
               </header>
 
               <div className="flex flex-1 flex-col gap-2.5">
-                {colCards.length === 0 ? (
-                  <p className="rounded border border-dashed border-line/70 px-2.5 py-4 text-center text-xs text-ink-faint">
-                    Trống
-                  </p>
+                {empty ? (
+                  <p className="py-4 text-center text-[11px] text-ink-faint">trống</p>
                 ) : (
                   colCards.map((card) => {
                     const { todo, summary, queueItem, lifecycleState } = card;
@@ -279,7 +290,7 @@ export function KanbanBoard({
 
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-xs text-ink-faint">
                           <span>{todo.agent}</span>
-                          {model ? <span className="truncate max-w-[160px] text-ink-dim">{model}</span> : null}
+                          {model ? <ModelRef value={model} className="max-w-[160px] text-ink-dim" /> : null}
                           <span className="ml-auto inline-flex items-center gap-1 text-[11px]">
                             <Clock size={11} /> {relative(todo.run?.lastActivity?.at ?? todo.createdAt)}
                           </span>
@@ -406,6 +417,9 @@ export function KanbanBoard({
           );
         })}
       </div>
+      <p className="text-xs text-ink-faint">
+        {KANBAN_COLUMNS.length} cột · kéo ngang hoặc dùng thanh cuộn để xem hết
+      </p>
 
       <Dialog
         open={confirm !== null}

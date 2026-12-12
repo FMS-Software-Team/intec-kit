@@ -17,6 +17,7 @@ import { Button } from './ui/button';
 import { Dialog } from './ui/dialog';
 import { MarkdownView } from './ui/markdown';
 import { useToast } from './ui/toast';
+import { ModelRef } from './model-ref';
 
 interface DrawerProps {
   todo: TodoView | null;
@@ -394,18 +395,22 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
             <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
               <div>
                 <div className="text-xs text-ink-faint">Model cấu hình</div>
-                <div className="truncate font-mono text-ink" title={configuredModel ?? undefined}>
-                  {configuredModel ?? 'Chưa cấu hình (sẽ bị chặn)'}
-                </div>
+                {configuredModel ? (
+                  <ModelRef value={configuredModel} className="text-ink" />
+                ) : (
+                  <div className="truncate font-mono text-ink">Chưa cấu hình (sẽ bị chặn)</div>
+                )}
               </div>
               <div>
                 <div className="text-xs text-ink-faint">Model thực tế</div>
-                <div
-                  className={cn('truncate font-mono', modelDrift ? 'text-attention' : 'text-ink-dim')}
-                  title={actualModel ?? undefined}
-                >
-                  {actualModel ?? 'Chưa ghi nhận'}
-                </div>
+                {actualModel ? (
+                  <ModelRef
+                    value={actualModel}
+                    className={cn('font-mono', modelDrift ? 'text-attention' : 'text-ink-dim')}
+                  />
+                ) : (
+                  <div className="truncate font-mono text-ink-dim">Chưa ghi nhận</div>
+                )}
               </div>
             </div>
           </section>

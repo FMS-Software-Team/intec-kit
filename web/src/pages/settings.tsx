@@ -6,6 +6,7 @@ import { api, ApiError, createMcpToken, fetchMcpTokens, revokeMcpToken, type Mcp
 import { usePwaInstall } from '../lib/pwa';
 import type { ModelCache, Snapshot } from '../lib/types';
 import { relative } from '../lib/format';
+import { isSettingsDirty, saveBarLabel, saveBarState, type SettingsDraft } from '../lib/settings-draft';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Combobox } from '../components/ui/combobox';
@@ -24,31 +25,33 @@ const EFFORTS = [
 
 type Effort = (typeof EFFORTS)[number]['value'];
 
-/** Every value the form can put back, captured before a save so "Hoàn tác" is possible. */
-interface Draft {
-  maxParallel: string;
-  model: string | null;
-  effort: Effort;
-  notifyThread: string;
-  reviewEnabled: boolean;
-  reviewRounds: string;
-  reviewAgent: string;
-  reviewModel: string | null;
-  reviewEffort: Effort;
-  intervalSeconds: string;
-  runWindow: string;
+/** In-page shortcuts, so a long form never hides where a setting lives. */
+const SECTIONS = [
+  { id: 'settings-model', label: 'Model' },
+  { id: 'settings-review', label: 'Review' },
+  { id: 'settings-schedule', label: 'Lịch chạy' },
+  { id: 'settings-runner', label: 'Runner' },
+  { id: 'settings-mcp', label: 'MCP' },
+  { id: 'settings-pwa', label: 'PWA' },
+] as const;
+
+function scrollToSection(id: string): void {
+  document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
-function statusLine(dirty: boolean, saved: boolean): React.ReactNode {
-  if (dirty) return <span className="font-medium text-attention">Có thay đổi chưa lưu</span>;
-  if (saved) {
+function statusLine(dirty: boolean, savedNotice: boolean): React.ReactNode {
+  const state = saveBarState(dirty, savedNotice);
+  if (state === 'dirty') {
+    return <span className="font-medium text-attention">{saveBarLabel(state)}</span>;
+  }
+  if (state === 'saved') {
     return (
       <span className="flex items-center gap-1.5 font-medium text-accent">
-        <CheckCircle2 size={14} /> Đã lưu cài đặt
+        <CheckCircle2 size={14} /> {saveBarLabel(state)}
       </span>
     );
   }
-  return <span className="text-ink-faint">Mọi thay đổi đã đồng bộ</span>;
+  return <span className="text-ink-faint">{saveBarLabel(state)}</span>;
 }
 
 const REVIEW_ROUNDS_MIN = 1;
@@ -92,16 +95,10 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
   // Values from just before the last save, so "Hoàn tác" can put them back.
-  const [undo, setUndo] = useState<Draft | null>(null);
-
-  const isDirty = model !== savedModel || effort !== savedEffort || maxParallel !== savedParallel
-    || notifyThread !== savedNotifyThread
-    || reviewEnabled !== savedReviewEnabled || reviewRounds !== savedReviewRounds
-    || reviewAgent !== savedReviewAgent || reviewModel !== savedReviewModel || reviewEffort !== savedReviewEffort
-    || intervalSeconds !== savedIntervalSeconds || runWindow !== savedRunWindow;
+  const [undo, setUndo] = useState<SettingsDraft | null>(null);
 
   /** What the queue holds right now, so "Hoàn tác" restores the last saved values. */
-  function savedDraft(): Draft {
+  function savedDraft(): SettingsDraft {
     return {
       maxParallel: savedParallel,
       model: savedModel,
@@ -117,7 +114,23 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     };
   }
 
-  function applyDraft(next: Draft): void {
+  const draft: SettingsDraft = {
+    maxParallel,
+    model,
+    effort,
+    notifyThread,
+    reviewEnabled,
+    reviewRounds,
+    reviewAgent,
+    reviewModel,
+    reviewEffort,
+    intervalSeconds,
+    runWindow,
+  };
+
+  const isDirty = isSettingsDirty(savedDraft(), draft);
+
+  function applyDraft(next: SettingsDraft): void {
     setMaxParallel(next.maxParallel);
     setModel(next.model);
     setEffort(next.effort);
@@ -284,6 +297,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
   }));
 
   const pinnedProjects = snapshot.projects.filter((p) => Boolean(p.runner?.model || p.review?.model));
+  const singleAllowedRunner = snapshot.settings.allowedRunners.length <= 1;
 
   return (
     <div className="max-w-2xl space-y-6">
@@ -323,6 +337,19 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
         </div>
       </div>
 
+      <nav aria-label="Mục cài đặt" className="sticky top-0 z-20 -mx-1 flex flex-wrap gap-1 border-b border-line bg-canvas/95 px-1 py-2 backdrop-blur">
+        {SECTIONS.map((section) => (
+          <button
+            key={section.id}
+            type="button"
+            onClick={() => scrollToSection(section.id)}
+            className="cursor-pointer rounded-md border border-line bg-panel px-2.5 py-1 text-xs font-medium text-ink-dim transition-colors hover:border-line-strong hover:text-ink"
+          >
+            {section.label}
+          </button>
+        ))}
+      </nav>
+
       <section className="space-y-4">
         <SectionHead title="Cấu hình mặc định cho todo" />
         <p className="text-xs text-ink-dim">
@@ -348,7 +375,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
         ) : null}
 
         <div className="space-y-5 rounded-lg border border-line bg-panel p-4">
-          <div>
+          <div id="settings-model" className="scroll-mt-20">
             <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
               <label htmlFor="model-combobox" className="text-xs font-medium text-ink">
                 Model mặc định <span className="text-danger">*</span>
@@ -391,7 +418,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
             </p>
           </div>
 
-          <div className="space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
+          <div id="settings-review" className="scroll-mt-20 space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-ink">Review sau khi worker xong</span>
               <Switch
@@ -504,7 +531,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
             </p>
           </div>
 
-          <div className="space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
+          <div id="settings-schedule" className="scroll-mt-20 space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
             <div>
               <span className="block text-xs font-medium text-ink">Lịch chạy</span>
               <p className="mt-1 text-xs text-ink-faint">
@@ -548,11 +575,16 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-sunken px-3 py-2.5">
+          <div
+            id="settings-runner"
+            className="flex scroll-mt-20 flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-sunken px-3 py-2.5"
+          >
             <div>
-              <span className="block text-xs uppercase tracking-wider text-ink-faint">Runner được phép</span>
+              <span className="block text-xs uppercase tracking-wider text-ink-faint">Runner</span>
               <span className="text-xs text-ink-dim">
-                Hỗ trợ: {snapshot.settings.allowedRunners.join(', ')}
+                {singleAllowedRunner
+                  ? 'Agent chạy todo trong hàng đợi'
+                  : `Được phép: ${snapshot.settings.allowedRunners.join(', ')}`}
               </span>
             </div>
             <Badge tone="accent">{snapshot.settings.runner}</Badge>
@@ -575,9 +607,12 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
               Để trống thì không báo.
             </p>
           </div>
+        </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
-            <div className="flex items-center gap-2 text-xs">
+        {/* Reachable from any section: the form is long, saving must not require scrolling to the end. */}
+        <div className="sticky bottom-0 z-20 -mx-1 rounded-lg border border-line bg-panel/95 px-3.5 py-2.5 shadow-[var(--shadow-overlay)] backdrop-blur">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
               {statusLine(isDirty, savedNotice)}
               {error ? <span className="text-danger">{error}</span> : null}
             </div>
@@ -602,10 +637,12 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                   <RotateCcw size={13} /> Hoàn tác
                 </Button>
               ) : null}
-              <Button variant="primary" size="md" disabled={busy} onClick={() => void save()}>
-                {busy ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
-                {busy ? 'Đang lưu…' : 'Lưu cài đặt'}
-              </Button>
+              {isDirty ? (
+                <Button variant="primary" size="md" disabled={busy} onClick={() => void save()}>
+                  {busy ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
+                  {busy ? 'Đang lưu…' : 'Lưu cài đặt'}
+                </Button>
+              ) : null}
             </div>
           </div>
         </div>
@@ -659,7 +696,7 @@ function McpSection() {
 
   const command = `claude mcp add --transport http intec ${endpoint} --header "Authorization: Bearer ${fresh ?? '<token>'}"`;
   return (
-    <section className="space-y-4">
+    <section id="settings-mcp" className="scroll-mt-20 space-y-4">
       <SectionHead title="MCP" />
       <div className="space-y-3 rounded-lg border border-line bg-panel p-4">
         <p className="text-xs text-ink-dim">
@@ -719,7 +756,7 @@ function InstallSection() {
   // `installed` covers the moment between `appinstalled` and the next page load.
   const isInstalled = standalone || installed;
   return (
-    <section className="space-y-4">
+    <section id="settings-pwa" className="scroll-mt-20 space-y-4">
       <SectionHead title="Cài ứng dụng" />
       <div className="space-y-3 rounded-lg border border-line bg-panel p-4">
         <p className="text-xs text-ink-dim">

@@ -11,6 +11,7 @@ import {
 import { api, ApiError } from '../lib/api';
 import { relative } from '../lib/format';
 import { formatEtaDuration, queueWaitBadge } from '../lib/kanban';
+import { projectPauseLabel } from '../lib/queue-labels';
 import type { CapacityPayload, QueueItem, QueuePayload, TodoView } from '../lib/types';
 import { cn } from '../lib/cn';
 import { Badge } from './ui/badge';
@@ -40,6 +41,8 @@ export function QueuePanel({
   const toast = useToast();
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<QueueConfirmAction | null>(null);
+  // Resuming is harmless; pausing every project at once is not, so it asks first.
+  const [globalPauseOpen, setGlobalPauseOpen] = useState(false);
 
   const todoById = new Map<number, TodoView>();
   for (const t of todos) todoById.set(t.id, t);
@@ -119,9 +122,9 @@ export function QueuePanel({
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="flex items-center gap-2 text-base font-semibold tracking-tight text-ink">
-            <Layers size={16} className="text-accent" /> Hàng đợi & Điều phối Slot
-          </h1>
+          <h2 className="flex items-center gap-2 text-sm font-semibold tracking-tight text-ink">
+            <Layers size={16} className="text-accent" /> Điều phối slot
+          </h2>
           <p className="mt-0.5 text-xs text-ink-dim">
             Theo dõi thứ tự FIFO, ETA p50 (hiện dấu gạch khi chưa đủ 5 mẫu build), tạm dừng và độ ưu tiên.
           </p>
@@ -131,7 +134,10 @@ export function QueuePanel({
           size="sm"
           variant={globalPaused ? 'primary' : 'danger'}
           disabled={busyKey !== null}
-          onClick={() => void toggleGlobalPause(!globalPaused)}
+          onClick={() => {
+            if (globalPaused) void toggleGlobalPause(false);
+            else setGlobalPauseOpen(true);
+          }}
         >
           {globalPaused ? <Play size={13} /> : <Pause size={13} />}
           {globalPaused ? 'Tiếp tục hàng đợi' : 'Tạm dừng hàng đợi'}
@@ -146,19 +152,19 @@ export function QueuePanel({
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <div className="rounded-lg border border-line bg-panel p-3">
-          <div className="text-xs text-ink-faint">Worker slots</div>
+          <div className="text-xs text-ink-faint">Slot worker</div>
           <div className="mt-1 font-mono text-lg font-semibold text-ink num">
             {slots ? `${slots.workerUsed}/${slots.workerTotal}` : '0/0'}
           </div>
         </div>
         <div className="rounded-lg border border-line bg-panel p-3">
-          <div className="text-xs text-ink-faint">Preview build slots</div>
+          <div className="text-xs text-ink-faint">Slot build preview</div>
           <div className="mt-1 font-mono text-lg font-semibold text-ink num">
             {slots ? `${slots.previewBuildUsed}/${slots.previewBuildTotal}` : '0/1'}
           </div>
         </div>
         <div className="rounded-lg border border-line bg-panel p-3">
-          <div className="text-xs text-ink-faint">CPU budget</div>
+          <div className="text-xs text-ink-faint">Ngân sách CPU</div>
           <div className="mt-1 font-mono text-lg font-semibold text-ink num">
             {slots ? `${slots.cpuBudgetUsed}/${slots.cpuBudgetTotal}` : '0/0'}
           </div>
@@ -197,7 +203,7 @@ export function QueuePanel({
                 >
                   {paused ? <Play size={11} /> : <Pause size={11} />}
                   <span>{project}</span>
-                  <span>{paused ? '(đã dừng)' : '(đang chạy)'}</span>
+                  <span>{projectPauseLabel(paused)}</span>
                 </button>
               );
             })}
@@ -308,6 +314,35 @@ export function QueuePanel({
           </table>
         )}
       </div>
+
+      <Dialog
+        open={globalPauseOpen}
+        onClose={() => busyKey === null && setGlobalPauseOpen(false)}
+        title="Tạm dừng hàng đợi?"
+        description="Mọi dự án sẽ ngừng nhận todo mới cho tới khi tiếp tục."
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" size="sm" disabled={busyKey !== null} onClick={() => setGlobalPauseOpen(false)}>
+              Huỷ
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={busyKey !== null}
+              onClick={() => {
+                setGlobalPauseOpen(false);
+                void toggleGlobalPause(true);
+              }}
+            >
+              Tạm dừng
+            </Button>
+          </div>
+        }
+      >
+        <p className="text-xs text-ink-dim">
+          Todo đang chạy vẫn tiếp tục tới khi xong; chỉ việc giao todo mới bị dừng. Bấm Tiếp tục hàng đợi để chạy lại.
+        </p>
+      </Dialog>
 
       <Dialog
         open={confirm !== null}
