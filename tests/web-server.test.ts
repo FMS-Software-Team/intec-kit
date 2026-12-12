@@ -582,6 +582,74 @@ describe('http surface', () => {
     expect((await refused.json() as { error: string }).error).toMatch(/only a failed todo/);
   });
 
+  it('closes a finished todo through POST /close and removes its worktree', async () => {
+    seedProjects();
+    seedQueue();
+    const calls: string[][] = [];
+    const handle = await start({
+      run: (_cmd, args) => {
+        calls.push(args);
+        if (args[0] === 'repo' && args[1] === 'list') return JSON.stringify({ ok: true, result: { repos: repos() } });
+        if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+        if (args[0] === 'worktree' && args[1] === 'rm') {
+          return JSON.stringify({ ok: true, result: { branchDeleted: true, branchDeleteOutcome: 'deleted' } });
+        }
+        throw new Error(`unexpected orca call: ${args.join(' ')}`);
+      },
+    });
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const res = await get(handle, '/api/todos/1/close', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { ok: boolean; removed: string[]; item: { state: string } };
+    expect(body.ok).toBe(true);
+    expect(body.removed).toEqual([path.join(home, 'wt', 'job-one')]);
+    expect(body.item.state).toBe('approved');
+    expect(calls.filter((args) => args[0] === 'worktree' && args[1] === 'rm')).toHaveLength(1);
+    const saved = loadTodos(home).items[0];
+    expect(saved.worktreePath).toBeNull();
+    expect(saved.closedAt).toBeTruthy();
+  });
+
+  it('refuses to close a running todo and reports the structured error', async () => {
+    seedProjects();
+    seedQueue();
+    const queue = loadTodos(home);
+    queue.items[0].state = 'running';
+    saveTodos(home, queue);
+    const handle = await start();
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const res = await get(handle, '/api/todos/1/close', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(res.status).toBe(400);
+    const body = await res.json() as { schemaVersion: string; ok: boolean; error: { code: string; message: string } };
+    expect(body.schemaVersion).toBe('1');
+    expect(body.ok).toBe(false);
+    expect(body.error.code).toBe('INVALID_TRANSITION');
+    expect(body.error.message).toMatch(/only a finished todo/);
+    expect(loadTodos(home).items[0].state).toBe('running');
+  });
+
+  it('requires a session for POST /close', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start();
+    const res = await raw(handle, {
+      method: 'POST',
+      pathname: '/api/todos/1/close',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(res.status).toBe(401);
+    expect(loadTodos(home).items[0].worktreePath).toBe(path.join(home, 'wt', 'job-one'));
+  });
+
   it('drops the run file of a retried todo', async () => {
     seedProjects();
     seedQueue();

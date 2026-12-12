@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   Check,
   Clock,
   Cpu,
@@ -63,6 +64,7 @@ type CardConfirmAction =
   | { kind: 'approve'; todo: TodoView }
   | { kind: 'cancel'; todo: TodoView }
   | { kind: 'retry'; todo: TodoView }
+  | { kind: 'close'; todo: TodoView }
   | { kind: 'send'; todo: TodoView };
 
 function warnBadgeTone(level: CapacityWarnLevel | undefined): string {
@@ -95,6 +97,8 @@ export function KanbanBoard({
   const toast = useToast();
   const [confirm, setConfirm] = useState<CardConfirmAction | null>(null);
   const [sendText, setSendText] = useState('');
+  // A close refused over local work asks once more, and only then offers the force pass.
+  const [forceClose, setForceClose] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const summaryMap = new Map<number, TodoSummaryItem>();
@@ -142,6 +146,14 @@ export function KanbanBoard({
       } else if (confirm.kind === 'retry') {
         await api.retry(confirm.todo.id);
         toast.push(`Đã đưa #${confirm.todo.id} vào hàng đợi retry`, 'success');
+      } else if (confirm.kind === 'close') {
+        const res = await api.close(confirm.todo.id, { force: forceClose });
+        toast.push(
+          res.unlocked.length > 0
+            ? `Đã đóng #${confirm.todo.id}, xoá ${res.removed.length} worktree, mở khoá ${res.unlocked.length} todo`
+            : `Đã đóng #${confirm.todo.id}, xoá ${res.removed.length} worktree`,
+          'success',
+        );
       } else if (confirm.kind === 'send') {
         const text = sendText.trim();
         if (!text) return;
@@ -152,6 +164,13 @@ export function KanbanBoard({
       setSendText('');
       onRefresh();
     } catch (err) {
+      const details = err instanceof ApiError ? err.details : undefined;
+      // A partial close already removed some worktrees, so the card must redraw before the retry.
+      if (Array.isArray(details?.removed) && details.removed.length > 0) onRefresh();
+      if (confirm.kind === 'close' && details?.uncommitted === true && !forceClose) {
+        setForceClose(true);
+        return;
+      }
       toast.push(err instanceof ApiError ? err.message : 'Thao tác thất bại', 'error');
     } finally {
       setBusy(false);
@@ -207,6 +226,9 @@ export function KanbanBoard({
                     const canApprove = todo.state === 'done';
                     const canRetry = todo.state === 'failed';
                     const canCancel = todo.state !== 'approved' && todo.state !== 'cancelled';
+                    const closePaths = [todo.worktreePath, ...(todo.worktrees ?? [])]
+                      .filter((worktree): worktree is string => Boolean(worktree));
+                    const canClose = ['done', 'approved', 'cancelled'].includes(todo.state) && closePaths.length > 0;
                     const canSend =
                       todo.state === 'done'
                       || todo.state === 'failed'
@@ -352,6 +374,18 @@ export function KanbanBoard({
                               <Send size={12} /> Gửi
                             </Button>
                           ) : null}
+                          {canClose ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => {
+                                setForceClose(false);
+                                setConfirm({ kind: 'close', todo });
+                              }}
+                            >
+                              <Archive size={12} /> Đóng
+                            </Button>
+                          ) : null}
                           {canCancel ? (
                             <Button
                               size="sm"
@@ -383,9 +417,13 @@ export function KanbanBoard({
               ? `Huỷ todo #${confirm.todo.id}`
               : confirm?.kind === 'retry'
                 ? `Retry todo #${confirm.todo.id}`
-                : confirm?.kind === 'send'
-                  ? `Gửi yêu cầu cho #${confirm.todo.id}`
-                  : ''
+                : confirm?.kind === 'close'
+                  ? forceClose
+                    ? `Vẫn xoá worktree của #${confirm.todo.id}?`
+                    : `Đóng worktree của #${confirm.todo.id}`
+                  : confirm?.kind === 'send'
+                    ? `Gửi yêu cầu cho #${confirm.todo.id}`
+                    : ''
         }
         description={
           confirm?.kind === 'approve'
@@ -394,9 +432,13 @@ export function KanbanBoard({
               ? 'Todo sẽ chuyển sang cancelled và các todo phụ thuộc sẽ bị chặn.'
               : confirm?.kind === 'retry'
                 ? 'Đưa todo về trạng thái ready để worker chạy lại.'
-                : confirm?.kind === 'send'
-                  ? 'Gửi hướng dẫn bổ sung trực tiếp vào worker đang xử lý todo.'
-                  : undefined
+                : confirm?.kind === 'close'
+                  ? forceClose
+                    ? 'Xoá cưỡng bức bỏ toàn bộ thay đổi chưa commit trong worktree; không hoàn tác được.'
+                    : 'Orca xoá worktree và nhánh local đã merge của todo này.'
+                  : confirm?.kind === 'send'
+                    ? 'Gửi hướng dẫn bổ sung trực tiếp vào worker đang xử lý todo.'
+                    : undefined
         }
         footer={
           <div className="flex justify-end gap-2">
@@ -404,12 +446,12 @@ export function KanbanBoard({
               Đóng
             </Button>
             <Button
-              variant={confirm?.kind === 'cancel' ? 'danger' : 'primary'}
+              variant={confirm?.kind === 'cancel' || (confirm?.kind === 'close' && forceClose) ? 'danger' : 'primary'}
               size="sm"
               disabled={busy || (confirm?.kind === 'send' && !sendText.trim())}
               onClick={() => void runConfirmed()}
             >
-              {confirm?.kind === 'send' ? 'Gửi yêu cầu' : 'Xác nhận'}
+              {confirm?.kind === 'send' ? 'Gửi yêu cầu' : confirm?.kind === 'close' && forceClose ? 'Vẫn xoá' : 'Xác nhận'}
             </Button>
           </div>
         }
@@ -422,6 +464,22 @@ export function KanbanBoard({
             placeholder="Nhập hướng dẫn hoặc yêu cầu sửa đổi..."
             className="w-full rounded-md border border-line-strong bg-sunken p-2.5 text-xs text-ink focus:border-accent focus:outline-none"
           />
+        ) : confirm?.kind === 'close' ? (
+          <div className="space-y-2 text-xs text-ink-dim">
+            <div className="flex items-start gap-2 rounded border border-line bg-sunken p-3">
+              <AlertTriangle size={15} className="mt-0.5 shrink-0 text-attention" />
+              <span>{forceClose ? 'Phần việc chưa commit sẽ mất.' : 'Nhánh local chỉ bị xoá khi Orca chứng minh được nhánh đã merge.'}</span>
+            </div>
+            <ul className="space-y-1.5">
+              {[confirm.todo.worktreePath, ...(confirm.todo.worktrees ?? [])]
+                .filter((worktree): worktree is string => Boolean(worktree))
+                .map((worktree) => (
+                  <li key={worktree} className="break-all rounded border border-line bg-sunken px-2.5 py-1.5 font-mono text-ink-dim">
+                    {worktree}
+                  </li>
+                ))}
+            </ul>
+          </div>
         ) : (
           <div className="flex items-start gap-2 rounded border border-line bg-sunken p-3 text-xs text-ink-dim">
             <AlertTriangle size={15} className="mt-0.5 shrink-0 text-attention" />
