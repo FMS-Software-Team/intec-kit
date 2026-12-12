@@ -44,9 +44,14 @@ export interface CompactionResultLike {
   estimatedTokensAfter?: number;
 }
 
-/** Marker written after a compaction or a failed one, used to rate-limit the next trigger. */
+/**
+ * Marker written after a compaction or a failed one, used to rate-limit the next trigger.
+ * It holds the context size the next compaction must grow `floor` tokens above: the
+ * post-compaction size when the result reports it, otherwise the pre-compaction size, which
+ * is conservative but never lets two compactions run back to back.
+ */
 export interface CompactState {
-  tokensAfter: number;
+  baselineTokens: number;
   outcome: 'compacted' | 'failed';
   at?: string;
 }
@@ -99,8 +104,9 @@ export function compactThreshold(contextWindow: number, cap = CAP_TOKENS, floor 
 
 /** True when the context has grown far enough above the last compaction to compact again. */
 export function cooldownPassed(tokens: number, last: CompactState | null | undefined, floor = FLOOR_TOKENS): boolean {
-  if (!last || finiteOrNull(last.tokensAfter) === null) return true;
-  return tokens >= last.tokensAfter + floor;
+  const baseline = finiteOrNull(last?.baselineTokens);
+  if (baseline === null) return true;
+  return tokens >= baseline + floor;
 }
 
 /** Pure trigger policy: threshold, opt-out, unknown usage and cooldown in one decision. */
@@ -124,10 +130,10 @@ export function lastCompactState(entries: readonly unknown[]): CompactState | nu
     const entry = entries[i] as { type?: unknown; customType?: unknown; data?: unknown } | null;
     if (!entry || entry.type !== 'custom' || entry.customType !== STATE_ENTRY_TYPE) continue;
     const data = entry.data as Partial<CompactState> | undefined;
-    const tokensAfter = finiteOrNull(data?.tokensAfter);
-    if (tokensAfter === null) continue;
+    const baselineTokens = finiteOrNull(data?.baselineTokens);
+    if (baselineTokens === null) continue;
     return {
-      tokensAfter,
+      baselineTokens,
       outcome: data?.outcome === 'failed' ? 'failed' : 'compacted',
       at: typeof data?.at === 'string' ? data.at : undefined,
     };
@@ -189,10 +195,10 @@ export default function intecCompact(pi: PiLike): void {
   // Cached when this extension starts a compaction, so its callbacks can report the pair.
   let pendingBefore: number | null = null;
 
-  function record(tokensAfter: number, outcome: CompactState['outcome']): void {
+  function record(baselineTokens: number, outcome: CompactState['outcome']): void {
     if (typeof pi.appendEntry !== 'function') return;
     const data: CompactState = {
-      tokensAfter,
+      baselineTokens,
       outcome,
       at: new Date().toISOString(),
     };
@@ -204,7 +210,14 @@ export default function intecCompact(pi: PiLike): void {
   }
 
   function check(ctx: any): void {
-    if (compacting) return;
+    if (compacting) {
+      // Our own attempt is still in flight: wait for its callback.
+      if (pendingBefore !== null) return;
+      // Someone else's compaction never reported back and pi is idle again: drop the stale
+      // latch instead of going silent for the rest of the process.
+      if (typeof ctx?.isIdle === 'function' && !ctx.isIdle()) return;
+      compacting = false;
+    }
     if (!compactionEnabled()) return;
     if (typeof ctx?.compact !== 'function') return;
     // `ctx.compact()` aborts the active run, so only an idle session may be compacted here.
@@ -261,7 +274,9 @@ export default function intecCompact(pi: PiLike): void {
   pi.on('session_compact_failed', (event: any, ctx: any) => {
     const ours = pendingBefore !== null;
     compacting = false;
-    if (ours) return; // onError owns the notice and the cooldown marker of our own attempt.
+    // onError owns the notice and the marker of our own attempt. A foreign failure landing in
+    // that window is rare and is covered by that same marker.
+    if (ours) return;
     // `pi` owns the recovery; the marker only stops this extension retrying in the same spot.
     const tokens = finiteOrNull(usageOf(ctx)?.tokens);
     if (tokens !== null) record(tokens, 'failed');
