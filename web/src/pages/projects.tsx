@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { FolderGit2, Plus, Trash2, TriangleAlert } from 'lucide-react';
+import { FolderGit2, Plus, Search, Trash2, TriangleAlert, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { filterSuggestions } from '../lib/projects-filter';
 import type { ProjectView, Snapshot } from '../lib/types';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
@@ -33,6 +34,8 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
   const [removing, setRemoving] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [repoQuery, setRepoQuery] = useState('');
+  const [showNoiseRepos, setShowNoiseRepos] = useState(false);
 
   async function remove(name: string): Promise<void> {
     setBusy(true);
@@ -52,13 +55,14 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
   }
 
   const unregistered = snapshot.suggestions.filter((s) => !s.registered);
+  const repoFilter = filterSuggestions(unregistered, { query: repoQuery, showAll: showNoiseRepos });
   const defaultModel = snapshot.settings.defaults.model;
 
   return (
     <section className="space-y-6">
       <div>
         <SectionHead
-          title="Dự án trong registry"
+          title="Đã đăng ký"
           count={snapshot.projects.length}
           action={
             <Button size="sm" variant="primary" onClick={() => onAdd()}>
@@ -192,7 +196,54 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
       </div>
 
       <div>
-        <SectionHead title="Repo Orca chưa đăng ký" count={unregistered.length} />
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="flex items-center gap-2 text-sm font-semibold tracking-tight text-ink">
+            Repo Orca chưa đăng ký
+            <span
+              className="rounded bg-panel-2 px-1.5 py-0.5 text-xs font-medium text-ink-dim num"
+              title={`${repoFilter.visible.length} hiển thị trên ${repoFilter.total} repo Orca chưa có alias`}
+            >
+              {repoFilter.visible.length} / {repoFilter.total}
+            </span>
+          </h2>
+
+          {unregistered.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
+                <Search
+                  size={13}
+                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint"
+                />
+                <input
+                  value={repoQuery}
+                  onChange={(event) => setRepoQuery(event.target.value)}
+                  placeholder="Tìm theo tên hoặc đường dẫn"
+                  aria-label="Tìm repo Orca chưa đăng ký"
+                  className="h-[var(--control-h-sm)] w-full rounded-md border border-line-strong bg-sunken pl-8 pr-7 font-mono text-xs text-ink placeholder:font-sans placeholder:text-ink-faint focus:border-accent focus:outline-none focus:ring-3 focus:ring-accent/20"
+                />
+                {repoQuery ? (
+                  <button
+                    type="button"
+                    aria-label="Xoá từ khoá tìm repo"
+                    onClick={() => setRepoQuery('')}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer rounded p-1 text-ink-faint hover:text-ink"
+                  >
+                    <X size={12} />
+                  </button>
+                ) : null}
+              </div>
+              <Button
+                size="sm"
+                variant={showNoiseRepos ? 'default' : 'ghost'}
+                aria-pressed={showNoiseRepos}
+                title="Hiện cả thư mục /tmp, .pi và .omp vốn không phải dự án của bạn"
+                onClick={() => setShowNoiseRepos((prev) => !prev)}
+              >
+                {showNoiseRepos ? 'Ẩn mục hệ thống' : 'Hiện tất cả'}
+              </Button>
+            </div>
+          ) : null}
+        </div>
         {snapshot.errors.orca ? (
           <p className="mb-2 flex items-center gap-1.5 text-xs text-attention">
             <TriangleAlert size={13} /> Không đọc được danh sách repo Orca: {snapshot.errors.orca}
@@ -201,8 +252,23 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
         <ul className="overflow-hidden rounded-lg border border-line bg-panel">
           {unregistered.length === 0 ? (
             <li className="px-3.5 py-4 text-xs text-ink-faint">Mọi repo Orca đã có alias trong registry.</li>
+          ) : repoFilter.visible.length === 0 ? (
+            <li className="space-y-2 px-3.5 py-4 text-xs text-ink-faint">
+              {repoQuery.trim() ? (
+                <p>Không repo nào khớp "{repoQuery.trim()}".</p>
+              ) : (
+                <p>
+                  Đã ẩn {repoFilter.hidden} mục không phải dự án (thư mục /tmp, .pi, .omp).
+                </p>
+              )}
+              {!showNoiseRepos ? (
+                <Button size="sm" variant="default" onClick={() => setShowNoiseRepos(true)}>
+                  Hiện tất cả
+                </Button>
+              ) : null}
+            </li>
           ) : (
-            unregistered.map((s) => (
+            repoFilter.visible.map((s) => (
               <li
                 key={s.repoId}
                 className="flex flex-wrap items-center gap-2.5 border-b border-line px-3.5 py-2.5 last:border-0"
