@@ -6,10 +6,12 @@ import {
 import { removeProxyRoute } from "../preview-proxy.js";
 import { cleanupPreviewResources, killPreviewWorker } from "../preview-runner.js";
 import type { DockerPreviewRunner } from "../docker-preview.js";
-import { loadRegistry, registryPath } from "../projects.js";
+import { execOrca, loadRegistry, orcaCommand, registryPath, type OrcaRun } from "../projects.js";
+import { removeWorktree, worktreeRemovalArgs } from "./orca.js";
 import {
   ALLOWED_RUNNERS, DEFAULT_DEFAULTS, 
-  type ReviewConfig, type TimerPatch, type TodoDefaults, type TodoItem, type TodoQueue, type TodoTimer,
+  type ReviewConfig, type TimerPatch, type TodoClosedWorktree, type TodoDefaults, type TodoItem,
+  type TodoQueue, type TodoState, type TodoTimer,
 } from "./types.js";
 import {
   assertDependencies, clearVerifyResult, isEligible, loadTodos, normalizeNotifyPrompt,
@@ -309,6 +311,124 @@ export function approveTodo(home: string, id: number): { item: TodoItem; unlocke
     const unlocked = queue.items.filter((i) => i.state === 'ready' && i.after.includes(id) && isEligible(i, queue.items));
     saveTodos(home, queue);
     return { item, unlocked };
+  });
+}
+
+/** A close only accepts a todo whose work is settled; anything else must be stopped in Orca first. */
+const CLOSABLE_STATES: readonly TodoState[] = ['done', 'approved', 'cancelled'];
+
+export interface CloseTodoOptions {
+  /** Discard uncommitted and untracked work; Orca refuses those removals without it. */
+  force?: boolean;
+  /** Keep the local branch even when Orca can prove it was merged. */
+  keepBranch?: boolean;
+  /** Print the commands instead of running them, and save nothing. */
+  dryRun?: boolean;
+  /** Test seam: the Orca CLI instead of the real binary. */
+  run?: OrcaRun;
+  cmd?: string;
+  docker?: DockerPreviewRunner;
+  actor?: PreviewActor;
+}
+
+/** One worktree Orca refused, kept so a second `close` retries exactly that path. */
+export interface CloseFailure {
+  path: string;
+  error: string;
+  /** Orca refused because the checkout still has local work; only `--force` gets past it. */
+  uncommitted: boolean;
+}
+
+export interface CloseTodoResult {
+  item: TodoItem;
+  /** Dependants this close unlocked, exactly as `approveTodo` returns them. */
+  unlocked: TodoItem[];
+  removed: string[];
+  failed: CloseFailure[];
+  closed: TodoClosedWorktree[];
+  dryRun: boolean;
+  /** The argv of every removal, whether it ran or a dry run only planned it. */
+  commands: string[][];
+}
+
+/**
+ * Closes a finished todo: removes its worktrees through Orca, records what Orca did with each
+ * branch, then marks it closed. A removal that fails leaves that path on the todo so a second
+ * close retries only it; every other worktree is still attempted.
+ */
+export function closeTodo(home: string, id: number, opts: CloseTodoOptions = {}): CloseTodoResult {
+  const cmd = opts.cmd ?? orcaCommand();
+  const run = opts.run ?? execOrca;
+  return withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id) as TodoItemWithPreview;
+    if (!CLOSABLE_STATES.includes(item.state)) {
+      throw new Error(`todo #${id} is ${item.state}; only a finished todo (done, approved or cancelled) can be closed (stop the agent in Orca first)`);
+    }
+    const targets = [...new Set(
+      [item.worktreePath, ...(item.worktrees ?? [])]
+        .filter((p): p is string => typeof p === 'string' && p.length > 0),
+    )];
+    const commands = targets.map((p) => worktreeRemovalArgs(p, { force: opts.force, keepBranch: opts.keepBranch }));
+    if (opts.dryRun === true) {
+      return { item, unlocked: [], removed: [], failed: [], closed: [], dryRun: true, commands };
+    }
+    // The preview stack belongs to the worktree, so it goes first, exactly as cancel does it.
+    if (item.preview) {
+      killPreviewWorker(home, item, opts.docker);
+      cleanupPreviewResources(home, item, opts.docker, undefined, (o) => removeProxyRoute(o));
+    }
+    const removed: string[] = [];
+    const failed: CloseFailure[] = [];
+    const closed: TodoClosedWorktree[] = [];
+    for (const target of targets) {
+      const removal = removeWorktree(cmd, run, target, { force: opts.force, keepBranch: opts.keepBranch });
+      if (removal.ok) {
+        removed.push(target);
+        closed.push({ path: target, branchDeleteOutcome: removal.branchDeleteOutcome });
+      } else {
+        failed.push({ path: target, error: removal.error ?? 'Orca từ chối xoá worktree', uncommitted: removal.uncommitted });
+      }
+    }
+    if (removed.length) {
+      const gone = new Set(removed);
+      if (item.worktreePath && gone.has(item.worktreePath)) item.worktreePath = null;
+      item.worktrees = (item.worktrees ?? []).filter((p) => !gone.has(p));
+      // Every close keeps its own verdicts, so a retried partial close still explains both paths.
+      const byPath = new Map((item.closed ?? []).map((entry) => [entry.path, entry]));
+      for (const entry of closed) byPath.set(entry.path, entry);
+      item.closed = [...byPath.values()];
+    }
+    const wasDone = item.state === 'done';
+    if (failed.length === 0) {
+      if (wasDone) item.state = 'approved';
+      item.error = null;
+      // The close is the newer decision; a request typed before it must not revive the todo.
+      item.pendingSend = undefined;
+      item.closedAt = new Date().toISOString();
+      item.worktreePath = null;
+      item.worktrees = [];
+      settleOpenReview(item);
+    } else {
+      item.error = `close: ${failed.length}/${targets.length} worktree chưa xoá — ${failed.map((f) => `${f.path}: ${f.error}`).join('; ')}`;
+    }
+    const unlocked = wasDone && item.state === 'approved'
+      ? queue.items.filter((i) => i.state === 'ready' && i.after.includes(id) && isEligible(i, queue.items))
+      : [];
+    saveTodos(home, queue);
+    // A preview todo keeps its phase, but the close is still a decision worth naming in the journal.
+    if (item.preview && opts.actor) {
+      const phase = projectPreviewState(item, queue);
+      appendJournalEntry(home, {
+        todo: item.id,
+        from: phase,
+        to: phase,
+        actor: opts.actor,
+        reason: failed.length ? 'close:failed' : 'close',
+        round: item.preview.round ?? 0,
+      });
+    }
+    return { item, unlocked, removed, failed, closed, dryRun: false, commands };
   });
 }
 

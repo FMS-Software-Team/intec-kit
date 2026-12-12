@@ -18,7 +18,7 @@ import {
   TIMER_INTERVAL_DEFAULT, TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
   TODO_MAIL_KINDS, TODO_STATES, VERIFY_RUN_STATES,
   type NotifyConfig, type ReviewChannel, type ReviewConfig, type ReviewState,
-  type ReviewVia, type TodoAgentSession, type TodoDefaults,
+  type ReviewVia, type TodoAgentSession, type TodoClosedWorktree, type TodoDefaults,
   type TodoFollowUp, type TodoItem, type TodoMail, type TodoMailKind, type TodoQueue,
   type TodoReview, type TodoState, type TodoTimer, type TodoVerifyResult, type VerifyRunState,
 } from "./types.js";
@@ -254,6 +254,18 @@ function parsePendingSend(value: unknown, where: string): TodoFollowUp & { reaso
   };
 }
 
+function parseClosed(value: unknown, where: string): TodoClosedWorktree[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new Error(`${where} must be a list of removed worktrees`);
+  return value.map((entry, i) => {
+    const o = asRecord(entry, `${where}[${i}]`);
+    return {
+      path: requiredString(o.path, `${where}[${i}].path`),
+      branchDeleteOutcome: optionalString(o.branchDeleteOutcome),
+    };
+  });
+}
+
 function parseFollowUps(value: unknown, where: string): TodoFollowUp[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new Error(`${where} must be a list of follow-ups`);
@@ -487,6 +499,8 @@ function parseItem(raw: unknown, where: string): TodoItem {
   const stoppedAt = optionalString(o.stoppedAt);
   const priority = typeof o.priority === 'number' && Number.isFinite(o.priority) ? o.priority : undefined;
   const preview = parsePreviewData(o.preview, `${where}.preview`);
+  const closedAt = optionalString(o.closedAt);
+  const closed = parseClosed(o.closed, `${where}.closed`);
   return {
     id,
     projects: stringList(o.projects, `${where}.projects`),
@@ -525,6 +539,8 @@ function parseItem(raw: unknown, where: string): TodoItem {
     ...(stopEligibleAt ? { stopEligibleAt } : {}),
     ...(stoppedAt ? { stoppedAt } : {}),
     ...(priority === undefined ? {} : { priority }),
+    ...(closedAt ? { closedAt } : {}),
+    ...(closed.length ? { closed } : {}),
     ...(preview ? { preview } : {}),
   };
 }
@@ -663,6 +679,8 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     error: item.error,
     ...(item.needsInput ? { needsInput: true, question: item.question ?? null } : {}),
     ...(item.followUps?.length ? { followUps: item.followUps } : {}),
+    ...(item.closedAt ? { closedAt: item.closedAt } : {}),
+    ...(item.closed?.length ? { closed: item.closed } : {}),
     ...(item.pendingSend ? { pendingSend: item.pendingSend } : {}),
     ...(item.notifyThread ? { notifyThread: item.notifyThread } : {}),
     ...(item.notified?.length ? { notified: item.notified } : {}),
@@ -769,9 +787,9 @@ export function saveTodos(home: string, queue: TodoQueue): string {
     fs.renameSync(tmp, file);
   } catch (e) {
     if (!closed) {
-      try { fs.closeSync(fd); } catch {}
+      try { fs.closeSync(fd); } catch { /* the write error is the one worth reporting */ }
     }
-    try { fs.rmSync(tmp, { force: true }); } catch {}
+    try { fs.rmSync(tmp, { force: true }); } catch { /* a leftover temp file must not mask the real error */ }
     throw e;
   }
   return file;

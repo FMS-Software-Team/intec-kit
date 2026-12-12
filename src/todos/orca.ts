@@ -104,6 +104,121 @@ export function parseWorktreeCreate(raw: string): WorktreeLaunch {
   };
 }
 
+export interface WorktreeRemoval {
+  ok: boolean;
+  /** Orca's proof about the local branch (`deleted`, `preserved`, …); null when it reported none. */
+  branchDeleteOutcome: string | null;
+  /** Orca refused because the checkout still has uncommitted or untracked work. */
+  uncommitted: boolean;
+  error: string | null;
+}
+
+/**
+ * Text Orca prints when it refuses a removal over local work. It raises a plain Error for this
+ * case (no error code), so the message is the only thing that tells it apart from other failures.
+ */
+const DIRTY_WORKTREE_PATTERNS: readonly RegExp[] = [
+  /uncommitted or untracked changes/i,
+  /working trees containing submodules cannot be moved or removed/i,
+];
+
+export function isDirtyWorktreeRefusal(message: string): boolean {
+  return DIRTY_WORKTREE_PATTERNS.some((pattern) => pattern.test(message));
+}
+
+/** `orca worktree rm` for one path; the branch is only attempted when the caller does not keep it. */
+export function worktreeRemovalArgs(
+  worktreePath: string,
+  opts: { force?: boolean; keepBranch?: boolean } = {},
+): string[] {
+  return [
+    'worktree', 'rm', '--worktree', `path:${worktreePath}`,
+    ...(opts.force ? ['--force'] : []),
+    ...(opts.keepBranch ? [] : ['--delete-branch']),
+    '--json',
+  ];
+}
+
+/** The JSON object a command printed, even when git's own stderr came first. */
+function lastJsonObject(raw: string): Record<string, unknown> | null {
+  const parse = (text: string): Record<string, unknown> | null => {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const whole = parse(trimmed);
+  if (whole) return whole;
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  return start >= 0 && end > start ? parse(trimmed.slice(start, end + 1)) : null;
+}
+
+/** The removal a raw reply describes, or null when the text carries no JSON at all. */
+function readWorktreeRemoval(raw: string): WorktreeRemoval | null {
+  const parsed = lastJsonObject(raw);
+  if (!parsed) return null;
+  if (parsed.ok === false) {
+    const message = errorMessageOf(parsed);
+    return { ok: false, branchDeleteOutcome: null, uncommitted: isDirtyWorktreeRefusal(message), error: message };
+  }
+  const result = obj(parsed.result ?? parsed);
+  return {
+    ok: true,
+    branchDeleteOutcome: text(result.branchDeleteOutcome) ?? (result.branchDeleted === true ? 'deleted' : null),
+    uncommitted: false,
+    error: null,
+  };
+}
+
+/** Reads one `worktree rm --json` reply; a reply without JSON is an older host that just worked. */
+export function parseWorktreeRemoval(raw: string): WorktreeRemoval {
+  return readWorktreeRemoval(raw) ?? { ok: true, branchDeleteOutcome: null, uncommitted: false, error: null };
+}
+
+/** The three strings `execFileSync` attaches to a failed command, without its command-line prefix. */
+function commandOutput(e: unknown): { stderr: string; stdout: string; message: string } {
+  const o = (e && typeof e === 'object' ? e : {}) as { stderr?: unknown; stdout?: unknown; message?: unknown };
+  const asText = (value: unknown): string => {
+    if (typeof value === 'string') return value.trim();
+    if (value instanceof Uint8Array) return Buffer.from(value).toString('utf-8').trim();
+    return '';
+  };
+  const message = asText(o.message)
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('Command failed:'))
+    .join('\n')
+    .trim();
+  return { stderr: asText(o.stderr), stdout: asText(o.stdout), message };
+}
+
+/** Never throws: a refusal is a value, because one failed worktree must not stop the others. */
+export function removeWorktree(
+  cmd: string,
+  run: OrcaRun,
+  worktreePath: string,
+  opts: { force?: boolean; keepBranch?: boolean } = {},
+): WorktreeRemoval {
+  try {
+    return parseWorktreeRemoval(run(cmd, worktreeRemovalArgs(worktreePath, opts)));
+  } catch (e) {
+    // A refused removal may still print its JSON; take the first reply that carries one.
+    const output = commandOutput(e);
+    for (const raw of [output.stderr, output.stdout, output.message]) {
+      const reply = readWorktreeRemoval(raw);
+      if (reply) return reply;
+    }
+    const error = output.stderr || output.message;
+    return { ok: false, branchDeleteOutcome: null, uncommitted: isDirtyWorktreeRefusal(error), error };
+  }
+}
+
 export interface ExtraRepo {
   name: string;
   path: string;

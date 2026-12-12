@@ -36,6 +36,16 @@ export interface TodoVerifyResult {
   startedAt?: string;
 }
 
+/**
+ * One worktree `intec todo close` removed, with Orca's verdict on its local branch. Absent on a
+ * todo that was never closed, so a queue written before closing existed still loads.
+ */
+export interface TodoClosedWorktree {
+  path: string;
+  /** `deleted`, `skipped`, `preserved`, `checked-out`, `not-found`, `detached`, or null (no proof). */
+  branchDeleteOutcome: string | null;
+}
+
 /** One request handed to a finished worker, kept so the queue explains why it runs again. */
 export interface TodoFollowUp {
   at: string;
@@ -172,6 +182,10 @@ export interface TodoItem {
   question?: string | null;
   /** Work handed to the same worktree after the first run, oldest first. */
   followUps?: TodoFollowUp[];
+  /** When `intec todo close` removed the worktrees; absent while the todo still owns one. */
+  closedAt?: string;
+  /** What Orca did with each worktree of the close, so the branch verdict stays readable. */
+  closed?: TodoClosedWorktree[];
   /**
    * A follow-up that was typed while no slot was free: it waits here instead of being refused, and
    * the next `todo run` that finds a slot sends it exactly once. One request per todo.
