@@ -128,12 +128,25 @@ export function setTodoPriority(todoId: number, priority: number): Promise<TodoP
   });
 }
 
+export interface TodoCloseResponse {
+  ok: true;
+  item: unknown;
+  unlocked: { id: number; name: string }[];
+  removed: string[];
+  closed: { path: string; branchDeleteOutcome: string | null }[];
+}
+
 export const api = {
   state: () => request<Snapshot>('/api/state'),
   stateMarkdown: () => requestText('/api/state.md'),
   models: (refresh = false) => request<ModelCache>(`/api/models${refresh ? '?refresh=1' : ''}`),
   approve: (id: number) => request<{ ok: true; item: unknown; unlocked: { id: number; name: string }[] }>(`/api/todos/${id}/approve`, { method: 'POST', body: '{}' }),
   cancel: (id: number) => request<{ ok: true; item: unknown }>(`/api/todos/${id}/cancel`, { method: 'POST', body: '{}' }),
+  close: (id: number, opts: { force?: boolean; keepBranch?: boolean } = {}) =>
+    request<TodoCloseResponse>(`/api/todos/${id}/close`, {
+      method: 'POST',
+      body: JSON.stringify({ force: opts.force === true, keepBranch: opts.keepBranch === true }),
+    }),
   retry: (id: number) => request<{ ok: true; item: unknown }>(`/api/todos/${id}/retry`, { method: 'POST', body: '{}' }),
   send: (id: number, text: string) => request<{ ok: true }>(`/api/todos/${id}/send`, { method: 'POST', body: JSON.stringify({ text }) }),
   addProject: (body: Record<string, unknown>) => request<{ ok: true; entry: { name: string } }>('/api/projects', { method: 'POST', body: JSON.stringify(body) }),

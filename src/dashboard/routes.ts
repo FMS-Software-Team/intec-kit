@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import type http from "node:http";
 import path from "node:path";
-import { approveTodo, cancelTodo, retryTodo, setQueuePaused, setTodoPriority, updateQueueSettings } from "../todos.js";
+import { approveTodo, cancelTodo, closeTodo, retryTodo, setQueuePaused, setTodoPriority, updateQueueSettings } from "../todos.js";
 import type { CapacityMonitor } from "../capacity.js";
 import { loadBasicAuthCredentials } from "../preview-config.js";
 import { loadTodosTolerant } from "../preview-lifecycle.js";
@@ -258,6 +258,54 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
       ctx.broadcast(true);
     } catch (e) {
       sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  /** `close` removes worktrees, so it reads a body: `{ force?, keepBranch? }`. */
+  async function handleCloseTodo(id: number, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    try {
+      const body = await readBody(req);
+      const result = closeTodo(ctx.home, id, {
+        force: body.force === true,
+        keepBranch: body.keepBranch === true,
+        actor: "dashboard",
+        cmd: ctx.cmd,
+        run: ctx.run,
+      });
+      ctx.broadcast(true);
+      if (result.failed.length > 0) {
+        // A partial close already removed the other worktrees; the failures stay on the todo.
+        sendApiError(
+          res,
+          409,
+          "CONFLICT",
+          result.item.error ?? "could not remove every worktree",
+          {
+            removed: result.removed,
+            failed: result.failed,
+            uncommitted: result.failed.some((failure) => failure.uncommitted),
+          },
+        );
+        return;
+      }
+      sendJson(res, 200, {
+        schemaVersion: "1",
+        ok: true,
+        item: result.item,
+        unlocked: result.unlocked,
+        removed: result.removed,
+        closed: result.closed,
+      });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      const notFound = message.includes("no todo #");
+      const refused = /only a finished todo/.test(message);
+      sendApiError(
+        res,
+        notFound ? 404 : 400,
+        notFound ? "NOT_FOUND" : refused ? "INVALID_TRANSITION" : "BAD_REQUEST",
+        message,
+      );
     }
   }
 
@@ -746,10 +794,11 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
       return;
     }
 
-    const todoAction = /^\/api\/todos\/(\d+)\/(approve|cancel|retry|send)$/.exec(url.pathname);
+    const todoAction = /^\/api\/todos\/(\d+)\/(approve|cancel|retry|send|close)$/.exec(url.pathname);
     if (req.method === "POST" && todoAction) {
       const id = Number(todoAction[1]);
       if (todoAction[2] === "send") void handleSendTodo(id, req, res);
+      else if (todoAction[2] === "close") void handleCloseTodo(id, req, res);
       else void handlePostTodos(id, todoAction[2], res);
       return;
     }

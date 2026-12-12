@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
-  AlertTriangle, Check, CheckCircle2, CircleDashed, Copy, ExternalLink, Eye, EyeOff, FileText, Loader2, RefreshCw, Send, ShieldAlert, X,
+  AlertTriangle, Archive, Check, CheckCircle2, CircleDashed, Copy, ExternalLink, Eye, EyeOff, FileText, Loader2, RefreshCw, Send, ShieldAlert, X,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { jiraKey } from '../lib/dashboard';
@@ -36,6 +36,9 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
   const toast = useToast();
   const [confirmApprove, setConfirmApprove] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [confirmClose, setConfirmClose] = useState(false);
+  const [confirmForceClose, setConfirmForceClose] = useState(false);
+  const [closeError, setCloseError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [sending, setSending] = useState(false);
   const [request, setRequest] = useState('');
@@ -56,6 +59,9 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
   useEffect(() => {
     setConfirmApprove(false);
     setConfirmCancel(false);
+    setConfirmClose(false);
+    setConfirmForceClose(false);
+    setCloseError(null);
     setError(null);
     setUnlocked(null);
     setRequest('');
@@ -92,6 +98,10 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
   const canRetry = todo.state === 'failed' || (todo.state === 'blocked' && Boolean(preview));
   const canCancel = ['ready', 'failed', 'blocked', 'done'].includes(todo.state)
     || (Boolean(preview) && todo.state !== 'approved' && todo.state !== 'cancelled');
+  // Closing is for a settled todo that still owns a worktree; Orca does the removal.
+  const closePaths = [todo.worktreePath, ...(todo.worktrees ?? [])]
+    .filter((worktree): worktree is string => Boolean(worktree));
+  const canClose = ['done', 'approved', 'cancelled'].includes(todo.state) && closePaths.length > 0;
   const configuredModel = run?.configuredModel ?? todo.runner?.model ?? todo.model;
   const actualModel = run?.model ?? null;
   const modelDrift = Boolean(configuredModel && actualModel && configuredModel !== actualModel);
@@ -135,6 +145,39 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
       const msg = e instanceof ApiError ? e.message : String(e);
       setError(msg);
       toast.push(msg, 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function closeWorktrees(force: boolean): Promise<void> {
+    if (!todo) return;
+    setBusy(true);
+    setCloseError(null);
+    try {
+      const result = await api.close(todo.id, { force });
+      setConfirmClose(false);
+      setConfirmForceClose(false);
+      toast.push(
+        result.unlocked.length > 0
+          ? `Đã đóng #${todo.id}, xoá ${result.removed.length} worktree và mở khoá ${result.unlocked.length} todo`
+          : `Đã đóng #${todo.id}, xoá ${result.removed.length} worktree`,
+        'success',
+      );
+      onRefresh();
+    } catch (e) {
+      const msg = e instanceof ApiError ? e.message : String(e);
+      setCloseError(msg);
+      const details = e instanceof ApiError ? e.details : undefined;
+      // A partial close already removed some worktrees, so the list must redraw before the retry.
+      if (Array.isArray(details?.removed) && details.removed.length > 0) onRefresh();
+      // Orca refused over local work: offer the force pass only then, never by default.
+      if (details?.uncommitted === true && !force) {
+        setConfirmClose(false);
+        setConfirmForceClose(true);
+      } else {
+        toast.push(msg, 'error');
+      }
     } finally {
       setBusy(false);
     }
@@ -260,6 +303,11 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
               {canCancel ? (
                 <Button variant="danger" size="sm" disabled={busy} onClick={() => setConfirmCancel(true)}>
                   <X size={13} /> Huỷ
+                </Button>
+              ) : null}
+              {canClose ? (
+                <Button variant="default" size="sm" disabled={busy} onClick={() => setConfirmClose(true)}>
+                  <Archive size={13} /> Đóng worktree
                 </Button>
               ) : null}
               <Button variant="ghost" size="sm" onClick={copySummaryMarkdown}>
@@ -621,6 +669,68 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
               </li>
             ))
           )}
+        </ul>
+      </Dialog>
+
+      <Dialog
+        open={confirmClose}
+        onClose={() => setConfirmClose(false)}
+        title={`Đóng worktree của #${todo.id}?`}
+        description="Orca sẽ xoá worktree và nhánh local đã merge của todo này."
+        footer={
+          <>
+            <Button variant="ghost" size="sm" onClick={() => setConfirmClose(false)}>
+              Giữ lại
+            </Button>
+            <Button variant="primary" size="sm" disabled={busy} onClick={() => void closeWorktrees(false)}>
+              Đóng worktree
+            </Button>
+          </>
+        }
+      >
+        <p className="text-xs text-ink-dim">
+          Các worktree sẽ bị xoá khỏi Orca; nhánh local chỉ bị xoá khi Orca chứng minh được nhánh đã merge.
+        </p>
+        <ul className="mt-2 space-y-1.5 text-xs">
+          {closePaths.map((path) => (
+            <li key={path} className="break-all rounded-md border border-line bg-sunken px-2.5 py-1.5 font-mono text-ink-dim">
+              {path}
+            </li>
+          ))}
+        </ul>
+        {dependents.length > 0 && todo.state === 'done' ? (
+          <p className="mt-2 text-xs text-ink-faint">
+            Đóng cũng duyệt todo này, mở khoá {dependents.length} todo đang chờ nó.
+          </p>
+        ) : null}
+        {closeError ? <p className="mt-2 text-xs text-danger">{closeError}</p> : null}
+      </Dialog>
+
+      <Dialog
+        open={confirmForceClose}
+        onClose={() => setConfirmForceClose(false)}
+        title="Worktree còn thay đổi chưa commit"
+        description="Orca từ chối xoá vì worktree còn thay đổi chưa commit hoặc chưa track."
+        footer={
+          <>
+            <Button variant="ghost" size="sm" onClick={() => setConfirmForceClose(false)}>
+              Để sau
+            </Button>
+            <Button variant="danger" size="sm" disabled={busy} onClick={() => void closeWorktrees(true)}>
+              Vẫn xoá, mất phần chưa commit
+            </Button>
+          </>
+        }
+      >
+        <p className="text-xs text-danger">
+          Xoá cưỡng bức sẽ bỏ toàn bộ thay đổi và file chưa track trong các worktree dưới đây. Không hoàn tác được.
+        </p>
+        <ul className="mt-2 space-y-1.5 text-xs">
+          {closePaths.map((path) => (
+            <li key={path} className="break-all rounded-md border border-line bg-sunken px-2.5 py-1.5 font-mono text-ink-dim">
+              {path}
+            </li>
+          ))}
         </ul>
       </Dialog>
 

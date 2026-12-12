@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,7 +11,8 @@ import {
   defaultName,
   buildNotificationText, DEFAULT_NOTIFY_PROMPT, NOTIFY_PROMPT_MAX_CHARS,
   findAgent, isEligible, isWithinWindow, listAgents, loadTodos, MISSING_MODEL_ERROR, notificationSendId,
-  parseWorktreeCreate, pendingNotifications, resolveNotifyPrompt, resolveTimer, SEND_ID_PATTERN, todosPath,
+  parseWorktreeCreate, pendingNotifications, resolveNotifyPrompt, resolveTimer, SEND_ID_PATTERN, todosPath, closeTodo,
+  parseWorktreeRemoval, removeWorktree, isDirtyWorktreeRefusal,
   reconcileQueue, reconcileReviewChildren, retryLaunchId, retryTodo, reviewsToStart, reviewLockPath,
   runQueue, saveTodos, unblockTodo, resolveNotifyMaxAttempts,
   resolveRunner, resolveReviewer, maxParallelReviews, reviewLogPath, warnLegacyModelFields,
@@ -481,6 +482,221 @@ describe('state changes', () => {
     queue.items[0].state = 'done';
     saveTodos(home, queue);
     expect(pendingNotifications(loadTodos(home)).map((e) => e.key)).toEqual(['done#0']);
+  });
+});
+
+describe('close a finished todo', () => {
+  const wt = (name: string): string => path.join(home, 'wt', name);
+  const CLEAN = JSON.stringify({ ok: true, result: { branchDeleted: true, branchDeleteOutcome: 'deleted' } });
+
+  /** A stand-in for `orca worktree rm`: records argv, and can refuse one path. */
+  function fakeRemove(calls: string[][], refuse: (worktreePath: string) => string | null = () => null): OrcaRun {
+    return (_cmd, args) => {
+      calls.push(args);
+      if (args[0] !== 'worktree' || args[1] !== 'rm') throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+      const worktreePath = String(args[args.indexOf('--worktree') + 1]).replace(/^path:/, '');
+      const refusal = refuse(worktreePath);
+      if (refusal) throw Object.assign(new Error(refusal), { stdout: '' });
+      return CLEAN;
+    };
+  }
+
+  it('removes every worktree, approves a done todo and unlocks its dependants', () => {
+    seed([
+      baseItem(1, { state: 'done', worktreePath: wt('a'), branch: 'feat/a' }),
+      baseItem(2, { after: [1] }),
+    ]);
+    const calls: string[][] = [];
+    const result = closeTodo(home, 1, { run: fakeRemove(calls) });
+    expect(calls).toEqual([
+      ['worktree', 'rm', '--worktree', `path:${wt('a')}`, '--delete-branch', '--json'],
+    ]);
+    expect(result.removed).toEqual([wt('a')]);
+    expect(result.failed).toEqual([]);
+    expect(result.item.state).toBe('approved');
+    expect(result.item.worktreePath).toBeNull();
+    expect(result.item.worktrees).toEqual([]);
+    expect(result.item.closedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(result.item.closed).toEqual([{ path: wt('a'), branchDeleteOutcome: 'deleted' }]);
+    expect(result.unlocked.map((i) => i.id)).toEqual([2]);
+    const saved = loadTodos(home).items[0];
+    expect(saved.state).toBe('approved');
+    expect(saved.worktreePath).toBeNull();
+    expect(saved.closedAt).toBe(result.item.closedAt);
+  });
+
+  it('keeps the branch with keepBranch and passes force only when asked', () => {
+    seed([
+      baseItem(1, { state: 'approved', worktreePath: wt('a') }),
+      baseItem(2, { state: 'approved', worktreePath: wt('b') }),
+    ]);
+    const calls: string[][] = [];
+    closeTodo(home, 1, { run: fakeRemove(calls), keepBranch: true });
+    expect(calls[0]).toEqual(['worktree', 'rm', '--worktree', `path:${wt('a')}`, '--json']);
+    closeTodo(home, 2, { run: fakeRemove(calls), force: true });
+    expect(calls[1]).toContain('--force');
+    expect(calls[1]).toContain('--delete-branch');
+  });
+
+  it('keeps only the worktree Orca refused, and a second close retries just that path', () => {
+    seed([baseItem(1, { state: 'done', worktreePath: wt('main'), worktrees: [wt('extra')] })]);
+    const calls: string[][] = [];
+    const dirty = fakeRemove(calls, (p) => (p === wt('extra') ? 'Worktree has uncommitted or untracked changes.' : null));
+    const result = closeTodo(home, 1, { run: dirty });
+    expect(result.removed).toEqual([wt('main')]);
+    expect(result.failed).toHaveLength(1);
+    expect(result.failed[0]).toMatchObject({ path: wt('extra'), uncommitted: true });
+    expect(result.failed[0]?.error).toMatch(/uncommitted/);
+    // Not closed yet: the state and closedAt only change once every worktree is gone.
+    expect(result.item.state).toBe('done');
+    expect(result.item.worktreePath).toBeNull();
+    expect(result.item.worktrees).toEqual([wt('extra')]);
+    expect(result.item.closedAt).toBeUndefined();
+    expect(result.item.error).toMatch(/1\/2 worktree/);
+    expect(loadTodos(home).items[0].worktrees).toEqual([wt('extra')]);
+
+    const retry: string[][] = [];
+    const second = closeTodo(home, 1, { run: fakeRemove(retry), force: true });
+    expect(retry.map((args) => args[args.indexOf('--worktree') + 1])).toEqual([`path:${wt('extra')}`]);
+    expect(second.item.state).toBe('approved');
+    expect(second.item.error).toBeNull();
+    expect(second.item.worktrees).toEqual([]);
+    expect(second.item.closedAt).toBeTruthy();
+    // Both verdicts survive, so `show` still explains the first pass.
+    expect(second.item.closed?.map((entry) => entry.path).sort()).toEqual([wt('extra'), wt('main')].sort());
+  });
+
+  it('refuses a todo whose work is not settled', () => {
+    seed([
+      baseItem(1, { state: 'running', worktreePath: wt('a') }),
+      baseItem(2, { state: 'ready' }),
+      baseItem(3, { state: 'dispatching', worktreePath: wt('c') }),
+    ]);
+    for (const id of [1, 2, 3]) {
+      expect(() => closeTodo(home, id, { run: fakeRemove([]) })).toThrow(/only a finished todo/);
+    }
+    expect(loadTodos(home).items.map((i) => i.worktreePath)).toEqual([wt('a'), null, wt('c')]);
+  });
+
+  it('prints the plan and saves nothing on a dry run', () => {
+    seed([baseItem(1, { state: 'done', worktreePath: wt('a'), worktrees: [wt('b')] })]);
+    const before = fs.readFileSync(todosPath(home), 'utf-8');
+    const calls: string[][] = [];
+    const result = closeTodo(home, 1, { run: fakeRemove(calls), dryRun: true });
+    expect(calls).toEqual([]);
+    expect(result.dryRun).toBe(true);
+    expect(result.commands).toEqual([
+      ['worktree', 'rm', '--worktree', `path:${wt('a')}`, '--delete-branch', '--json'],
+      ['worktree', 'rm', '--worktree', `path:${wt('b')}`, '--delete-branch', '--json'],
+    ]);
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).toBe(before);
+    expect(loadTodos(home).items[0].state).toBe('done');
+  });
+
+  it('reads a reworded dirty refusal as local work', () => {
+    expect(isDirtyWorktreeRefusal('fatal: cannot remove: untracked files present')).toBe(true);
+    expect(isDirtyWorktreeRefusal('Worktree has uncommitted changes.')).toBe(true);
+    expect(isDirtyWorktreeRefusal('worktrees containing submodules cannot be moved or removed')).toBe(true);
+    expect(isDirtyWorktreeRefusal('worktree not found')).toBe(false);
+  });
+
+  it('keeps the first closedAt when an already clean todo is closed again', () => {
+    seed([baseItem(1, { state: 'approved', worktreePath: wt('a') })]);
+    const first = closeTodo(home, 1, { run: fakeRemove([]) });
+    expect(first.item.closedAt).toBeTruthy();
+    const second = closeTodo(home, 1, { run: fakeRemove([]) });
+    expect(second.removed).toEqual([]);
+    expect(second.item.state).toBe('approved');
+    expect(second.item.closedAt).toBe(first.item.closedAt);
+  });
+
+  it('loads an old queue that has neither closedAt nor closed', () => {
+    fs.mkdirSync(path.dirname(todosPath(home)), { recursive: true });
+    fs.writeFileSync(todosPath(home), YAML.stringify({
+      version: 1,
+      maxParallel: 2,
+      items: [{
+        id: 1, projects: ['be'], agent: 'pi', name: 'old', brief: 'Objective: old', after: [],
+        state: 'approved', createdAt: '2026-11-01T00:00:00.000Z',
+      }],
+    }));
+    const item = loadTodos(home).items[0];
+    expect(item.state).toBe('approved');
+    expect(item.closedAt).toBeUndefined();
+    expect(item.closed).toBeUndefined();
+  });
+
+  it('reads Orca branch verdicts and a dirty refusal from the JSON reply', () => {
+    expect(parseWorktreeRemoval(CLEAN).branchDeleteOutcome).toBe('deleted');
+    expect(parseWorktreeRemoval(JSON.stringify({ ok: true, result: { branchDeleteOutcome: 'preserved' } })).branchDeleteOutcome)
+      .toBe('preserved');
+    expect(parseWorktreeRemoval(JSON.stringify({ ok: true, result: {} })).branchDeleteOutcome).toBeNull();
+    // An older host prints no JSON at all; finishing without one is still a successful removal.
+    expect(parseWorktreeRemoval('').ok).toBe(true);
+    const dirty = parseWorktreeRemoval(JSON.stringify({
+      ok: false,
+      error: { code: 'runtime_error', message: 'Worktree has uncommitted or untracked changes.' },
+    }));
+    expect(dirty).toMatchObject({ ok: false, uncommitted: true });
+    const other = parseWorktreeRemoval(JSON.stringify({ ok: false, error: { code: 'worktree_not_found', message: 'no such worktree' } }));
+    expect(other).toMatchObject({ ok: false, uncommitted: false });
+    // A thrown command keeps only the reason, never the `Command failed: …` line execFileSync adds.
+    const thrown = Object.assign(
+      new Error('Command failed: fake-orca worktree rm\nWorktree has uncommitted or untracked changes.'),
+      { stderr: 'Worktree has uncommitted or untracked changes.\n' },
+    );
+    expect(removeWorktree('fake-orca', () => { throw thrown; }, wt('x'))).toEqual({
+      ok: false,
+      branchDeleteOutcome: null,
+      uncommitted: true,
+      error: 'Worktree has uncommitted or untracked changes.',
+    });
+  });
+
+  it('the CLI close --dry-run prints the plan; a settled-state refusal throws', () => {
+    seed([baseItem(1, { state: 'done', worktreePath: wt('a') }), baseItem(2, { state: 'running', worktreePath: wt('b') })]);
+    const logs: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((line: unknown) => { logs.push(String(line)); });
+    try {
+      todoCommand(home, { 'dry-run': true }, ['close', '1']);
+      expect(() => todoCommand(home, {}, ['close', '2'])).toThrow(/only a finished todo/);
+    } finally {
+      log.mockRestore();
+    }
+    expect(logs.join('\n')).toContain('dry run');
+    expect(logs.join('\n')).toContain(`path:${wt('a')}`);
+    expect(loadTodos(home).items[0].state).toBe('done');
+  });
+
+  it('the CLI close exits non-zero when one worktree cannot be removed', () => {
+    seed([baseItem(1, { state: 'done', worktreePath: wt('main'), worktrees: [wt('extra')] })]);
+    // A fake Orca binary at the process boundary, so the CLI's own runner is what runs.
+    const script = path.join(home, 'fake-orca');
+    fs.writeFileSync(script, [
+      '#!/usr/bin/env node',
+      'const args = process.argv.slice(2);',
+      'const target = String(args[args.indexOf("--worktree") + 1]).replace(/^path:/, "");',
+      'if (target.includes("extra")) {',
+      '  process.stderr.write("Worktree has uncommitted or untracked changes.\\n");',
+      '  process.exit(1);',
+      '}',
+      `process.stdout.write(${JSON.stringify(CLEAN)});`,
+    ].join('\n'));
+    fs.chmodSync(script, 0o755);
+    process.env.ORCA_CLI_COMMAND = script;
+    const logs: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((line: unknown) => { logs.push(String(line)); });
+    try {
+      todoCommand(home, {}, ['close', '1']);
+    } finally {
+      log.mockRestore();
+    }
+    expect(process.exitCode).toBe(1);
+    process.exitCode = 0;
+    expect(logs.join('\n')).toMatch(/LỖI/);
+    expect(logs.join('\n')).toMatch(/--force/);
+    expect(logs.join('\n')).not.toContain('Command failed:');
+    expect(loadTodos(home).items[0].worktrees).toEqual([wt('extra')]);
   });
 });
 

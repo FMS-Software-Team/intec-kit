@@ -3,7 +3,7 @@ import { csvFlag } from '../args.js';
 import { renderTable } from '../table.js';
 import { loadRegistry, type ProjectRegistry } from '../projects.js';
 import {
-  addTodo, approveTodo, cancelTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile, requireTodo,
+  addTodo, approveTodo, cancelTodo, closeTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile, requireTodo,
   replyTodo, resolveReviewer, resolveRunner, resolveTimer, retryTodo, reviewTodo, runQueue, sendTodo,
   startReviewAttempt, todosNeedingInput, todosPath, todoShowLines, unblockTodo, updateQueueSettings,
   verifyConfigOf, verifyTodo, waitForTodos, REVIEW_DEFAULT_ROUNDS, REVIEW_MAX_ROUNDS,
@@ -59,6 +59,9 @@ commands:
   retry <id>            requeue a failed todo
   cancel <id>           cancel a ready/failed/blocked/done todo
   approve <id>          mark a done todo reviewed+merged, unlocking its dependents
+  close <id>            remove the todo's worktrees through Orca, then mark it closed
+                        [--force] [--keep-branch] [--dry-run] [--json]
+                        only done/approved/cancelled; a failed worktree stays for a retry
   unblock <id>          requeue a blocked todo
   wait <id[,id]>        block until the todos finish: exit 0 done/approved,
                         2 failed/cancelled/blocked, 3 timeout, 4 an agent waits for you
@@ -538,6 +541,53 @@ function todoApprove(home: string, arg: string | undefined): void {
   for (const next of unlocked) console.log(`  unlocked #${next.id} (${next.name}) — ready to dispatch`);
 }
 
+/** `intec todo close`: the whole close, or the planned argv when `--dry-run` is passed. */
+function todoClose(home: string, arg: string | undefined, flags: Record<string, string | boolean>): void {
+  const usage = 'usage: intec todo close <id> [--force] [--keep-branch] [--dry-run] [--json]';
+  const id = parseTodoId(arg, usage);
+  const result = closeTodo(home, id, {
+    force: flags.force === true,
+    keepBranch: flags['keep-branch'] === true,
+    dryRun: flags['dry-run'] === true,
+    actor: 'cli',
+  });
+  const failed = result.failed.length > 0;
+  if (flags.json === true) {
+    console.log(JSON.stringify({
+      id: result.item.id,
+      state: result.item.state,
+      dryRun: result.dryRun,
+      closedAt: result.item.closedAt ?? null,
+      removed: result.removed,
+      failed: result.failed,
+      closed: result.closed,
+      unlocked: result.unlocked.map((i) => ({ id: i.id, name: i.name })),
+      commands: result.commands,
+      error: result.item.error,
+    }, null, 2));
+    if (failed) process.exitCode = 1;
+    return;
+  }
+  if (result.dryRun) {
+    console.log(`close #${result.item.id} (${result.item.name}) — dry run, chưa chạy lệnh nào`);
+    if (result.commands.length === 0) console.log('  todo này không còn worktree nào để xoá');
+    for (const command of result.commands) console.log(`  orca-ide ${command.join(' ')}`);
+    return;
+  }
+  console.log(`close #${result.item.id} (${result.item.name}) → ${result.item.state}`);
+  if (result.commands.length === 0) console.log('  không còn worktree nào để xoá');
+  for (const path of result.removed) {
+    const outcome = result.closed.find((entry) => entry.path === path)?.branchDeleteOutcome ?? null;
+    console.log(`  đã xoá ${path}${outcome ? ` · branch: ${outcome}` : ''}`);
+  }
+  for (const failure of result.failed) {
+    console.log(`  LỖI ${failure.path}: ${failure.error}`);
+    if (failure.uncommitted) console.log('    còn thay đổi chưa commit; thêm --force để xoá luôn phần việc đó');
+  }
+  for (const next of result.unlocked) console.log(`  unlocked #${next.id} (${next.name}) — ready to dispatch`);
+  if (failed) process.exitCode = 1;
+}
+
 /** Exit codes `todo wait` returns, so a coordinator can branch without parsing output. */
 export const WAIT_EXIT_CODES: Record<WaitOutcome, number> = { done: 0, failed: 2, timeout: 3, 'needs-input': 4 };
 
@@ -648,6 +698,9 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       return;
     case 'approve':
       todoApprove(home, arg);
+      return;
+    case 'close':
+      todoClose(home, arg, flags);
       return;
     case 'wait':
       return todoWait(home, flags, positional.slice(1));

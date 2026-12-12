@@ -380,12 +380,64 @@ Response (`200`):
 
 ---
 
+### `POST /api/todos/:id/close`
+
+Closes a finished todo: removes each of its worktrees through Orca (`worktree rm --json`, with `--delete-branch` unless `keepBranch`), records what Orca proved about each local branch, then marks the todo closed (`done → approved`, `approved`/`cancelled` unchanged). Requires `done`, `approved` or `cancelled`; a running todo must be stopped in Orca first.
+
+Request body (both fields optional):
+
+```json
+{
+  "force": false,
+  "keepBranch": false
+}
+```
+
+- `force: true` discards uncommitted and untracked work in the worktree (Orca refuses without it).
+- `keepBranch: true` keeps the local branch even when Orca can prove it was merged.
+
+Response (`200`, every worktree removed):
+
+```json
+{
+  "schemaVersion": "1",
+  "ok": true,
+  "item": { "id": 116, "state": "approved", "worktreePath": null, "worktrees": [], "closedAt": "2026-12-12T04:31:00.000Z" },
+  "unlocked": [{ "id": 117, "name": "next job" }],
+  "removed": ["/home/me/.orca/worktrees/be/todo-116"],
+  "closed": [{ "path": "/home/me/.orca/worktrees/be/todo-116", "branchDeleteOutcome": "deleted" }]
+}
+```
+
+Partial failure (`409`): worktrees that were removed are already gone from the todo, the failed paths stay on it so a second `close` retries only them:
+
+```json
+{
+  "schemaVersion": "1",
+  "ok": false,
+  "error": {
+    "code": "CONFLICT",
+    "message": "close: 1/2 worktree chưa xoá — /path: Worktree has uncommitted or untracked changes.",
+    "details": {
+      "removed": ["/path/one"],
+      "failed": [{ "path": "/path/two", "error": "Worktree has uncommitted or untracked changes.", "uncommitted": true }],
+      "uncommitted": true
+    }
+  }
+}
+```
+
+`uncommitted: true` is the signal the dashboard uses to offer a second, force confirmation. A state that cannot be closed returns `400` with `code: "INVALID_TRANSITION"`; an unknown todo returns `404` with `code: "NOT_FOUND"`.
+
+---
+
 ### Existing Todo Action Endpoints
 
 - `POST /api/todos/:id/approve` — marks `done` todo `approved`, returns `{ ok: true, item, unlocked }`.
 - `POST /api/todos/:id/cancel` — cancels any todo except `approved`/`merged`; if a preview build is active, kills the build worker and container within `<= 30s` and logs to `preview-journal.jsonl`.
 - `POST /api/todos/:id/retry` — retries a `failed` todo (or unblocks a `preview:` todo in `blocked` state back to `queued`, preserving worktree/branch/PR and resetting counters per lifecycle rules).
 - `POST /api/todos/:id/send` — sends follow-up instructions `{ "text": "..." }`.
+- `POST /api/todos/:id/close` — removes the todo's worktrees through Orca and marks it closed; see the section above for its structured error shape.
 - `GET /api/events` — Server-Sent Events (`message` snapshot frames matching `/api/state` keys + `capacity` frames).
 
 ---
