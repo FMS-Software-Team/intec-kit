@@ -2,16 +2,18 @@
  * Pure dirty-state comparison for the Cài đặt form, so the sticky save bar and the status line
  * cannot disagree and the rule can be tested without a DOM.
  */
+export type SettingsEffort = '' | 'low' | 'medium' | 'high';
+
 export interface SettingsDraft {
   maxParallel: string;
   model: string | null;
-  effort: string;
+  effort: SettingsEffort;
   notifyThread: string;
   reviewEnabled: boolean;
   reviewRounds: string;
   reviewAgent: string;
   reviewModel: string | null;
-  reviewEffort: string;
+  reviewEffort: SettingsEffort;
   intervalSeconds: string;
   runWindow: string;
 }

@@ -133,13 +133,13 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
   function applyDraft(next: SettingsDraft): void {
     setMaxParallel(next.maxParallel);
     setModel(next.model);
-    setEffort(next.effort as Effort);
+    setEffort(next.effort);
     setNotifyThread(next.notifyThread);
     setReviewEnabled(next.reviewEnabled);
     setReviewRounds(next.reviewRounds);
     setReviewAgent(next.reviewAgent);
     setReviewModel(next.reviewModel);
-    setReviewEffort(next.reviewEffort as Effort);
+    setReviewEffort(next.reviewEffort);
     setIntervalSeconds(next.intervalSeconds);
     setRunWindow(next.runWindow);
   }
@@ -696,7 +696,7 @@ function McpSection() {
 
   const command = `claude mcp add --transport http intec ${endpoint} --header "Authorization: Bearer ${fresh ?? '<token>'}"`;
   return (
-    <section className="space-y-4">
+    <section id="settings-mcp" className="scroll-mt-20 space-y-4">
       <SectionHead title="MCP" />
       <div className="space-y-3 rounded-lg border border-line bg-panel p-4">
         <p className="text-xs text-ink-dim">
@@ -756,7 +756,7 @@ function InstallSection() {
   // `installed` covers the moment between `appinstalled` and the next page load.
   const isInstalled = standalone || installed;
   return (
-    <section className="space-y-4">
+    <section id="settings-pwa" className="scroll-mt-20 space-y-4">
       <SectionHead title="Cài ứng dụng" />
       <div className="space-y-3 rounded-lg border border-line bg-panel p-4">
         <p className="text-xs text-ink-dim">
