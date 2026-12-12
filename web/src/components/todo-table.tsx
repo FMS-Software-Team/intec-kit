@@ -2,13 +2,14 @@ import { AlertTriangle, ArrowDown, ArrowRight, ArrowUp, Check, Copy } from 'luci
 import { useState } from 'react';
 import { copyText, relative } from '../lib/format';
 import { reviewLabelOf, runDuration, shortModel } from '../lib/dashboard';
-import type { SortDir, TodoSort } from '../lib/url-state';
 import { TONE_CLASS, isRunning, statusOf } from '../lib/status';
 import type { TodoView } from '../lib/types';
 import { cn } from '../lib/cn';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { useToast } from './ui/toast';
+import { ModelRef } from './model-ref';
+import type { SortDir, TodoSort } from '../lib/url-state';
 
 interface TodoTableProps {
   rows: TodoView[];
@@ -90,7 +91,7 @@ export function TodoTable({
           onClick={() => onSortChange(column, nextDir(column, active, dir))}
           title={`Sắp xếp theo ${label.toLowerCase()}`}
           className={cn(
-            'inline-flex cursor-pointer items-center gap-1 rounded-sm px-1 py-0.5 font-medium uppercase tracking-wider transition-colors hover:text-ink',
+            'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-sm px-1 py-0.5 font-medium uppercase tracking-wider transition-colors hover:text-ink',
             active ? 'text-ink' : 'text-ink-faint',
           )}
         >
@@ -125,7 +126,7 @@ export function TodoTable({
               <th className={cn(STICKY_HEAD, 'w-24 px-3 py-2.5')}>Review</th>
               <th className={cn(STICKY_HEAD, 'w-24 px-3 py-2.5')}>Chạy</th>
               {header('status', 'Trạng thái', 'w-44 px-3 py-2.5')}
-              {header('updated', 'Cập nhật', 'w-28 px-3 py-2.5 text-right')}
+              {header('updated', 'Cập nhật', 'w-32 px-3 py-2.5 text-right')}
               <th className={cn(STICKY_HEAD, 'w-8 px-2 py-2.5')} />
             </tr>
           </thead>
@@ -222,7 +223,7 @@ export function TodoTable({
                       {status.hint ? <span className="truncate text-xs text-ink-faint">· {status.hint}</span> : null}
                     </span>
                   </td>
-                  <td className="px-3 py-2.5 text-right text-xs text-ink-faint num" title={lastActivity?.label ?? ''}>
+                  <td className="whitespace-nowrap px-3 py-2.5 text-right text-xs text-ink-faint num" title={lastActivity?.label ?? ''}>
                     {lastActivity ? relative(lastActivity.at) : relative(todo.createdAt)}
                   </td>
                   <td className="px-2 py-2.5 text-right text-ink-faint">
@@ -286,7 +287,7 @@ const STICKY_HEAD = 'sticky top-0 z-10 bg-panel-2';
 
 /**
  * Surfaces configured vs actual model clearly and flags unconfigured or drifted runs.
- * The provider prefix is dropped from the dense column; the full ref stays in `title`.
+ * A truncated ref keeps its full value in the `title` and offers a copy button.
  */
 function ModelCell({ todo, compact = false }: { todo: TodoView; compact?: boolean }) {
   // A fresh todo has no model snapshot any more; the resolved runner is what will actually run.
@@ -300,18 +301,10 @@ function ModelCell({ todo, compact = false }: { todo: TodoView; compact?: boolea
     );
   }
   if (!configured) {
-    return (
-      <span className="block truncate" title={actual ?? undefined}>
-        {shortModel(actual)}
-      </span>
-    );
+    return <ModelRef value={actual!} copyable={!compact} />;
   }
   if (!actual || actual === configured) {
-    return (
-      <span className="block truncate text-ink-dim" title={configured}>
-        {shortModel(configured)}
-      </span>
-    );
+    return <ModelRef value={configured} className="text-ink-dim" copyable={!compact} />;
   }
   if (compact) {
     return (
@@ -322,11 +315,11 @@ function ModelCell({ todo, compact = false }: { todo: TodoView; compact?: boolea
   }
   return (
     <span className="block min-w-0">
-      <span className="block truncate text-attention" title={`đặt: ${configured}\nchạy: ${actual}`}>
-        {shortModel(actual)}
+      <span className="block min-w-0">
+        <ModelRef value={actual} className="text-attention" />
       </span>
-      <span className="block truncate text-ink-faint" title="model đặt trong todo">
-        đặt: {shortModel(configured)}
+      <span className="block min-w-0">
+        <ModelRef value={configured} display={`đặt: ${shortModel(configured)}`} className="text-ink-faint" />
       </span>
     </span>
   );

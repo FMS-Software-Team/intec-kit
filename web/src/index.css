@@ -103,6 +103,30 @@ p {
   scrollbar-color: var(--color-line-strong) transparent;
 }
 
+/* The kanban overflows on purpose; an always-visible bar is the cue that columns continue. */
+.kanban-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) var(--color-sunken);
+}
+
+.kanban-scroll::-webkit-scrollbar {
+  height: 10px;
+}
+
+.kanban-scroll::-webkit-scrollbar-track {
+  background: var(--color-sunken);
+  border-radius: 6px;
+}
+
+.kanban-scroll::-webkit-scrollbar-thumb {
+  background: var(--color-line-strong);
+  border-radius: 6px;
+}
+
+.kanban-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--color-ink-faint);
+}
+
 ::selection {
   background: color-mix(in srgb, var(--color-accent) 28%, transparent);
 }
