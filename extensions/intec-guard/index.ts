@@ -557,23 +557,31 @@ export default function intecGuard(pi: PiLike): void {
     return { block: true, reason: `intec-guard: blocking ${tool} — ${reason}` };
   }
 
+  let enforcingModel = false;
+
   async function verifyModel(ctx: any): Promise<void> {
+    if (enforcingModel) return;
     const cwd = String(ctx?.cwd ?? process.cwd());
     const found = current(cwd, true, ctx);
     if (!found) {
       modelBlockReason = null;
       return;
     }
-    const verdict = await enforceModel(pi, ctx, expectedModelOf(found.run), expectedEffortOf(found.run));
-    if (verdict.ok === false) {
-      const reason = verdict.reason ?? 'model enforcement failed';
-      modelBlockReason = reason;
-      addViolation(found.file, { tool: 'model-guard', path: cwd, reason });
-      // A reviewer never owns the worker's phase; it only records the violation in its own file.
-      if (found.run.role !== 'reviewer') patchRun(found.file, { phase: 'failed' });
-      return;
+    enforcingModel = true;
+    try {
+      const verdict = await enforceModel(pi, ctx, expectedModelOf(found.run), expectedEffortOf(found.run));
+      if (verdict.ok === false) {
+        const reason = verdict.reason ?? 'model enforcement failed';
+        modelBlockReason = reason;
+        addViolation(found.file, { tool: 'model-guard', path: cwd, reason });
+        // A reviewer never owns the worker's phase; it only records the violation in its own file.
+        if (found.run.role !== 'reviewer') patchRun(found.file, { phase: 'failed' });
+        return;
+      }
+      modelBlockReason = null;
+    } finally {
+      enforcingModel = false;
     }
-    modelBlockReason = null;
   }
 
   pi.on('session_start', async (_event: any, ctx: any) => {
@@ -584,14 +592,22 @@ export default function intecGuard(pi: PiLike): void {
     await verifyModel(ctx);
   });
 
-  pi.on('tool_call', (event: any, ctx: any) => {
+  pi.on('turn_start', async (_event: any, ctx: any) => {
+    await verifyModel(ctx);
+  });
+
+  pi.on('model_select', async (_event: any, ctx: any) => {
+    await verifyModel(ctx);
+  });
+
+  pi.on('tool_call', async (event: any, ctx: any) => {
     const cwd = String(ctx?.cwd ?? process.cwd());
     const found = current(cwd, false, ctx);
     if (!found) return;
     const name = String(event?.toolName ?? '');
     const reviewer = found.run.role === 'reviewer';
     const expectedModel = expectedModelOf(found.run);
-    const actualModel = activeModelLabel(ctx?.model);
+    let actualModel = activeModelLabel(ctx?.model);
     if (name !== 'intec_report') {
       if (!expectedModel) {
         return block('model-guard', found.file, 'no model configured for this todo; refusing to run agent', cwd);
@@ -600,12 +616,23 @@ export default function intecGuard(pi: PiLike): void {
         return block('model-guard', found.file, modelBlockReason, cwd);
       }
       if (actualModel !== null && actualModel !== expectedModel) {
-        return block(
-          'model-guard',
-          found.file,
-          `active model "${actualModel}" does not match configured model "${expectedModel}"`,
-          cwd,
-        );
+        // A run file created after `before_agent_start` (or a mid-turn extension switch) can
+        // leave the session drifted before `verifyModel` ever ran for this record; restore once.
+        if (typeof pi.setModel === 'function' && ctx?.modelRegistry) {
+          await verifyModel(ctx);
+          if (modelBlockReason) {
+            return block('model-guard', found.file, modelBlockReason, cwd);
+          }
+          actualModel = activeModelLabel(ctx?.model);
+        }
+        if (actualModel !== null && actualModel !== expectedModel) {
+          return block(
+            'model-guard',
+            found.file,
+            `active model "${actualModel}" does not match configured model "${expectedModel}"`,
+            cwd,
+          );
+        }
       }
     }
     const key = PATH_TOOLS[name];

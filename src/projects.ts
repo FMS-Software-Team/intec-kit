@@ -1,8 +1,12 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import YAML from 'yaml';
 import { expandHome } from './paths.js';
+import {
+  assertNoLegacyProviderKey, loadPreviewGlobalConfig, parsePreviewConfig, type PreviewProjectConfig,
+} from './preview-config.js';
 import { parseCapacity, parseVerifyConfig, type Capacity, type VerifyConfig } from './verify.js';
 
 /**
@@ -13,6 +17,30 @@ export interface AgentModelConfig {
   agent?: string;
   model?: string;
   effort?: string;
+  /** Worker only: stop the agent once its work and review have concluded. Absent means off. */
+  stopAfterDone?: boolean;
+  /** Seconds a finished agent is left alone before it is stopped; defaults to 120. */
+  idleGraceSec?: number;
+}
+
+/** How long a finished worker may sit idle before it is stopped; absent keeps 120 seconds. */
+export const DEFAULT_IDLE_GRACE_SEC = 120;
+
+export interface StopPolicy {
+  stopAfterDone: boolean;
+  idleGraceSec: number;
+}
+
+/**
+ * The lifecycle policy of one project's worker. It lives beside `runner:` in the registry and is
+ * off unless a person turns it on, so an existing registry keeps the old behaviour byte for byte.
+ */
+export function stopPolicyOf(registry: ProjectRegistry | null, project: string | undefined): StopPolicy {
+  const runner = registry?.sessions.find((entry) => entry.name === project)?.runner;
+  return {
+    stopAfterDone: runner?.stopAfterDone === true,
+    idleGraceSec: runner?.idleGraceSec ?? DEFAULT_IDLE_GRACE_SEC,
+  };
 }
 
 export interface ProjectEntry {
@@ -25,6 +53,8 @@ export interface ProjectEntry {
   review?: AgentModelConfig;
   /** How this project proves a change works; absent means the verify step is skipped entirely. */
   verify?: VerifyConfig;
+  /** Docker self-hosted preview & AI verification configuration. */
+  preview?: PreviewProjectConfig;
 }
 
 export interface ProjectRegistry {
@@ -63,6 +93,17 @@ function parseAgentModelConfig(raw: unknown, where: string): AgentModelConfig {
     }
     out[key] = value.trim();
   }
+  if (o.stopAfterDone !== undefined) {
+    if (typeof o.stopAfterDone !== 'boolean') throw new Error(`${where}.stopAfterDone must be true or false`);
+    out.stopAfterDone = o.stopAfterDone;
+  }
+  if (o.idleGraceSec !== undefined) {
+    const grace = o.idleGraceSec;
+    if (typeof grace !== 'number' || !Number.isInteger(grace) || grace < 0) {
+      throw new Error(`${where}.idleGraceSec must be an integer >= 0`);
+    }
+    out.idleGraceSec = grace;
+  }
   return out;
 }
 
@@ -81,10 +122,23 @@ export function loadRegistry(home: string): ProjectRegistry | null {
   if (o.version !== 1) throw new Error(`${file}: unsupported version ${String(o.version)} (expected 1)`);
   const list = o.sessions ?? [];
   if (!Array.isArray(list)) throw new Error(`${file}: sessions must be a list`);
-  const seen = new Set<string>();
+    const seen = new Set<string>();
+  let globalPreviewCfg: { previewBaseDomain: string; proxyPort: number } | undefined;
+  const readGlobalPreview = () => {
+    if (!globalPreviewCfg) {
+      try {
+        const loaded = loadPreviewGlobalConfig(home);
+        globalPreviewCfg = { previewBaseDomain: loaded.previewBaseDomain, proxyPort: loaded.proxyPort };
+      } catch {
+        globalPreviewCfg = undefined;
+      }
+    }
+    return globalPreviewCfg;
+  };
   const sessions = list.map((item, i): ProjectEntry => {
     const e = (item ?? {}) as Record<string, unknown>;
     const where = `${file}: sessions[${i}]`;
+    assertNoLegacyProviderKey(e, where);
     if (typeof e.name !== 'string' || !NAME_RE.test(e.name)) throw new Error(`${where}.name must be lowercase-kebab`);
     if (typeof e.cwd !== 'string' || !e.cwd) throw new Error(`${where}.cwd is required`);
     if (seen.has(e.name)) throw new Error(`${where}: duplicate name "${e.name}"`);
@@ -98,6 +152,9 @@ export function loadRegistry(home: string): ProjectRegistry | null {
     }
     if (e.verify !== undefined && e.verify !== null) {
       entry.verify = parseVerifyConfig(e.verify, `${where}.verify`, e.name);
+    }
+    if (e.preview !== undefined && e.preview !== null) {
+      entry.preview = parsePreviewConfig(e.preview, `${where}.preview`, readGlobalPreview());
     }
     return entry;
   });
@@ -136,9 +193,16 @@ export function saveRegistry(home: string, reg: ProjectRegistry): string {
     if (node) {
       node.set('cwd', entry.cwd);
       node.set('role', entry.role);
+      if (entry.preview && !node.has('preview')) {
+        node.set('preview', doc.createNode(entry.preview));
+      }
       sessions.add(node);
     } else {
-      sessions.add(doc.createNode({ name: entry.name, cwd: entry.cwd, role: entry.role }, { flow: true }));
+      if (entry.preview) {
+        sessions.add(doc.createNode({ name: entry.name, cwd: entry.cwd, role: entry.role, preview: entry.preview }));
+      } else {
+        sessions.add(doc.createNode({ name: entry.name, cwd: entry.cwd, role: entry.role }, { flow: true }));
+      }
     }
   }
   doc.set('sessions', sessions);
@@ -186,6 +250,52 @@ export function findOnPath(name: string): string | null {
 export function resolveOrcaExecutable(explicit?: string | null): string | null {
   const wanted = explicit ?? orcaCommand();
   return path.isAbsolute(wanted) ? wanted : findOnPath(wanted);
+}
+
+export interface PiResolveDeps {
+  find?: (name: string) => string | null;
+  home?: string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  /** Test seam: report whether a fallback candidate is an executable file. */
+  executable?: (candidate: string) => boolean;
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Like {@link resolveOrcaExecutable}, plus the usual pi install dirs (~/.bun/bin, ~/.local/bin,
+ * ~/.npm-global/bin, $BUN_INSTALL/bin) for when a service PATH lacks them. Null when not found.
+ */
+export function resolvePiExecutable(explicit?: string | null, deps: PiResolveDeps = {}): string | null {
+  const find = deps.find ?? findOnPath;
+  const wanted = explicit?.trim();
+  if (wanted) return path.isAbsolute(wanted) ? wanted : find(wanted);
+  const onPath = find('pi');
+  if (onPath) return onPath;
+  const home = deps.home ?? os.homedir();
+  const env = deps.env ?? process.env;
+  const executable = deps.executable ?? isExecutableFile;
+  const name = (deps.platform ?? process.platform) === 'win32' ? 'pi.exe' : 'pi';
+  const dirs = [
+    env.BUN_INSTALL ? path.join(env.BUN_INSTALL, 'bin') : null,
+    path.join(home, '.bun', 'bin'),
+    path.join(home, '.local', 'bin'),
+    path.join(home, '.npm-global', 'bin'),
+  ];
+  for (const dir of dirs) {
+    if (!dir) continue;
+    const candidate = path.join(dir, name);
+    if (executable(candidate)) return candidate;
+  }
+  return null;
 }
 
 /** One place that shells out to Orca, so tests can inject a runner instead. */

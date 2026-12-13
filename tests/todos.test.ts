@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,16 +8,21 @@ import { registryPath, type OrcaRun } from '../src/projects.js';
 import { parseArgs } from '../src/args.js';
 import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
+  defaultName,
+  buildNotificationText, DEFAULT_NOTIFY_PROMPT, NOTIFY_PROMPT_MAX_CHARS,
   findAgent, isEligible, isWithinWindow, listAgents, loadTodos, MISSING_MODEL_ERROR, notificationSendId,
-  parseWorktreeCreate, pendingNotifications, resolveTimer, SEND_ID_PATTERN, todosPath,
+  parseWorktreeCreate, pendingNotifications, resolveNotifyPrompt, resolveTimer, SEND_ID_PATTERN, todosPath, closeTodo,
+  parseWorktreeRemoval, removeWorktree, isDirtyWorktreeRefusal,
   reconcileQueue, reconcileReviewChildren, retryLaunchId, retryTodo, reviewsToStart, reviewLockPath,
   runQueue, saveTodos, unblockTodo, resolveNotifyMaxAttempts,
   resolveRunner, resolveReviewer, maxParallelReviews, reviewLogPath, warnLegacyModelFields,
+  settleDisabledReviews,
   type ReviewSpawn,
   findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE, failReview,
   updateQueueSettings, waitForTodos, SEND_GRACE_MS, parseMailBlocks, buildReviewPrompt, resolveReview, resolveTurnTimeoutSeconds, reviewTodo, todoShowLines,
   startReviewAttempt, reviewChildArgs,
-  REVIEW_HISTORY_BUDGET,
+  reviewLivenessProbe,
+  REVIEW_HISTORY_BUDGET, REVIEW_HARD_CAP_MS,
   type AgentRow, type ReviewConfig, type TodoDefaults, type TodoItem, type TodoMail, type TodoQueue,
 } from '../src/todos.js';
 import { todo as todoCommand } from '../src/commands.js';
@@ -369,6 +374,64 @@ describe('add', () => {
   });
 });
 
+describe('defaultName', () => {
+  it('takes the slug from the heading when the brief opens with a bare URL', () => {
+    const brief = 'https://vtxsolution.atlassian.net/browse/CB-46\n\n# Fix todo slug (IK-22)\n\nBody text.\n';
+    expect(defaultName(brief, 7)).toBe('fix-todo-slug-ik-22');
+  });
+
+  it('takes the slug from the heading when the brief opens with a markdown link', () => {
+    const brief = '[CB-46](https://vtxsolution.atlassian.net/browse/CB-46)\n\n## Derive slug from heading\n';
+    expect(defaultName(brief, 7)).toBe('derive-slug-from-heading');
+  });
+
+  it('keeps the objective line first even when a heading exists', () => {
+    const brief = '# Some heading\n\nObjective: Keep objective priority\n';
+    expect(defaultName(brief, 7)).toBe('keep-objective-priority');
+    expect(defaultName('Objective: Thêm hàng đợi todo per-máy\n', 7)).toBe('them-hang-doi-todo-per-may');
+  });
+
+  it('falls back to todo-<id> when every line is junk or the brief is empty', () => {
+    const junk = [
+      'https://vtxsolution.atlassian.net/browse/CB-46',
+      '[CB-46](https://vtxsolution.atlassian.net/browse/CB-46)',
+      '![screenshot](https://example.test/shot.png)',
+      'Jira: https://vtxsolution.atlassian.net/browse/CB-46',
+      '- https://vtxsolution.atlassian.net/browse/CB-46',
+    ].join('\n');
+    expect(defaultName(junk, 9)).toBe('todo-9');
+    expect(defaultName('', 9)).toBe('todo-9');
+  });
+
+  it('strips heading decoration such as a leading skill name or a trailing colon', () => {
+    expect(defaultName('# /ak-cook — Fix todo slug\n', 7)).toBe('fix-todo-slug');
+    expect(defaultName('### Fix todo slug:\n', 7)).toBe('fix-todo-slug');
+  });
+
+  it('uses the first non-junk line when the brief has no heading', () => {
+    const brief = 'https://vtxsolution.atlassian.net/browse/CB-46\n\nFix the slug from the body\n';
+    expect(defaultName(brief, 7)).toBe('fix-the-slug-from-the-body');
+  });
+
+  it('lets an explicit --name win over the heuristic', () => {
+    const item = addTodo(home, {
+      projects: ['be'],
+      brief: 'https://vtxsolution.atlassian.net/browse/CB-46\n\n# Fix todo slug (IK-22)\n',
+      name: 'custom',
+    });
+    expect(item.name).toBe('custom');
+  });
+
+  it('CLI todo add names a URL-first brief from its heading', () => {
+    const briefFile = path.join(home, 'brief.md');
+    fs.writeFileSync(briefFile, 'https://vtxsolution.atlassian.net/browse/CB-46\n\n# Fix todo slug (IK-22)\n');
+    todoCommand(home, { 'brief-file': briefFile, project: 'be' }, ['add']);
+    const item = loadTodos(home).items[0];
+    expect(item.name).toBe('fix-todo-slug-ik-22');
+    expect(item.name).not.toContain('https');
+  });
+});
+
 describe('state changes', () => {
   it('approve refuses a todo that is not done, then unlocks its dependent', () => {
     seed([baseItem(1), baseItem(2, { after: [1] })]);
@@ -419,6 +482,221 @@ describe('state changes', () => {
     queue.items[0].state = 'done';
     saveTodos(home, queue);
     expect(pendingNotifications(loadTodos(home)).map((e) => e.key)).toEqual(['done#0']);
+  });
+});
+
+describe('close a finished todo', () => {
+  const wt = (name: string): string => path.join(home, 'wt', name);
+  const CLEAN = JSON.stringify({ ok: true, result: { branchDeleted: true, branchDeleteOutcome: 'deleted' } });
+
+  /** A stand-in for `orca worktree rm`: records argv, and can refuse one path. */
+  function fakeRemove(calls: string[][], refuse: (worktreePath: string) => string | null = () => null): OrcaRun {
+    return (_cmd, args) => {
+      calls.push(args);
+      if (args[0] !== 'worktree' || args[1] !== 'rm') throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+      const worktreePath = String(args[args.indexOf('--worktree') + 1]).replace(/^path:/, '');
+      const refusal = refuse(worktreePath);
+      if (refusal) throw Object.assign(new Error(refusal), { stdout: '' });
+      return CLEAN;
+    };
+  }
+
+  it('removes every worktree, approves a done todo and unlocks its dependants', () => {
+    seed([
+      baseItem(1, { state: 'done', worktreePath: wt('a'), branch: 'feat/a' }),
+      baseItem(2, { after: [1] }),
+    ]);
+    const calls: string[][] = [];
+    const result = closeTodo(home, 1, { run: fakeRemove(calls) });
+    expect(calls).toEqual([
+      ['worktree', 'rm', '--worktree', `path:${wt('a')}`, '--delete-branch', '--json'],
+    ]);
+    expect(result.removed).toEqual([wt('a')]);
+    expect(result.failed).toEqual([]);
+    expect(result.item.state).toBe('approved');
+    expect(result.item.worktreePath).toBeNull();
+    expect(result.item.worktrees).toEqual([]);
+    expect(result.item.closedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(result.item.closed).toEqual([{ path: wt('a'), branchDeleteOutcome: 'deleted' }]);
+    expect(result.unlocked.map((i) => i.id)).toEqual([2]);
+    const saved = loadTodos(home).items[0];
+    expect(saved.state).toBe('approved');
+    expect(saved.worktreePath).toBeNull();
+    expect(saved.closedAt).toBe(result.item.closedAt);
+  });
+
+  it('keeps the branch with keepBranch and passes force only when asked', () => {
+    seed([
+      baseItem(1, { state: 'approved', worktreePath: wt('a') }),
+      baseItem(2, { state: 'approved', worktreePath: wt('b') }),
+    ]);
+    const calls: string[][] = [];
+    closeTodo(home, 1, { run: fakeRemove(calls), keepBranch: true });
+    expect(calls[0]).toEqual(['worktree', 'rm', '--worktree', `path:${wt('a')}`, '--json']);
+    closeTodo(home, 2, { run: fakeRemove(calls), force: true });
+    expect(calls[1]).toContain('--force');
+    expect(calls[1]).toContain('--delete-branch');
+  });
+
+  it('keeps only the worktree Orca refused, and a second close retries just that path', () => {
+    seed([baseItem(1, { state: 'done', worktreePath: wt('main'), worktrees: [wt('extra')] })]);
+    const calls: string[][] = [];
+    const dirty = fakeRemove(calls, (p) => (p === wt('extra') ? 'Worktree has uncommitted or untracked changes.' : null));
+    const result = closeTodo(home, 1, { run: dirty });
+    expect(result.removed).toEqual([wt('main')]);
+    expect(result.failed).toHaveLength(1);
+    expect(result.failed[0]).toMatchObject({ path: wt('extra'), uncommitted: true });
+    expect(result.failed[0]?.error).toMatch(/uncommitted/);
+    // Not closed yet: the state and closedAt only change once every worktree is gone.
+    expect(result.item.state).toBe('done');
+    expect(result.item.worktreePath).toBeNull();
+    expect(result.item.worktrees).toEqual([wt('extra')]);
+    expect(result.item.closedAt).toBeUndefined();
+    expect(result.item.error).toMatch(/1\/2 worktree/);
+    expect(loadTodos(home).items[0].worktrees).toEqual([wt('extra')]);
+
+    const retry: string[][] = [];
+    const second = closeTodo(home, 1, { run: fakeRemove(retry), force: true });
+    expect(retry.map((args) => args[args.indexOf('--worktree') + 1])).toEqual([`path:${wt('extra')}`]);
+    expect(second.item.state).toBe('approved');
+    expect(second.item.error).toBeNull();
+    expect(second.item.worktrees).toEqual([]);
+    expect(second.item.closedAt).toBeTruthy();
+    // Both verdicts survive, so `show` still explains the first pass.
+    expect(second.item.closed?.map((entry) => entry.path).sort()).toEqual([wt('extra'), wt('main')].sort());
+  });
+
+  it('refuses a todo whose work is not settled', () => {
+    seed([
+      baseItem(1, { state: 'running', worktreePath: wt('a') }),
+      baseItem(2, { state: 'ready' }),
+      baseItem(3, { state: 'dispatching', worktreePath: wt('c') }),
+    ]);
+    for (const id of [1, 2, 3]) {
+      expect(() => closeTodo(home, id, { run: fakeRemove([]) })).toThrow(/only a finished todo/);
+    }
+    expect(loadTodos(home).items.map((i) => i.worktreePath)).toEqual([wt('a'), null, wt('c')]);
+  });
+
+  it('prints the plan and saves nothing on a dry run', () => {
+    seed([baseItem(1, { state: 'done', worktreePath: wt('a'), worktrees: [wt('b')] })]);
+    const before = fs.readFileSync(todosPath(home), 'utf-8');
+    const calls: string[][] = [];
+    const result = closeTodo(home, 1, { run: fakeRemove(calls), dryRun: true });
+    expect(calls).toEqual([]);
+    expect(result.dryRun).toBe(true);
+    expect(result.commands).toEqual([
+      ['worktree', 'rm', '--worktree', `path:${wt('a')}`, '--delete-branch', '--json'],
+      ['worktree', 'rm', '--worktree', `path:${wt('b')}`, '--delete-branch', '--json'],
+    ]);
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).toBe(before);
+    expect(loadTodos(home).items[0].state).toBe('done');
+  });
+
+  it('reads a reworded dirty refusal as local work', () => {
+    expect(isDirtyWorktreeRefusal('fatal: cannot remove: untracked files present')).toBe(true);
+    expect(isDirtyWorktreeRefusal('Worktree has uncommitted changes.')).toBe(true);
+    expect(isDirtyWorktreeRefusal('worktrees containing submodules cannot be moved or removed')).toBe(true);
+    expect(isDirtyWorktreeRefusal('worktree not found')).toBe(false);
+  });
+
+  it('keeps the first closedAt when an already clean todo is closed again', () => {
+    seed([baseItem(1, { state: 'approved', worktreePath: wt('a') })]);
+    const first = closeTodo(home, 1, { run: fakeRemove([]) });
+    expect(first.item.closedAt).toBeTruthy();
+    const second = closeTodo(home, 1, { run: fakeRemove([]) });
+    expect(second.removed).toEqual([]);
+    expect(second.item.state).toBe('approved');
+    expect(second.item.closedAt).toBe(first.item.closedAt);
+  });
+
+  it('loads an old queue that has neither closedAt nor closed', () => {
+    fs.mkdirSync(path.dirname(todosPath(home)), { recursive: true });
+    fs.writeFileSync(todosPath(home), YAML.stringify({
+      version: 1,
+      maxParallel: 2,
+      items: [{
+        id: 1, projects: ['be'], agent: 'pi', name: 'old', brief: 'Objective: old', after: [],
+        state: 'approved', createdAt: '2026-11-01T00:00:00.000Z',
+      }],
+    }));
+    const item = loadTodos(home).items[0];
+    expect(item.state).toBe('approved');
+    expect(item.closedAt).toBeUndefined();
+    expect(item.closed).toBeUndefined();
+  });
+
+  it('reads Orca branch verdicts and a dirty refusal from the JSON reply', () => {
+    expect(parseWorktreeRemoval(CLEAN).branchDeleteOutcome).toBe('deleted');
+    expect(parseWorktreeRemoval(JSON.stringify({ ok: true, result: { branchDeleteOutcome: 'preserved' } })).branchDeleteOutcome)
+      .toBe('preserved');
+    expect(parseWorktreeRemoval(JSON.stringify({ ok: true, result: {} })).branchDeleteOutcome).toBeNull();
+    // An older host prints no JSON at all; finishing without one is still a successful removal.
+    expect(parseWorktreeRemoval('').ok).toBe(true);
+    const dirty = parseWorktreeRemoval(JSON.stringify({
+      ok: false,
+      error: { code: 'runtime_error', message: 'Worktree has uncommitted or untracked changes.' },
+    }));
+    expect(dirty).toMatchObject({ ok: false, uncommitted: true });
+    const other = parseWorktreeRemoval(JSON.stringify({ ok: false, error: { code: 'worktree_not_found', message: 'no such worktree' } }));
+    expect(other).toMatchObject({ ok: false, uncommitted: false });
+    // A thrown command keeps only the reason, never the `Command failed: …` line execFileSync adds.
+    const thrown = Object.assign(
+      new Error('Command failed: fake-orca worktree rm\nWorktree has uncommitted or untracked changes.'),
+      { stderr: 'Worktree has uncommitted or untracked changes.\n' },
+    );
+    expect(removeWorktree('fake-orca', () => { throw thrown; }, wt('x'))).toEqual({
+      ok: false,
+      branchDeleteOutcome: null,
+      uncommitted: true,
+      error: 'Worktree has uncommitted or untracked changes.',
+    });
+  });
+
+  it('the CLI close --dry-run prints the plan; a settled-state refusal throws', () => {
+    seed([baseItem(1, { state: 'done', worktreePath: wt('a') }), baseItem(2, { state: 'running', worktreePath: wt('b') })]);
+    const logs: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((line: unknown) => { logs.push(String(line)); });
+    try {
+      todoCommand(home, { 'dry-run': true }, ['close', '1']);
+      expect(() => todoCommand(home, {}, ['close', '2'])).toThrow(/only a finished todo/);
+    } finally {
+      log.mockRestore();
+    }
+    expect(logs.join('\n')).toContain('dry run');
+    expect(logs.join('\n')).toContain(`path:${wt('a')}`);
+    expect(loadTodos(home).items[0].state).toBe('done');
+  });
+
+  it('the CLI close exits non-zero when one worktree cannot be removed', () => {
+    seed([baseItem(1, { state: 'done', worktreePath: wt('main'), worktrees: [wt('extra')] })]);
+    // A fake Orca binary at the process boundary, so the CLI's own runner is what runs.
+    const script = path.join(home, 'fake-orca');
+    fs.writeFileSync(script, [
+      '#!/usr/bin/env node',
+      'const args = process.argv.slice(2);',
+      'const target = String(args[args.indexOf("--worktree") + 1]).replace(/^path:/, "");',
+      'if (target.includes("extra")) {',
+      '  process.stderr.write("Worktree has uncommitted or untracked changes.\\n");',
+      '  process.exit(1);',
+      '}',
+      `process.stdout.write(${JSON.stringify(CLEAN)});`,
+    ].join('\n'));
+    fs.chmodSync(script, 0o755);
+    process.env.ORCA_CLI_COMMAND = script;
+    const logs: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((line: unknown) => { logs.push(String(line)); });
+    try {
+      todoCommand(home, {}, ['close', '1']);
+    } finally {
+      log.mockRestore();
+    }
+    expect(process.exitCode).toBe(1);
+    process.exitCode = 0;
+    expect(logs.join('\n')).toMatch(/LỖI/);
+    expect(logs.join('\n')).toMatch(/--force/);
+    expect(logs.join('\n')).not.toContain('Command failed:');
+    expect(loadTodos(home).items[0].worktrees).toEqual([wt('extra')]);
   });
 });
 
@@ -739,6 +1017,26 @@ describe('wait', () => {
     expect(c.sleeps).toEqual([5_000, 5_000, 2_000]);
     expect(orca.creates()).toHaveLength(0);
     expect(stateOf(1)).toBe('ready');
+  });
+
+  it('keeps waiting while a request is still queued for a slot', async () => {
+    const orca = fakeOrca();
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: worktreeFor('job-1'),
+      pendingSend: { at: '2026-12-05T09:30:00.000Z', text: 'sửa validate', via: 'launch', reason: '1/1 slot đang chạy' },
+    })]);
+    const c = clock();
+    const queued = await waitForTodos(home, [1], {
+      run: orca.run, cmd: 'orca-ide', now: c.now, sleep: c.sleep, timeoutMs: 12_000, intervalMs: 5_000,
+    });
+    // The text has not reached a worker yet, so the work is not done however idle the todo looks.
+    expect(queued.outcome).toBe('timeout');
+
+    const queue = loadTodos(home);
+    queue.items[0].pendingSend = undefined;
+    saveTodos(home, queue);
+    expect((await waitForTodos(home, [1], { run: orca.run, cmd: 'orca-ide' })).outcome).toBe('done');
   });
 
   it('keeps waiting through an Orca error and while another command holds the lock', async () => {
@@ -1115,10 +1413,13 @@ describe('send more work', () => {
     launches: string[][];
   }
 
-  function sendOrca(options: { terminals?: unknown[]; launch?: string } = {}): SendOrca {
+  function sendOrca(options: { terminals?: unknown[]; launch?: string; agents?: AgentRow[] } = {}): SendOrca {
     const sends: string[][] = [];
     const launches: string[][] = [];
     const run: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { agents: options.agents ?? [] } });
+      }
       if (args[0] === 'terminal' && args[1] === 'list') {
         return JSON.stringify({ ok: true, result: { terminals: options.terminals ?? [] } });
       }
@@ -1308,6 +1609,216 @@ describe('send more work', () => {
     seed([finished()]);
     expect(() => todoCommand(home, { 'text-file': 'f' }, ['send', '1', 'inline'])).toThrow(/not both/);
   });
+
+  // --- a request typed while every slot is busy waits on the todo, then goes out once ---
+
+  const busySlot = (): TodoItem => baseItem(2, { state: 'running', worktreePath: worktreeFor('job-2') });
+  const waiting = (overrides: Partial<TodoItem> = {}): TodoItem => finished({
+    pendingSend: { at: '2026-12-05T09:30:00.000Z', text: 'sửa validate', via: 'launch', reason: '1/1 slot đang chạy' },
+    ...overrides,
+  });
+  const logsOf = (): string => logs.join('\n');
+
+  it('queues the request on the todo instead of refusing it when every slot is busy', () => {
+    seed([busySlot(), finished()], 1);
+    const orca = sendOrca();
+    const result = sendTodo(home, 1, '  sửa validate  ', { run: orca.run, cmd: 'orca-ide' });
+    expect(result.via).toBe('queued');
+    expect(result.terminal).toBeNull();
+    expect(orca.sends).toEqual([]);
+    expect(orca.launches).toEqual([]);
+    const item = loadTodos(home).items.find((i) => i.id === 1)!;
+    expect(item.state).toBe('done');
+    expect(item.pendingSend).toMatchObject({ text: 'sửa validate', via: 'launch' });
+    expect(item.pendingSend?.reason).toContain('slot');
+    expect(item.followUps).toBeUndefined();
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).toContain('pendingSend');
+  });
+
+  it('sends the queued request once on the next pass that has a slot, then forgets it', () => {
+    const sentAt = Date.parse('2026-12-07T01:00:00.000Z');
+    seed([waiting()], 1);
+    const orca = sendOrca({ terminals: [{ handle: 'term_pi', connected: true, writable: true, agentIdentity: 'pi' }] });
+    const report = runQueue(home, { run: orca.run, cmd: 'orca-ide', now: () => sentAt, log: (line) => logs.push(line) });
+    expect(orca.sends).toHaveLength(1);
+    expect(orca.sends[0][orca.sends[0].indexOf('--text') + 1]).toBe('sửa validate');
+    expect(orca.launches).toEqual([]);
+    expect(report.dispatched).toEqual([1]);
+    expect(logsOf()).toContain('đã gửi request đang chờ');
+    const item = loadTodos(home).items[0];
+    expect(item.state).toBe('running');
+    expect(item.pendingSend).toBeUndefined();
+    expect(item.followUps).toEqual([{ at: new Date(sentAt).toISOString(), text: 'sửa validate', via: 'terminal' }]);
+
+    // The same request must never be typed twice: the queue no longer holds it.
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(orca.sends).toHaveLength(1);
+  });
+
+  it('keeps the queued request while the next pass still has no slot', () => {
+    seed([busySlot(), waiting()], 1);
+    const orca = sendOrca({
+      terminals: [{ handle: 'term_pi', agentIdentity: 'pi' }],
+      agents: [{ worktreeId: `repo-be::${worktreeFor('job-2')}`, state: 'working' }],
+    });
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(orca.sends).toEqual([]);
+    const item = loadTodos(home).items.find((i) => i.id === 1)!;
+    expect(item.state).toBe('done');
+    expect(item.pendingSend?.text).toBe('sửa validate');
+    expect(item.pendingSend?.at).toBe('2026-12-05T09:30:00.000Z');
+    expect(logsOf()).toContain('vẫn chờ gửi request');
+  });
+
+  it('keeps the text queued when the send itself fails, with the error as the reason', () => {
+    seed([waiting()], 1);
+    const orca = sendOrca({ terminals: [{ handle: 'a', agentIdentity: 'pi' }, { handle: 'b', agentIdentity: 'pi' }] });
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    const item = loadTodos(home).items[0];
+    expect(orca.sends).toEqual([]);
+    expect(item.state).toBe('done');
+    expect(item.pendingSend?.text).toBe('sửa validate');
+    expect(item.pendingSend?.reason).toMatch(/2 terminals/);
+  });
+
+  it('refuses a second request while one waits, unless --replace is given', () => {
+    seed([busySlot(), waiting()], 1);
+    const orca = sendOrca();
+    expect(() => sendTodo(home, 1, 'việc khác', { run: orca.run, cmd: 'orca-ide' }))
+      .toThrow(/đã có request chờ slot từ 2026-12-05T09:30:00.000Z.*--replace/);
+    expect(loadTodos(home).items.find((i) => i.id === 1)!.pendingSend?.text).toBe('sửa validate');
+
+    const result = sendTodo(home, 1, 'việc khác', {
+      run: orca.run, cmd: 'orca-ide', replace: true, now: () => Date.parse('2026-12-06T02:00:00.000Z'),
+    });
+    expect(result.via).toBe('queued');
+    const item = loadTodos(home).items.find((i) => i.id === 1)!;
+    expect(item.pendingSend).toMatchObject({ text: 'việc khác', at: '2026-12-06T02:00:00.000Z' });
+  });
+
+  it('refuses a second request while one waits, even when a slot is free', () => {
+    seed([waiting()], 1);
+    const orca = sendOrca({ terminals: [{ handle: 'term_pi', agentIdentity: 'pi' }] });
+    expect(() => sendTodo(home, 1, 'việc mới', { run: orca.run, cmd: 'orca-ide' }))
+      .toThrow(/đã có request chờ slot từ 2026-12-05T09:30:00.000Z.*--replace/);
+    expect(orca.sends).toEqual([]);
+    const item = loadTodos(home).items[0];
+    expect(item.state).toBe('done');
+    expect(item.pendingSend?.text).toBe('sửa validate');
+  });
+
+  it('replaces the waiting text and sends it when --replace is given and a slot is free', () => {
+    seed([waiting()], 1);
+    const orca = sendOrca({ terminals: [{ handle: 'term_pi', agentIdentity: 'pi' }] });
+    const result = sendTodo(home, 1, 'việc mới', { run: orca.run, cmd: 'orca-ide', replace: true });
+    expect(result.via).toBe('terminal');
+    expect(orca.sends).toHaveLength(1);
+    expect(orca.sends[0][orca.sends[0].indexOf('--text') + 1]).toBe('việc mới');
+    const item = loadTodos(home).items[0];
+    expect(item.pendingSend).toBeUndefined();
+    expect(item.followUps?.map((f) => f.text)).toEqual(['việc mới']);
+  });
+
+  it('CLI send prints queued with exit 0, and list/show expose the waiting request', () => {
+    seed([busySlot(), finished()], 1);
+    const out: string[] = [];
+    const original = console.log;
+    console.log = (...a: unknown[]) => { out.push(a.join(' ')); };
+    try {
+      todoCommand(home, {}, ['send', '1', 'sửa validate']);
+      expect(process.exitCode ?? 0).toBe(0);
+      expect(out.join('\n')).toContain('queued, sẽ gửi khi có slot');
+
+      out.length = 0;
+      todoCommand(home, { json: true }, ['list']);
+      const listed = JSON.parse(out.join('\n')).items.find((i: { id: number }) => i.id === 1);
+      expect(listed.pendingSend).toMatchObject({ text: 'sửa validate' });
+
+      out.length = 0;
+      todoCommand(home, {}, ['list']);
+      expect(out.join('\n')).toMatch(/chờ \d\d:\d\d/);
+
+      out.length = 0;
+      todoCommand(home, {}, ['show', '1']);
+      expect(out.join('\n')).toContain('send    chờ slot từ');
+      expect(out.join('\n')).toContain('sửa validate');
+    } finally {
+      console.log = original;
+      process.exitCode = 0;
+    }
+  });
+
+  it('writes pendingSend only while one waits, and loads a queue written before it', () => {
+    seed([finished()]);
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).not.toContain('pendingSend');
+    const queue = loadTodos(home);
+    queue.items[0].pendingSend = { at: '2026-12-05T09:30:00.000Z', text: 'more', via: 'launch', reason: '1/1 slot đang chạy' };
+    saveTodos(home, queue);
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).toContain('pendingSend');
+    const loaded = loadTodos(home).items[0];
+    expect(loaded.pendingSend).toEqual({ at: '2026-12-05T09:30:00.000Z', text: 'more', via: 'launch', reason: '1/1 slot đang chạy' });
+    expect(loaded.state).toBe('done');
+  });
+
+  it('still refuses cancelled and approved todos, queued request or not', () => {
+    const orca = sendOrca();
+    seed([baseItem(1, { state: 'cancelled', worktreePath: wt() })]);
+    expect(() => sendTodo(home, 1, 'x', { run: orca.run, cmd: 'orca-ide' })).toThrow(/is cancelled/);
+    seed([baseItem(1, { state: 'approved', worktreePath: wt(), pendingSend: { at: '2026-12-05T09:30:00.000Z', text: 'old', via: 'launch', reason: 'busy' } })]);
+    expect(() => sendTodo(home, 1, 'x', { run: orca.run, cmd: 'orca-ide' })).toThrow(/intec todo add --after 1/);
+  });
+
+  it('drops the waiting request when the todo is approved, cancelled or retried', () => {
+    seed([waiting()], 1);
+    approveTodo(home, 1);
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+
+    seed([waiting()], 1);
+    cancelTodo(home, 1);
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+
+    seed([waiting({ state: 'failed', error: 'boom' })], 1);
+    retryTodo(home, 1);
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+    expect(loadTodos(home).items[0].state).toBe('ready');
+  });
+
+  it('never revives an approved or cancelled todo from a request typed before it', () => {
+    // A queue written before the state change reached it: the pass, not the sender, must drop it.
+    const stale = { at: '2026-12-05T09:30:00.000Z', text: 'sửa validate', via: 'launch' as const, reason: '1/1 slot đang chạy' };
+    const orca = sendOrca({ terminals: [{ handle: 'term_pi', agentIdentity: 'pi' }] });
+    seed([baseItem(1, { state: 'approved', worktreePath: wt(), pendingSend: stale })], 1);
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(orca.sends).toEqual([]);
+    expect(orca.launches).toEqual([]);
+    expect(stateOf(1)).toBe('approved');
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+    expect(logsOf()).toContain('bỏ request đang chờ');
+
+    seed([baseItem(1, { state: 'cancelled', worktreePath: wt(), pendingSend: stale })], 1);
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(orca.sends).toEqual([]);
+    expect(stateOf(1)).toBe('cancelled');
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+
+    // A failed todo that lost its worktree (retry) has nothing to type into either.
+    seed([baseItem(1, { state: 'failed', worktreePath: null, pendingSend: stale })], 1);
+    runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(orca.sends).toEqual([]);
+    expect(stateOf(1)).toBe('failed');
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+  });
+
+  it('dispatches a retried todo into a fresh worktree instead of sending its old request', () => {
+    seed([waiting({ state: 'failed', error: 'boom' })], 1);
+    retryTodo(home, 1);
+    const orca = fakeOrca();
+    const report = runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(report.dispatched).toEqual([1]);
+    expect(orca.creates().map(created)).toEqual(['job-1']);
+    expect(loadTodos(home).items[0].worktreePath).toBe(worktreeFor('job-1'));
+    expect(loadTodos(home).items[0].pendingSend).toBeUndefined();
+  });
 });
 
 describe('report to the chat thread', () => {
@@ -1372,8 +1883,9 @@ describe('report to the chat thread', () => {
     expect(sent[0].thread).toBe('thread-1');
     expect(sent[0].sendId).toBe('intec-todo-1-done-r0');
     expect(sent[0].text.split('\n')[0]).toBe(`[intec todo] #1 done · be · branch todo/1-x · worktree ${wt('job-1')}`);
-    expect(sent[0].text).toContain('intec todo reply <id>');
-    expect(sent[0].text).toContain('intec todo approve <id>');
+    expect(sent[0].text.split('\n')[1]).toBe(DEFAULT_NOTIFY_PROMPT);
+    expect(sent[0].text).toContain('KHÔNG approve/merge');
+    expect(sent[0].text).toContain('Bot khác: bỏ qua.');
     expect(loadTodos(home).items[0].notified).toEqual(['done#0']);
 
     runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify });
@@ -1838,6 +2350,151 @@ describe('report to the chat thread', () => {
     });
     expect(out.join('\n')).toContain('bỏ');
   });
+
+  const footerOf = (text: string): string => text.split('\n').at(-1) ?? '';
+
+  it('renders the built-in one-line prompt by default and keeps its exact wording', () => {
+    seed([baseItem(1, { state: 'done', branch: 'feat/x', notifyThread: 'thread-1' })]);
+    const text = buildNotificationText(pendingNotifications(loadTodos(home)));
+    expect(DEFAULT_NOTIFY_PROMPT).toBe('→ Nếu event là done/review-agreed và bạn là master phụ trách: kiểm handoff, push, tạo PR base dev gửi PO duyệt; KHÔNG approve/merge. Nếu failed/ask/review-blocked: dừng, không push, báo PO ngắn gọn. Bot khác: bỏ qua.');
+    expect(DEFAULT_NOTIFY_PROMPT).not.toContain('\n');
+    expect(text).toBe(`[intec todo] #1 done · be · branch feat/x\n${DEFAULT_NOTIFY_PROMPT}`);
+  });
+
+  it('falls back to the default when notifyPrompt is absent, null, empty or blank', () => {
+    const base: TodoDefaults = { agent: 'pi', model: null, effort: null };
+    expect(resolveNotifyPrompt({})).toBe(DEFAULT_NOTIFY_PROMPT);
+    expect(resolveNotifyPrompt({ defaults: base })).toBe(DEFAULT_NOTIFY_PROMPT);
+    expect(resolveNotifyPrompt({ defaults: { ...base, notifyPrompt: null } })).toBe(DEFAULT_NOTIFY_PROMPT);
+    expect(resolveNotifyPrompt({ defaults: { ...base, notifyPrompt: '' } })).toBe(DEFAULT_NOTIFY_PROMPT);
+    expect(resolveNotifyPrompt({ defaults: { ...base, notifyPrompt: '  \n  ' } })).toBe(DEFAULT_NOTIFY_PROMPT);
+    seed([baseItem(1, { state: 'done', notifyThread: 'thread-1' })], 2, { ...base, notifyPrompt: '   ' });
+    const queue = loadTodos(home);
+    expect(queue.defaults?.notifyPrompt).toBeUndefined();
+    expect(footerOf(buildNotificationText(pendingNotifications(queue), resolveNotifyPrompt(queue)))).toBe(DEFAULT_NOTIFY_PROMPT);
+  });
+
+  it('renders a custom prompt and collapses a multiline value to one line', () => {
+    seed([baseItem(1, { state: 'done', notifyThread: 'thread-1' })], 2, {
+      agent: 'pi', model: 'litellm/m', effort: null,
+      notifyPrompt: 'dòng một\n  dòng hai\r\n\tdòng ba  ',
+    });
+    const queue = loadTodos(home);
+    expect(queue.defaults?.notifyPrompt).toBe('dòng một dòng hai dòng ba');
+    const events = pendingNotifications(queue);
+    expect(footerOf(buildNotificationText(events, resolveNotifyPrompt(queue)))).toBe('dòng một dòng hai dòng ba');
+    expect(footerOf(buildNotificationText(events, 'a\nb'))).toBe('a b');
+  });
+
+  it('rejects a non-string notifyPrompt in the queue file, a settings patch and the resolver', () => {
+    fs.writeFileSync(todosPath(home), 'version: 1\nmaxParallel: 2\ndefaults:\n  agent: pi\n  model: null\n  effort: null\n  notifyPrompt: 123\nitems: []\n');
+    expect(() => loadTodos(home)).toThrow(/defaults\.notifyPrompt must be a string/);
+    seed([baseItem(1)]);
+    expect(() => updateQueueSettings(home, { defaults: { notifyPrompt: 123 as unknown as string } }))
+      .toThrow(/defaults\.notifyPrompt must be a string/);
+    expect(() => resolveNotifyPrompt({ defaults: { agent: 'pi', model: null, effort: null, notifyPrompt: 123 as unknown as string } }))
+      .toThrow(/defaults\.notifyPrompt must be a string/);
+  });
+
+  it('renders known placeholders in one pass, keeps unknown tokens literal and empties blank fields', () => {
+    seed([baseItem(1, {
+      state: 'done', name: 'job-one', branch: 'feat/{event}', worktreePath: wt('job-1'), notifyThread: 'thread-1',
+    })]);
+    const events = pendingNotifications(loadTodos(home));
+    const text = buildNotificationText(events, '{ids}|{count}|{event}|{state}|{project}|{name}|{branch}|{worktree}|{thread}|{bogus}|{question}');
+    expect(text).toBe(`[intec todo] ${events[0].line}\n#1|1|done|done|be|job-one|feat/{event}|${wt('job-1')}|thread-1|{bogus}|{question}`);
+    // A value carrying a placeholder-shaped token is inserted literally, never re-scanned.
+    expect(footerOf(buildNotificationText(events, '[{branch}]'))).toBe('[feat/{event}]');
+    seed([baseItem(2, { state: 'done', notifyThread: 'thread-1' })]);
+    expect(footerOf(buildNotificationText(pendingNotifications(loadTodos(home)), 'a{branch}b{worktree}c'))).toBe('abc');
+  });
+
+  it('merges three events into one message with one footer and joined placeholders', () => {
+    seed([
+      baseItem(1, { state: 'done', branch: 'feat/one', notifyThread: 'thread-1' }),
+      baseItem(2, { state: 'failed', error: 'boom', notifyThread: 'thread-1' }),
+      baseItem(3, { state: 'running', needsInput: true, question: 'Postgres hay SQLite?', branch: 'feat/three', notifyThread: 'thread-1' }),
+    ]);
+    const events = pendingNotifications(loadTodos(home));
+    expect(events).toHaveLength(3);
+    const text = buildNotificationText(events, 'IDS={ids} COUNT={count} EVENTS={event} BR={branch} TH={thread}');
+    const lines = text.split('\n');
+    expect(lines).toHaveLength(4);
+    expect(lines[3]).toBe('IDS=#1,#2,#3 COUNT=3 EVENTS=done, failed, ask BR=feat/one, feat/three TH=thread-1');
+    expect(text.split('IDS=').length - 1).toBe(1);
+  });
+
+  it('renders review-blocked, never done, for a done todo whose review blocked', () => {
+    seed([baseItem(1, {
+      state: 'done', branch: 'feat/x', notifyThread: 'thread-1', reviewConfig: { enabled: true },
+      review: { state: 'blocked', round: 2, attempt: 1, messages: [], error: 'chưa đạt' },
+    })]);
+    let events = pendingNotifications(loadTodos(home));
+    expect(events.map((e) => e.key)).toEqual(['review-blocked#1']);
+    expect(footerOf(buildNotificationText(events, '{event}/{state}'))).toBe('review-blocked/review-blocked');
+    seed([baseItem(1, {
+      state: 'done', branch: 'feat/x', notifyThread: 'thread-1', reviewConfig: { enabled: true },
+      review: { state: 'agreed', round: 1, attempt: 1, messages: [] },
+    })]);
+    events = pendingNotifications(loadTodos(home));
+    expect(footerOf(buildNotificationText(events, '{event}/{state}'))).toBe('review-agreed/review-agreed');
+  });
+
+  it('caps the rendered footer at 1500 chars without cutting a placeholder or dropping the clause', () => {
+    seed([baseItem(1, { state: 'done', notifyThread: 'thread-1' })]);
+    const events = pendingNotifications(loadTodos(home));
+    const long = footerOf(buildNotificationText(events, 'x'.repeat(3000)));
+    expect(long.length).toBeLessThanOrEqual(NOTIFY_PROMPT_MAX_CHARS);
+    expect(long.endsWith('…')).toBe(true);
+    expect(footerOf(buildNotificationText(events, `${'a'.repeat(1495)}{unknown}${'b'.repeat(100)}`)))
+      .toBe(`${'a'.repeat(1495)}…`);
+    const clause = footerOf(buildNotificationText(events, `${'x'.repeat(3000)} KHÔNG approve/merge.`));
+    expect(clause.length).toBeLessThanOrEqual(NOTIFY_PROMPT_MAX_CHARS);
+    expect(clause).toContain('KHÔNG approve/merge');
+    expect(footerOf(buildNotificationText(events))).toContain('KHÔNG approve/merge');
+  });
+
+  it('keeps the send id when notifyPrompt changes, and clearing it resets to the default', () => {
+    seed([baseItem(1, { state: 'done', notifyThread: 'thread-1' })]);
+    const before = notificationSendId(pendingNotifications(loadTodos(home)));
+    updateQueueSettings(home, { defaults: { notifyPrompt: 'Custom {event}' } });
+    expect(loadTodos(home).defaults?.notifyPrompt).toBe('Custom {event}');
+    expect(notificationSendId(pendingNotifications(loadTodos(home)))).toBe(before);
+    updateQueueSettings(home, { defaults: { notifyPrompt: '  ' } });
+    expect(loadTodos(home).defaults?.notifyPrompt).toBeUndefined();
+    expect(resolveNotifyPrompt(loadTodos(home))).toBe(DEFAULT_NOTIFY_PROMPT);
+    updateQueueSettings(home, { defaults: { notifyPrompt: 'Custom' } });
+    updateQueueSettings(home, { defaults: { notifyPrompt: null } });
+    expect(loadTodos(home).defaults?.notifyPrompt).toBeUndefined();
+  });
+
+  it('sends identical bytes on retry even after notifyPrompt changes', () => {
+    seed([baseItem(1, {
+      state: 'running', worktreePath: wt('job-1'), branch: 'feat/x', notifyThread: 'thread-1',
+    })]);
+    const texts: string[] = [];
+    runQueue(home, {
+      run: noAgents(), cmd: 'orca-ide', log: (line) => logs.push(line),
+      notify: (_thread, text) => { texts.push(text); return { ok: false, error: 'boom' } as const; },
+    });
+    updateQueueSettings(home, { defaults: { notifyPrompt: 'CHANGED {event}' } });
+    const { sent, notify } = recorder();
+    runQueue(home, { run: noAgents(), cmd: 'orca-ide', notify });
+    expect(texts).toHaveLength(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toBe(texts[0]);
+    expect(sent[0].text.endsWith(DEFAULT_NOTIFY_PROMPT)).toBe(true);
+  });
+
+  it('loads an old queue file without notifyPrompt and writes it back without the key', () => {
+    const file = todosPath(home);
+    fs.writeFileSync(file, 'version: 1\nmaxParallel: 2\ndefaults:\n  agent: pi\n  model: litellm/m\n  effort: null\nitems: []\n');
+    const queue = loadTodos(home);
+    expect(queue.defaults).toEqual({ agent: 'pi', model: 'litellm/m', effort: null });
+    saveTodos(home, queue);
+    expect(fs.readFileSync(file, 'utf-8')).not.toContain('notifyPrompt');
+    expect(loadTodos(home).defaults).toEqual({ agent: 'pi', model: 'litellm/m', effort: null });
+  });
 });
 
 describe('queue document', () => {  it('writes maxParallel and keeps it on later saves', () => {
@@ -1876,6 +2533,24 @@ describe('review config', () => {
     expect(reloaded.review?.state).toBe('agreed');
     expect(reloaded.review?.round).toBe(2);
     expect(reloaded.review?.messages).toEqual(queue.items[0].review?.messages);
+  });
+
+  it('keeps the optional lastSeenAt mark and never requires it', () => {
+    seed([baseItem(1)]);
+    // A queue written before the mark existed still loads; nothing is invented for it.
+    expect(loadTodos(home).items[0].review).toBeUndefined();
+    const queue = loadTodos(home);
+    queue.items[0].review = {
+      state: 'running', round: 1, attempt: 2, messages: [],
+      lastSeenAt: '2026-12-07T10:00:05.000Z',
+    };
+    saveTodos(home, queue);
+    expect(loadTodos(home).items[0].review?.lastSeenAt).toBe('2026-12-07T10:00:05.000Z');
+    const written = YAML.parse(fs.readFileSync(todosPath(home), 'utf-8')) as {
+      items: { review: { state: string; lastSeenAt: string } }[];
+    };
+    expect(written.items[0].review.state).toBe('running');
+    expect(written.items[0].review.lastSeenAt).toBe('2026-12-07T10:00:05.000Z');
   });
 
   it('loads a queue written before review existed and adds no empty review field', () => {
@@ -3526,6 +4201,83 @@ describe('review notifications', () => {
   });
 });
 
+describe('review master switch', () => {
+  const done = (overrides: Partial<TodoItem> = {}): TodoItem => baseItem(1, {
+    state: 'done',
+    worktreePath: worktreeFor('job-1'),
+    branch: 'feat/job-1',
+    reviewConfig: { enabled: true },
+    notifyThread: 'thread-1',
+    ...overrides,
+  });
+  const reviewOff: TodoDefaults = { agent: 'pi', model: 'litellm/m', effort: null, review: { enabled: false } };
+  const running = (overrides: Partial<TodoItem['review']> = {}): TodoItem['review'] => ({
+    state: 'running', round: 1, attempt: 1, messages: [], ...overrides,
+  });
+
+  it('reads defaults.review.enabled: false as off even for a todo that opted in', () => {
+    seed([done()], 2, reviewOff);
+    const queue = loadTodos(home);
+    expect(resolveReview(queue.items[0], queue).enabled).toBe(false);
+    expect(reviewsToStart(queue)).toEqual([]);
+    // A per-item `false` still wins over a queue that reviews everything else.
+    const optedOut = { ...queue.items[0], reviewConfig: { enabled: false } };
+    expect(resolveReview(optedOut, { ...queue, defaults: { review: { enabled: true } } }).enabled).toBe(false);
+  });
+
+  it('reports done once instead of waiting for a review that will not run', () => {
+    for (const review of [undefined, { state: 'queued' as const, round: 0, attempt: 1, messages: [] }, running()]) {
+      seed([done(review ? { review } : {})], 2, reviewOff);
+      const events = pendingNotifications(loadTodos(home));
+      expect(events.map((event) => event.key)).toEqual(['done#0']);
+      expect(events[0].line).toBe(`#1 done · be · branch feat/job-1 · worktree ${worktreeFor('job-1')}`);
+      const queue = loadTodos(home);
+      queue.items[0].notified = ['done#0'];
+      saveTodos(home, queue);
+      expect(pendingNotifications(loadTodos(home))).toEqual([]);
+    }
+  });
+
+  it('settles an open review, stops its child and clears its lock when review is turned off', () => {
+    seed([done({ review: running({ pid: 999 }) })], 2, reviewOff);
+    fs.writeFileSync(reviewLockPath(home, 1), '999\n');
+    const killed: number[] = [];
+    const queue = loadTodos(home);
+    const settled = settleDisabledReviews(home, queue, (line) => logs.push(line), {
+      matches: (id, pid) => id === 1 && pid === 999,
+      kill: (pid) => killed.push(pid),
+    });
+    expect(settled).toEqual([1]);
+    expect(killed).toEqual([999]);
+    expect(fs.existsSync(reviewLockPath(home, 1))).toBe(false);
+    const review = queue.items[0].review;
+    expect(review?.state).toBe('idle');
+    expect(review?.pid).toBeUndefined();
+    expect(queue.items[0].notified).toBeUndefined();
+  });
+
+  it('settles a review whose recorded pid now belongs to another process without killing it', () => {
+    seed([done({ review: running({ pid: 4242 }) })], 2, reviewOff);
+    const killed: number[] = [];
+    const queue = loadTodos(home);
+    settleDisabledReviews(home, queue, (line) => logs.push(line), {
+      matches: () => false,
+      kill: (pid) => killed.push(pid),
+    });
+    expect(killed).toEqual([]);
+    expect(queue.items[0].review?.state).toBe('idle');
+  });
+
+  it('leaves reviews alone while the queue still reviews', () => {
+    seed([done({ review: running({ pid: 999 }) })], 2, {
+      agent: 'pi', model: 'litellm/m', effort: null, review: { enabled: true },
+    });
+    const queue = loadTodos(home);
+    expect(settleDisabledReviews(home, queue, (line) => logs.push(line), { matches: () => true })).toEqual([]);
+    expect(queue.items[0].review?.state).toBe('running');
+  });
+});
+
 describe('review display', () => {
   const withReview = (): TodoItem => baseItem(1, {
     state: 'done',
@@ -3591,6 +4343,23 @@ describe('review display', () => {
     } finally {
       console.log = original;
     }
+  });
+
+  it('shows the last activity mark next to the review log', () => {
+    const item = baseItem(1, {
+      state: 'done',
+      review: {
+        state: 'running',
+        round: 1,
+        attempt: 2,
+        messages: [],
+        logPath: '/tmp/review-1-2.log',
+        lastSeenAt: '2026-12-07T10:00:05.000Z',
+      },
+    });
+    const lines = todoShowLines(item).join('\n');
+    expect(lines).toContain('log /tmp/review-1-2.log');
+    expect(lines).toContain('seen 10:00:05');
   });
 
   it('shows a blocked review with its reason', () => {
@@ -4049,14 +4818,19 @@ describe('review progress, protocol reminders and resume context', () => {
     expect(item.review?.error).toContain('503');
   });
 
-  it('blocks at once on a failure a retry cannot fix', () => {
-    const fake = piFake({ afterLaunch: (self) => self.reviewerError('ENOENT: no such file or directory, open src/x.ts') });
+  it('reminds a failure a retry cannot fix, then blocks with the real error', () => {
+    const message = 'ENOENT: no such file or directory, open src/x.ts';
+    const fake = piFake();
     seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
-    expect(() => reviewWithClock(fake)).toThrow(/ENOENT/);
-    expect(fake.sleepMs).toEqual([]);
+    expect(() => reviewWithClock(fake, {
+      onSleep: (_n, state) => state.reviewerError(message),
+    })).toThrow(/ENOENT/);
+    // A failure a retry cannot fix is never waited out; it earns the protocol reminder instead.
+    expect(fake.sleepMs.filter((ms) => ms !== 10)).toEqual([]);
     const item = loadTodos(home).items[0];
     expect(item.review?.state).toBe('blocked');
     expect(item.review?.error).toContain('ENOENT: no such file or directory');
+    expect(item.review?.error).toContain('stopReason "error"');
   });
 
   it('renews the wait while the reviewer keeps writing message entries', () => {
@@ -4284,16 +5058,57 @@ describe('review progress, protocol reminders and resume context', () => {
     expect(item.review?.state).toBe('agreed');
   });
 
-  it('blocks at once on an abnormal stopReason, without reminding', () => {
+  it('reminds an abnormal stopReason twice, then blocks with the stop reason', () => {
     for (const reason of ['aborted', 'error', 'length']) {
       const fake = piFake();
       seedReview([finished({ reviewConfig: { enabled: true, rounds: 2 } })]);
       expect(() => reviewWithClock(fake, {
-        onSleep: (n, state) => { if (n === 1) state.reviewer('bỏ dở', reason); },
+        onSleep: (_n, state) => state.reviewerError(`guard chặn node_modules (${reason})`, reason),
       })).toThrow(new RegExp(`stopReason "${reason}"`));
-      expect(fake.reminderSends()).toEqual([]);
-      expect(loadTodos(home).items[0].review?.state).toBe('blocked');
+      const reminders = fake.sends.filter((send) => send.text.includes('kết thúc bất thường'));
+      expect(reminders).toHaveLength(2);
+      expect(reminders.every((send) => send.terminal === 'term-rev')).toBe(true);
+      // The reminder carries the live nonce and names the paths the pi guard refuses.
+      expect(reminders[0].text).toContain(fake.nonce());
+      expect(reminders[0].text).toContain('node_modules');
+      expect(reminders[0].text).toContain('<intec-mail nonce="<nonce>"');
+      const item = loadTodos(home).items[0];
+      expect(item.review?.state).toBe('blocked');
+      expect(item.review?.error).toContain(`stopReason "${reason}"`);
+      expect(item.review?.error).toContain('guard chặn node_modules');
     }
+  });
+
+  it('tells the reviewer which paths to stay out of before it starts', () => {
+    const prompt = buildReviewPrompt(
+      baseItem(1, { state: 'done', worktreePath: '/w/job-1' }),
+      { enabled: true, rounds: 2, agent: 'pi', model: 'litellm/m', effort: null },
+    );
+    expect(prompt).toContain('Chỉ đọc trong repo: src/, tests/, plans/ và docs/');
+    for (const dir of ['node_modules', 'dist', 'build', '.next', 'coverage']) expect(prompt).toContain(dir);
+    expect(prompt).toContain('git show');
+  });
+
+  it('attaches to a reviewer that is still open instead of launching a second one', () => {
+    const fake = piFake({
+      storedReviewer: true,
+      onSend: (terminal, text) => {
+        if (terminal === 'term-main' && text.includes('[review kết luận]')) fake.worker(answer());
+      },
+    });
+    seedReview([finished({
+      reviewConfig: { enabled: true, rounds: 2 },
+      review: {
+        state: 'running', round: 1, attempt: 1, messages: [], reviewerTerminal: 'term-rev',
+        startedAt: '2026-12-07T09:00:00.000Z', logPath: reviewLogPath(home, 1, 1),
+      },
+    })]);
+    const item = reviewWithClock(fake, { onSleep: (n, state) => { if (n === 1) state.reviewer(verdict(true)); } });
+    // The record was still `running`, so its conversation is continued, never duplicated.
+    expect(fake.launches).toEqual([]);
+    expect(item.review?.state).toBe('agreed');
+    expect(item.review?.attempt).toBe(2);
+    expect(item.review?.logPath).toBe(reviewLogPath(home, 1, 2));
   });
 
   it('resets the reminder counter for a new round', () => {
@@ -4569,6 +5384,196 @@ describe('review slots and stale claims', () => {
     );
     expect(blocked).toEqual([1]);
     expect(queue.items[0].review?.state).toBe('blocked');
+  });
+
+  /** A record whose lock the parent lost: exactly the shape that used to be blocked on sight. */
+  const orphanReview = (now: number): TodoItem['review'] => ({
+    state: 'running',
+    round: 1,
+    attempt: 2,
+    messages: [],
+    reviewerTerminal: 'term-rev',
+    startedAt: new Date(now - 60_000).toISOString(),
+  });
+  /** A probe with scripted answers, so no pass needs a real Orca or a real pi file. */
+  const probeOf = (terminals: string[] | null, activityAt: number | null) =>
+    (): { terminals: string[] | null; activityAt: number | null } => ({ terminals, activityAt });
+
+  it('keeps a running review with no pid while its reviewer terminal and transcript are alive', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    seed([baseItem(1, { state: 'done', worktreePath: wt(1), review: orphanReview(now) })], 2, defaults(1));
+    const queue = loadTodos(home);
+    // No lock file: the parent lost it, which used to be enough to block a live reviewer.
+    const blocked = reconcileReviewChildren(
+      queue, now, (line) => logs.push(line), () => false, home, probeOf(['term-main', 'term-rev'], now - 5_000),
+    );
+    expect(blocked).toEqual([]);
+    expect(queue.items[0].review?.state).toBe('running');
+    expect(queue.items[0].review?.lastSeenAt).toBe(new Date(now - 5_000).toISOString());
+    expect(queue.items[0].review?.error).toBeUndefined();
+  });
+
+  it('blocks the same record once the reviewer terminal is closed, freeing its slot', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    seed([
+      baseItem(1, { state: 'done', worktreePath: wt(1), review: orphanReview(now) }),
+      baseItem(2, { state: 'done', worktreePath: wt(2), branch: 'feat/job-2' }),
+    ], 2, defaults(1));
+    const queue = loadTodos(home);
+    const blocked = reconcileReviewChildren(
+      queue, now, (line) => logs.push(line), () => false, home, probeOf(['term-main'], now - 5_000),
+    );
+    expect(blocked).toEqual([1]);
+    expect(queue.items[0].review?.state).toBe('blocked');
+    expect(queue.items[0].review?.error).toContain('terminal reviewer đã đóng');
+    // The mark of a live claim is gone with it, so the next `todo show` cannot print a stale one.
+    expect(queue.items[0].review?.lastSeenAt).toBeUndefined();
+    // The freed slot goes to the todo that is really waiting for one.
+    expect(reviewsToStart(queue)).toEqual([2]);
+  });
+
+  it('takes the newest reviewer transcript, not the file an earlier attempt left behind', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    const dir = path.join(home, '.pi', 'agent', 'sessions', piSessionDirName(wt(1)));
+    fs.mkdirSync(dir, { recursive: true });
+    // Attempt 1's file is what `reviewChannel` still names: two attempts old, and quite stale.
+    const first = path.join(dir, 'attempt-1.jsonl');
+    const second = path.join(dir, 'attempt-2.jsonl');
+    fs.writeFileSync(first, `${JSON.stringify({
+      type: 'message',
+      message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'attempt 1 trả lời' }] },
+    })}\n`);
+    fs.writeFileSync(second, `${JSON.stringify({
+      type: 'message',
+      message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text: 'attempt 2 đang chạy' }] },
+    })}\n`);
+    fs.utimesSync(first, new Date(now - 2_000_000), new Date(now - 2_000_000));
+    fs.utimesSync(second, new Date(now - 5_000), new Date(now - 5_000));
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: wt(1),
+      review: { ...orphanReview(now), attempt: 2 },
+      reviewChannel: { via: 'jsonl', source: first },
+    })], 2, defaults(2));
+    const terminals: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term-rev', connected: true, writable: true }] } });
+      }
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+    const queue = loadTodos(home);
+    const blocked = reconcileReviewChildren(
+      queue, now, (line) => logs.push(line), () => false, home,
+      reviewLivenessProbe(home, 'orca-ide', terminals),
+    );
+    expect(blocked).toEqual([]);
+    expect(queue.items[0].review?.state).toBe('running');
+    expect(queue.items[0].review?.lastSeenAt).toBe(new Date(now - 5_000).toISOString());
+  });
+
+  it('blocks a running review whose transcript went quiet past its idle window', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    seed([baseItem(1, { state: 'done', worktreePath: wt(1), review: orphanReview(now) })], 2, defaults(2));
+    const queue = loadTodos(home);
+    const blocked = reconcileReviewChildren(
+      queue, now, (line) => logs.push(line), () => false, home,
+      // The queue allows 1800s per turn, so silence is judged on that window, never on 600s.
+      // 1900s is past it.
+      probeOf(['term-main', 'term-rev'], now - 1_900_000),
+    );
+    expect(blocked).toEqual([1]);
+    expect(queue.items[0].review?.error).toContain('transcript reviewer im lặng');
+  });
+
+  it('blocks a running review with no pid past the absolute ceiling, whatever it looks like', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: wt(1),
+      review: {
+        ...orphanReview(now),
+        startedAt: new Date(now - REVIEW_HARD_CAP_MS - 60_000).toISOString(),
+      },
+    })], 2, defaults(2));
+    const queue = loadTodos(home);
+    const blocked = reconcileReviewChildren(
+      queue, now, (line) => logs.push(line), () => false, home,
+      probeOf(['term-main', 'term-rev'], now - 5_000),
+    );
+    expect(blocked).toEqual([1]);
+    expect(queue.items[0].review?.error).toContain('đã quá trần 7200s');
+  });
+
+  it('reads the activity of the reviewer transcript through the default probe', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    seed([baseItem(1, { state: 'done', worktreePath: wt(1), review: orphanReview(now) })], 2, defaults(2));
+    const dir = path.join(home, '.pi', 'agent', 'sessions', piSessionDirName(wt(1)));
+    fs.mkdirSync(dir, { recursive: true });
+    const transcript = path.join(dir, 'term-rev.jsonl');
+    fs.writeFileSync(transcript, `${JSON.stringify({
+      type: 'message',
+      message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text: 'đang đọc diff' }] },
+    })}\n`);
+    fs.utimesSync(transcript, new Date(now - 5_000), new Date(now - 5_000));
+    const terminals: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term-rev', connected: true, writable: true }] } });
+      }
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+    const queue = loadTodos(home);
+    const blocked = reconcileReviewChildren(
+      queue, now, (line) => logs.push(line), () => false, home,
+      reviewLivenessProbe(home, 'orca-ide', terminals),
+    );
+    expect(blocked).toEqual([]);
+    expect(queue.items[0].review?.lastSeenAt).toBe(new Date(now - 5_000).toISOString());
+  });
+
+  it('writes the log path of the attempt it claims, not the first attempt', () => {
+    const noTerminals: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'repo' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }] } });
+      }
+      if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+      if (args[0] === 'terminal' && args[1] === 'list') return JSON.stringify({ ok: true, result: { terminals: [] } });
+      throw new Error(`unexpected Orca call: ${args.join(' ')}`);
+    };
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: wt(1),
+      review: {
+        state: 'blocked', round: 2, attempt: 1, messages: [],
+        logPath: reviewLogPath(home, 1, 1), error: 'attempt 1 blocked',
+      },
+    })], 2, defaults(2));
+    expect(() => reviewTodo(home, 1, {
+      run: noTerminals, cmd: 'orca-ide', log: (line) => logs.push(line),
+    })).toThrow(/review blocked/);
+    const review = loadTodos(home).items[0].review;
+    expect(review?.attempt).toBe(2);
+    expect(review?.logPath).toBe(reviewLogPath(home, 1, 2));
+    expect(review?.logPath).not.toBe(reviewLogPath(home, 1, 1));
+  });
+
+  it('quotes the log of the current attempt when it blocks a lost review', () => {
+    const now = Date.parse('2026-12-07T10:00:00.000Z');
+    const first = reviewLogPath(home, 1, 1);
+    const second = reviewLogPath(home, 1, 2);
+    fs.mkdirSync(path.dirname(second), { recursive: true });
+    fs.writeFileSync(first, 'attempt 1: child killed\n');
+    fs.writeFileSync(second, 'attempt 2: guard chặn node_modules\n');
+    seed([baseItem(1, {
+      state: 'done',
+      worktreePath: wt(1),
+      review: { ...legacyReview(), attempt: 2, logPath: second, startedAt: new Date(now - 60_000).toISOString() },
+    })], 2, defaults(2));
+    const queue = loadTodos(home);
+    const blocked = reconcileReviewChildren(queue, now, (line) => logs.push(line), () => false, home);
+    expect(blocked).toEqual([1]);
+    const error = queue.items[0].review?.error ?? '';
+    expect(error).toContain('attempt 2: guard chặn node_modules');
+    expect(error).not.toContain('attempt 1');
   });
 });
 

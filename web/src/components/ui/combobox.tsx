@@ -180,7 +180,7 @@ export function Combobox({
           </span>
           <span className="flex shrink-0 items-center gap-1.5">
             {missingFromList ? (
-              <span className="rounded bg-attention/15 px-1.5 py-0.5 text-[10px] font-medium text-attention">
+              <span className="rounded bg-attention/15 px-1.5 py-0.5 text-[11px] font-medium text-attention">
                 ngoài danh sách
               </span>
             ) : null}
@@ -307,7 +307,7 @@ export function Combobox({
                   >
                     <span className="min-w-0">
                       <span className="block truncate font-mono text-xs text-ink">{option.value}</span>
-                      {option.hint ? <span className="block truncate text-[11px] text-ink-faint">{option.hint}</span> : null}
+                      {option.hint ? <span className="block truncate text-xs text-ink-faint">{option.hint}</span> : null}
                     </span>
                     {isSelected ? <Check size={14} className="shrink-0 text-accent" /> : null}
                   </button>
@@ -333,7 +333,7 @@ export function Combobox({
             ) : null}
           </ul>
 
-          <div className="flex items-center justify-between border-t border-line px-3 py-1.5 text-[11px] text-ink-faint num">
+          <div className="flex items-center justify-between border-t border-line px-3 py-1.5 text-xs text-ink-faint num">
             <span>
               Hiển thị {sliced.length} / {totalMatched} model
             </span>

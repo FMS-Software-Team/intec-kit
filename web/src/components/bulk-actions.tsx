@@ -135,7 +135,7 @@ export function BulkActions({ selected, onClear, onDone }: BulkActionsProps) {
           ))}
         </ul>
         {selected.length === targets.length ? null : (
-          <p className="mt-2 flex items-start gap-1.5 text-[11px] text-attention">
+          <p className="mt-2 flex items-start gap-1.5 text-xs text-attention">
             <AlertTriangle size={12} className="mt-0.5 shrink-0" />
             {selected.length - targets.length} todo đã chọn không hợp lệ cho thao tác này nên được bỏ qua.
           </p>

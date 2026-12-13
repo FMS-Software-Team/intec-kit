@@ -15,6 +15,7 @@ import { SseClient } from '../src/dashboard/sse.js';
 import {
   assertPublicHosts, canonicalPublicAuthority, normalizePublicHosts, publicHostAllowedIn,
 } from '../src/dashboard/authority.js';
+import { createToken } from '../src/mcp-tokens.js';
 import { SESSION_COOKIE, issueSession, setPassword } from '../src/dashboard/auth.js';
 import { CONTROL_HEADER, CONTROL_SHUTDOWN_PATH, readWebState } from '../src/dashboard/daemon.js';
 import { sameControlKey } from '../src/dashboard/server.js';
@@ -581,6 +582,74 @@ describe('http surface', () => {
     expect((await refused.json() as { error: string }).error).toMatch(/only a failed todo/);
   });
 
+  it('closes a finished todo through POST /close and removes its worktree', async () => {
+    seedProjects();
+    seedQueue();
+    const calls: string[][] = [];
+    const handle = await start({
+      run: (_cmd, args) => {
+        calls.push(args);
+        if (args[0] === 'repo' && args[1] === 'list') return JSON.stringify({ ok: true, result: { repos: repos() } });
+        if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+        if (args[0] === 'worktree' && args[1] === 'rm') {
+          return JSON.stringify({ ok: true, result: { branchDeleted: true, branchDeleteOutcome: 'deleted' } });
+        }
+        throw new Error(`unexpected orca call: ${args.join(' ')}`);
+      },
+    });
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const res = await get(handle, '/api/todos/1/close', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { ok: boolean; removed: string[]; item: { state: string } };
+    expect(body.ok).toBe(true);
+    expect(body.removed).toEqual([path.join(home, 'wt', 'job-one')]);
+    expect(body.item.state).toBe('approved');
+    expect(calls.filter((args) => args[0] === 'worktree' && args[1] === 'rm')).toHaveLength(1);
+    const saved = loadTodos(home).items[0];
+    expect(saved.worktreePath).toBeNull();
+    expect(saved.closedAt).toBeTruthy();
+  });
+
+  it('refuses to close a running todo and reports the structured error', async () => {
+    seedProjects();
+    seedQueue();
+    const queue = loadTodos(home);
+    queue.items[0].state = 'running';
+    saveTodos(home, queue);
+    const handle = await start();
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const res = await get(handle, '/api/todos/1/close', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(res.status).toBe(400);
+    const body = await res.json() as { schemaVersion: string; ok: boolean; error: { code: string; message: string } };
+    expect(body.schemaVersion).toBe('1');
+    expect(body.ok).toBe(false);
+    expect(body.error.code).toBe('INVALID_TRANSITION');
+    expect(body.error.message).toMatch(/only a finished todo/);
+    expect(loadTodos(home).items[0].state).toBe('running');
+  });
+
+  it('requires a session for POST /close', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start();
+    const res = await raw(handle, {
+      method: 'POST',
+      pathname: '/api/todos/1/close',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(res.status).toBe(401);
+    expect(loadTodos(home).items[0].worktreePath).toBe(path.join(home, 'wt', 'job-one'));
+  });
+
   it('drops the run file of a retried todo', async () => {
     seedProjects();
     seedQueue();
@@ -1000,7 +1069,7 @@ describe('http surface', () => {
 
     const full = await (await get(handle, '/api/state')).json() as any;
     expect(Object.keys(full).sort()).toEqual(
-      ['generatedAt', 'settings', 'projects', 'suggestions', 'todos', 'brokenRuns', 'errors'].sort(),
+      ['brokenRuns', 'errors', 'generatedAt', 'projects', 'schemaVersion', 'settings', 'suggestions', 'todos'].sort(),
     );
 
     const fields = await (await get(handle, '/api/state?fields=generatedAt,todos')).json() as any;
@@ -1185,6 +1254,29 @@ describe('models catalogue', () => {
     });
     expect(failing.models).toHaveLength(1);
     expect(failing.error).toMatch(/pi not found/);
+  });
+
+  it('runs pi through INTEC_PI_COMMAND when the server has no explicit command', async () => {
+    const previous = process.env.INTEC_PI_COMMAND;
+    process.env.INTEC_PI_COMMAND = '/fake/bin/pi';
+    const seen: string[] = [];
+    try {
+      const handle = await start({
+        piCommand: undefined,
+        modelRun: (cmd) => {
+          seen.push(cmd);
+          return 'provider  model  context  max-out  thinking  images\nfake  m  1M  64K  yes  no\n';
+        },
+      });
+      const res = await get(handle, '/api/models?refresh=1');
+      expect(res.status).toBe(200);
+      expect(seen).toEqual(['/fake/bin/pi']);
+      const body = await res.json() as { models: unknown[] };
+      expect(body.models).toHaveLength(1);
+    } finally {
+      if (previous === undefined) delete process.env.INTEC_PI_COMMAND;
+      else process.env.INTEC_PI_COMMAND = previous;
+    }
   });
 });
 
@@ -1774,5 +1866,163 @@ describe('PWA assets and headers', () => {
     expect(html).toContain('safe-area-inset-top');
     expect(html).toContain('intec web · Đăng nhập');
     expect(html).not.toContain('—');
+  });
+});
+
+describe('capacity api', () => {
+  /** One running worker, so the monitor has a live agent with a process tree. */
+  function seedLiveQueue(): void {
+    const queue: TodoQueue = {
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', model: 'litellm/m', effort: 'high' },
+      items: [{
+        id: 1,
+        projects: ['alpha'],
+        agent: 'pi',
+        model: 'litellm/m',
+        effort: null,
+        name: 'job-one',
+        brief: 'Objective: x',
+        after: [],
+        state: 'running',
+        createdAt: '2026-11-30T00:00:00.000Z',
+        worktreePath: path.join(home, 'wt', 'job-one'),
+        orcaSessionId: 's-1',
+        operationId: 'op-1',
+        branch: 'feat/x',
+        error: null,
+      }],
+    };
+    saveTodos(home, queue);
+  }
+
+  function capacityRun(): OrcaRun {
+    return (_cmd, args) => {
+      if (args[0] === 'repo' && args[1] === 'list') return JSON.stringify({ ok: true, result: { repos: repos() } });
+      if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ ok: true, result: { agents: [] } });
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return JSON.stringify({
+          ok: true,
+          result: { terminals: [{ handle: 'term_pi', agentIdentity: 'pi', connected: true, writable: true }] },
+        });
+      }
+      throw new Error(`unexpected orca call: ${args.join(' ')}`);
+    };
+  }
+
+  async function startCapacity(options: Partial<Parameters<typeof startWebServer>[0]> = {}): Promise<WebServerHandle> {
+    seedProjects();
+    seedLiveQueue();
+    return start({
+      run: capacityRun(),
+      capacityIntervalMs: 20,
+      capacityPidsOf: () => [4242],
+      capacityRssMb: () => 512,
+      hostMemory: () => ({ totalMb: 16_000, availableMb: 4_000, psiSome10: 1.5 }),
+      ...options,
+    });
+  }
+
+  it('refuses an anonymous read of /api/capacity', async () => {
+    const handle = await startCapacity();
+    const res = await raw(handle, { pathname: '/api/capacity' });
+    expect(res.status).toBe(401);
+  });
+
+  it('answers the same shape as the SSE event names', async () => {
+    const handle = await startCapacity();
+    const res = await get(handle, '/api/capacity');
+    expect(res.status).toBe(200);
+    const payload = await res.json() as any;
+    expect(payload.schemaVersion).toBe('1');
+    expect(Object.keys(payload).sort()).toEqual(
+      ['agents', 'budget', 'containers', 'cpuBudget', 'disk', 'generatedAt', 'host', 'schemaVersion', 'slice', 'slots'],
+    );
+    expect(payload.host).toEqual({ totalMb: 16_000, availableMb: 4_000, psiSome10: 1.5 });
+    expect(payload.agents).toEqual([{
+      todoId: 1,
+      agent: 'pi',
+      model: 'litellm/m',
+      rssMb: 512,
+      estimateMb: 700,
+      source: 'default',
+      state: 'running',
+    }]);
+    expect(payload.budget).toEqual({ agentMemoryBudgetMb: 8 * 1024, reservedMb: 700 });
+    expect(JSON.stringify(payload)).not.toContain(home);
+  });
+
+  it('drops the RSS to 0 when the agent vanishes between samples, without failing', async () => {
+    let pids: number[] = [4242];
+    const handle = await startCapacity({ capacityPidsOf: () => pids, capacityRssMb: (list) => list.length * 512 });
+    expect(((await (await get(handle, '/api/capacity')).json()) as any).agents[0].rssMb).toBe(512);
+
+    pids = [];
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const after = (await (await get(handle, '/api/capacity')).json()) as any;
+    expect(after.agents[0].rssMb).toBe(0);
+    expect(after.agents[0].state).toBe('running');
+  });
+
+  it('emits a capacity event on the existing stream within one tick', async () => {
+    const handle = await startCapacity();
+    const controller = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${handle.port}/api/events`, {
+      headers: { cookie: cookieHeader(handle) },
+      signal: controller.signal,
+    });
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let seen = '';
+    for (let i = 0; i < 20 && !seen.includes('event: capacity'); i += 1) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      seen += decoder.decode(value);
+    }
+    controller.abort();
+    expect(seen).toContain('event: capacity');
+    const frame = seen.slice(seen.indexOf('event: capacity'));
+    const data = JSON.parse(frame.slice(frame.indexOf('data: ') + 6).split('\n')[0]);
+    expect(data.schemaVersion).toBe('1');
+    expect(data.agents[0].todoId).toBe(1);
+  });
+});
+
+describe('mcp over http', () => {
+  const rpc = (method: string, id: number | null = 1) => JSON.stringify({ jsonrpc: '2.0', ...(id === null ? {} : { id }), method });
+  const post = (handle: WebServerHandle, headers: Record<string, string>, body: string) =>
+    fetch(`http://127.0.0.1:${handle.port}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body });
+
+  it('đòi Bearer token: không token, token sai và cookie phiên đều bị từ chối', async () => {
+    const handle = await start();
+    expect((await post(handle, {}, rpc('tools/list'))).status).toBe(401);
+    expect((await post(handle, { authorization: 'Bearer intec_mcp_wrong' }, rpc('tools/list'))).status).toBe(401);
+    const cookie = `${SESSION_COOKIE}=${issueSession(JSON.parse(fs.readFileSync(path.join(home, '.config', 'intec', 'web.json'), 'utf-8')).secret)}`;
+    expect((await post(handle, { cookie }, rpc('tools/list'))).status).toBe(401);
+    expect((await fetch(`http://127.0.0.1:${handle.port}/mcp`)).status).toBe(405);
+  });
+
+  it('token đúng gọi được initialize và tools/list; notification trả 202; origin lạ bị chặn', async () => {
+    const handle = await start();
+    const { token } = createToken(home, 'test');
+    const auth = { authorization: `Bearer ${token}` };
+    const list = await post(handle, auth, rpc('tools/list'));
+    expect(list.status).toBe(200);
+    const body = (await list.json()) as { result: { tools: { name: string }[] } };
+    expect(body.result.tools.map((t) => t.name)).toContain('todo_add');
+    expect((await post(handle, auth, rpc('notifications/initialized', null))).status).toBe(202);
+    expect((await post(handle, { ...auth, origin: 'http://evil.example' }, rpc('tools/list'))).status).toBe(403);
+  });
+
+  it('API quản lý token cần cookie phiên, và không bao giờ trả lại hash', async () => {
+    const handle = await start();
+    expect((await fetch(`http://127.0.0.1:${handle.port}/api/mcp/tokens`)).status).toBe(401);
+    const created = await (await get(handle, '/api/mcp/tokens', { method: 'POST', body: JSON.stringify({ label: 'ui' }) })).json() as { token: string; info: { id: string } };
+    expect(created.token.startsWith('intec_mcp_')).toBe(true);
+    const listed = await (await get(handle, '/api/mcp/tokens')).text();
+    expect(listed).toContain('"ui"');
+    expect(listed).not.toContain(created.token);
+    expect(listed).not.toContain('hash');
   });
 });

@@ -316,7 +316,7 @@ describe('admission ceiling', () => {
     expect(logs).toContain('dispatched #1 via --now');
   });
 
-  it('sendTodo refuses at the limit and never sets running', () => {
+  it('sendTodo queues at the limit and never sets running', () => {
     writeRegistry();
     const worktree = makeWorktree('done-1');
     seed([
@@ -324,7 +324,10 @@ describe('admission ceiling', () => {
       item(2, { state: 'running', worktreePath: makeWorktree('job-2') }),
       item(3, { state: 'running', worktreePath: makeWorktree('job-3') }),
     ], 2);
-    expect(() => sendTodo(home, 1, 'more work', opts())).toThrow(/maxParallel/);
+    const queued = sendTodo(home, 1, 'more work', opts());
+    expect(queued.via).toBe('queued');
+    expect(queued.item.pendingSend?.text).toBe('more work');
+    expect(queued.item.pendingSend?.reason).toContain('slot');
     expect(stateOf(1)).toBe('done');
   });
 
@@ -354,8 +357,10 @@ describe('admission ceiling', () => {
       item(1, { state: 'running', worktreePath: running, verify: { state: 'running', startedAt: new Date().toISOString() } }),
       item(3, { state: 'done', worktreePath: done }),
     ], 4);
-    // A follow-up has nowhere to wait, so it is refused and the todo is left untouched.
-    expect(() => sendTodo(home, 3, 'more', opts())).toThrow(/chờ tài nguyên cpu\/đĩa rồi gửi lại/);
+    // A follow-up waits for the cpu it needs instead of failing, and the todo stays as it was.
+    const queued = sendTodo(home, 3, 'more', opts());
+    expect(queued.via).toBe('queued');
+    expect(queued.item.pendingSend?.reason).toContain('cpu_budget');
     expect(stateOf(3)).toBe('done');
   });
 });

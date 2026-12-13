@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  agentNeedsInput, attentionReason, bucketOf, selectTodos, sortTodos,
+  agentNeedsInput, attentionReason, bucketOf, KANBAN_COLUMNS, kanbanColumnOf, selectTodos, sortTodos,
 } from '../src/dashboard/ax.js';
 import {
   agentNeedsInput as webNeedsInput,
@@ -9,6 +9,10 @@ import {
   selectTodos as webSelectTodos,
   sortTodos as webSortTodos,
 } from '../web/src/lib/dashboard.js';
+import {
+  KANBAN_COLUMNS as WEB_KANBAN_COLUMNS,
+  kanbanColumnOf as webKanbanColumnOf,
+} from '../web/src/lib/kanban.js';
 
 /**
  * The dashboard rules exist twice: `web/src/lib/dashboard.ts` for the browser and
@@ -176,5 +180,29 @@ describe('resolved runner model in search', () => {
   it('still matches the snapshot when the runner is absent', () => {
     const legacy = [todo({ id: 33, name: 'legacy', model: 'litellm/old' })] as never[];
     expect(webSelectTodos(legacy, { q: 'litellm/old' } as never).map((item) => item.id)).toEqual([33]);
+  });
+});
+
+describe('kanban 13-state to 7-column parity', () => {
+  it('matches active columns and all 13 PreviewState mappings between server and web', () => {
+    expect([...WEB_KANBAN_COLUMNS]).toEqual([...KANBAN_COLUMNS]);
+    const states = [
+      'queued',
+      'running',
+      'linting',
+      'building',
+      'starting',
+      'testing',
+      'fixing',
+      'reviewing',
+      'pr_open',
+      'ready',
+      'blocked',
+      'merged',
+      'cancelled',
+    ] as const;
+    for (const s of states) {
+      expect(webKanbanColumnOf(s)).toBe(kanbanColumnOf(s));
+    }
   });
 });

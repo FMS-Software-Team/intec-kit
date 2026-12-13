@@ -28,7 +28,7 @@ commands:
                         [--notify-thread <chat-thread-id>] [--review] [--verify] [--now]);
                         model/effort come from projects.yaml (runner:/review:) + defaults
   todo list             queued work (--json, --all)
-  todo show <id>        one todo as a tree: state, branch, worktree and its review mail
+  todo show <id>        one todo as a tree: state, branch, worktree and its review mail [--json]
   todo review <id>      run the two-session review now: one reviewer beside the worker in the
                         same worktree, exchanging mail until both agree (--review-timeout <giây>,
                         --attempt <n> to claim the attempt a detached child was spawned for)
@@ -41,19 +41,28 @@ commands:
   todo verify <id>      run the project's up/health/seed/test/down in the worker's worktree and
                         record verify.state (passed/failed/blocked/queued); --dry-run prints the
                         plan without running anything
-  todo stack list       QA stacks (label intec.qa=1) and containers that look like forgotten
-                        stacks; read only
-  todo stack reap       dry run: print the stacks the reaper would remove (--apply removes them)
+  todo test <id>        run QA smoke probe + AI tester on a preview stack
+  todo preview-step <id> run a single preview phase (linting|building|testing)
+  todo queue <cmd>      pause | resume [--project <name>] | priority <id> <n>
+  todo stack list       preview + QA stacks and containers that look like forgotten stacks; read only
+  todo stack reap       dry run: print the stacks the reaper would remove (--apply, --preview, --qa)
+  preview plan <repo>   inspect a repo and plan preview onboarding (--apply, --json)
+  preview rotate-auth   rotate 0600 preview basic auth password and reload proxy
+  preview probe <proj>  real read-only Mongo probe from the preview network (--todo <id>, --json)
+  preview pilot-report <proj>  IK-26 measurements + threshold advice (--out <file>, --json)
   todo notify-test      check the notify setup without sending: --thread <id> runs
                         openmausbot send --dry-run and prints the CLI and send id
   todo retry|cancel|approve|unblock <id>   move one todo to another state
   todo wait <id[,id]>   block until todos finish (exit 0 done, 2 failed/cancelled/blocked, 3 timeout)
   todo timer show       print the dispatch schedule: seconds between passes and the run window
   todo timer set        [--interval <30-900>] [--window <HH:MM-HH:MM>|off]; off/blank = 24/7
+  mcp                   MCP server (stdio) cho agent: project/todo list, show, ask, add, reply, send, cancel
+  mcp token create      tạo token cho MCP qua HTTP (POST /mcp của intec web): --label <tên>
+  mcp token list|revoke <id>   xem hoặc thu hồi token (web cũng có mục Cài đặt > MCP)
   web                   dashboard for projects, todos and running pi tasks
   web start|stop|status|restart|logs   run it in the background and control that process
   web passwd            set/change the dashboard password (TTY or --password-stdin)
-  web service install|uninstall|status cài service tự khởi động (systemd/launchd/Task Scheduler)
+  web service install|uninstall|status cài service tự khởi động (systemd/Task Scheduler)
 
 options:
   --agent pi,omp,...    limit to these agents
@@ -80,6 +89,7 @@ options:
   --attempt <n>         todo review: claim the attempt a detached child was spawned for
   --review-timeout <giây>  todo review: ceiling of one review turn in seconds (60-7200, default 1800
                         or defaults.review.turnTimeoutSeconds)
+  --label <tên>         mcp token create: nhãn để nhận ra token
   --thread <id>         todo notify-test: chat thread id to dry-run against
   --now                 todo add: xét trước hàng đợi (vẫn tôn trọng maxParallel và capacity)
   --verify              todo add: chạy verify của dự án sau khi worker xong (chỉ ghi chú khi
@@ -116,6 +126,13 @@ async function main(): Promise<void> {
     await commands.todo(home, flags, positional);
     return;
   }
+  if (cmd === 'mcp') {
+    const mcpHome = typeof flags.home === 'string' ? flags.home : undefined;
+    if (positional[0] === 'token') return (await import('./commands/mcp.js')).mcpToken(home, flags, positional.slice(1));
+    const { serveMcp, spawnCli } = await import('./mcp.js');
+    return serveMcp(spawnCli(mcpHome));
+  }
+  if (cmd === 'preview') return commands.preview(home, flags, positional);
   // The dashboard is per-machine like `project`/`todo`; it only needs its built frontend.
   if (cmd === 'web') {
     await commands.web(home, flags, positional, repeated);

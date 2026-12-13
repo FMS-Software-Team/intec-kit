@@ -169,7 +169,7 @@ export function AddProjectDialog({
                       <FolderGit2 size={14} className="mt-0.5 shrink-0 text-ink-faint" />
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-xs font-medium text-ink">{suggestion.displayName}</span>
-                        <span className="block truncate font-mono text-[11px] text-ink-faint">{suggestion.path}</span>
+                        <span className="block truncate font-mono text-xs text-ink-faint">{suggestion.path}</span>
                       </span>
                       {active ? <Badge tone="accent">đang chọn</Badge> : null}
                     </button>
@@ -210,7 +210,7 @@ export function AddProjectDialog({
                 <TriangleAlert size={12} /> {pathError}
               </span>
             ) : (
-              <span className="mt-1 block text-[11px] text-ink-faint">
+              <span className="mt-1 block text-xs text-ink-faint">
                 Phải là git repo. Nếu Orca chưa biết repo này, intec sẽ chạy `orca repo add` trước khi ghi registry.
               </span>
             )}

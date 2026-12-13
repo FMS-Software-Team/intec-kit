@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Copy, FolderGit2, LayoutDashboard, ListTodo, Plus, RefreshCw, Search, Settings2, TerminalSquare,
+  Activity, Copy, FolderGit2, Layers, LayoutDashboard, ListTodo, Plus, RefreshCw, Search, Settings2, TerminalSquare,
 } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import type { Snapshot } from '../../lib/types';
 
-export type NavPage = 'overview' | 'todos' | 'projects' | 'settings';
+export type NavPage = 'overview' | 'todos' | 'queue' | 'capacity' | 'projects' | 'settings';
 
 interface PaletteAction {
   id: string;
@@ -84,6 +84,22 @@ export function CommandPalette({
         hint: `${snapshot.todos.length} todo trong hàng đợi`,
         icon: ListTodo,
         run: () => onNavigate('todos'),
+      },
+      {
+        id: 'nav-queue',
+        group: 'Điều hướng',
+        label: 'Hàng đợi & Slot',
+        hint: 'Thứ tự FIFO, ETA, tạm dừng và độ ưu tiên',
+        icon: Layers,
+        run: () => onNavigate('queue'),
+      },
+      {
+        id: 'nav-capacity',
+        group: 'Điều hướng',
+        label: 'Tài nguyên & Capacity',
+        hint: 'Slice RAM, Docker disk, container stats và agent budget',
+        icon: Activity,
+        run: () => onNavigate('capacity'),
       },
       {
         id: 'nav-projects',
@@ -237,9 +253,9 @@ export function CommandPalette({
                     <Icon size={15} className={isSelected ? 'shrink-0 text-accent' : 'shrink-0 text-ink-faint'} />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-[13px] font-medium text-ink">{item.label}</span>
-                      {item.hint ? <span className="block truncate text-[11px] text-ink-faint">{item.hint}</span> : null}
+                      {item.hint ? <span className="block truncate text-xs text-ink-faint">{item.hint}</span> : null}
                     </span>
-                    <span className="shrink-0 rounded border border-line bg-sunken px-1.5 py-0.5 text-[10px] text-ink-faint">
+                    <span className="shrink-0 rounded border border-line bg-sunken px-1.5 py-0.5 text-[11px] text-ink-faint">
                       {item.group}
                     </span>
                   </button>

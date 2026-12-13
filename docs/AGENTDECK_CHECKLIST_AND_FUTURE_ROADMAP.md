@@ -26,6 +26,9 @@ Bảng checklist dưới đây tổng hợp toàn bộ các bài toán kỹ thu�
 - [x] **Điều phối tải đồng thời (Concurrency Control)**: Sử dụng Semaphore điều phối mặc định **5 slots** chạy song song (hỗ trợ tùy biến linh hoạt từ 1 - 10 slots).
 - [x] **Triệt tiêu Zombie / Orphan Processes khi ngắt task**: Khởi tạo tiến trình với cờ `detached: true` để tạo Process Group độc lập, cho phép ngắt toàn bộ cây tiến trình con (compiler, git, test runner) bằng `process.kill(-pgid, 'SIGKILL')`.
 - [x] **Tránh vòng lặp vô tận (Infinite Loop / Token Burn)**: Thiết lập `hard_timeout` tự động hủy bỏ task nếu vượt quá thời gian tối đa cho phép.
+- [x] **Trả RAM khi agent đã xong việc**: Với dự án bật `runner.stopAfterDone`, quest dừng agent sau `idleGraceSec` khi todo `done`, review đã kết luận, agent không `working`, người dùng không chờ trả lời và worktree sạch. Việc dừng đóng terminal rồi `SIGTERM`/`SIGKILL` cả cây tiến trình (MCP, build con) nhận diện qua `ORCA_TERMINAL_HANDLE`.
+- [x] **Resume đúng phiên khi giao thêm việc**: Ghi lại file phiên pi của worker theo nonce trong tin nhắn đầu tiên (không chọn "file mới nhất" vì worktree có cả session reviewer/fixer), rồi `todo send` mở lại đúng phiên đó với `pi --session <file>` và fallback về launch phiên mới khi không resume được.
+- [x] **Trần RAM cho agent**: `capacity.agent_memory_budget_gb` cộng dồn RAM ước tính (p90 của 20 mẫu thực tế trong `capacity-stats.jsonl`, mặc định theo agent) của worker và reviewer; vượt trần thì todo ở lại `verify-queued` hoặc review chờ, không spawn thêm.
 
 ### 4. Giải quyết Xung đột Mã nguồn (Git Merge Conflict Prevention)
 - [x] **Phòng ngừa xung đột từ đầu (File Ownership Locking)**: So sánh danh sách `Target Files` của task mới với các task đang chạy. Nếu trùng file cốt lõi (như `schema.prisma`, `routes.ts`), tự động giữ task ở hàng đợi, không cho chạy song song.
@@ -41,6 +44,7 @@ Bảng checklist dưới đây tổng hợp toàn bộ các bài toán kỹ thu�
 - [x] **Live Terminal Streaming**: Stream `stdout`/`stderr` giữ nguyên mã màu ANSI qua WebSocket, render mượt mà bằng thư viện `@xterm/xterm`.
 - [x] **Kill Switch tức thì trên Web**: Nút bấm ngắt khẩn cấp kèm hộp thoại xác nhận trên UI.
 - [x] **Bảo mật truy cập**: Bảo vệ API và WebSocket bằng **JWT Authentication** (Bearer Token).
+- [x] **Số liệu dung lượng sống**: `GET /api/capacity` và event `capacity` trên SSE trả RAM máy (MemTotal/MemAvailable + PSI `some avg10`), RSS thực của từng agent, ước lượng và trần ngân sách; lấy mẫu tối đa 5 giây một lần, không lộ đường dẫn hay command line.
 
 ---
 

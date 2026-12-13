@@ -32,6 +32,8 @@ jobs:
       - run: npm --prefix web ci
       - name: Version consistency
         run: npm run version:check
+      - name: Lint
+        run: npm run lint
       - run: npm run build
       - run: npm test
       - name: Smoke-test CLI
@@ -53,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

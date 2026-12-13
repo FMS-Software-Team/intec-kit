@@ -2,10 +2,11 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle, CheckCircle2, Download, Loader2, Minus, Plus, RefreshCw, RotateCcw, Save, ShieldCheck,
 } from 'lucide-react';
-import { api, ApiError } from '../lib/api';
+import { api, ApiError, createMcpToken, fetchMcpTokens, revokeMcpToken, type McpTokenInfo } from '../lib/api';
 import { usePwaInstall } from '../lib/pwa';
 import type { ModelCache, Snapshot } from '../lib/types';
 import { relative } from '../lib/format';
+import { isSettingsDirty, saveBarLabel, saveBarState, type SettingsDraft } from '../lib/settings-draft';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Combobox } from '../components/ui/combobox';
@@ -24,31 +25,33 @@ const EFFORTS = [
 
 type Effort = (typeof EFFORTS)[number]['value'];
 
-/** Every value the form can put back, captured before a save so "Hoàn tác" is possible. */
-interface Draft {
-  maxParallel: string;
-  model: string | null;
-  effort: Effort;
-  notifyThread: string;
-  reviewEnabled: boolean;
-  reviewRounds: string;
-  reviewAgent: string;
-  reviewModel: string | null;
-  reviewEffort: Effort;
-  intervalSeconds: string;
-  runWindow: string;
+/** In-page shortcuts, so a long form never hides where a setting lives. */
+const SECTIONS = [
+  { id: 'settings-model', label: 'Model' },
+  { id: 'settings-review', label: 'Review' },
+  { id: 'settings-schedule', label: 'Lịch chạy' },
+  { id: 'settings-runner', label: 'Runner' },
+  { id: 'settings-mcp', label: 'MCP' },
+  { id: 'settings-pwa', label: 'PWA' },
+] as const;
+
+function scrollToSection(id: string): void {
+  document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
-function statusLine(dirty: boolean, saved: boolean): React.ReactNode {
-  if (dirty) return <span className="font-medium text-attention">Có thay đổi chưa lưu</span>;
-  if (saved) {
+function statusLine(dirty: boolean, savedNotice: boolean): React.ReactNode {
+  const state = saveBarState(dirty, savedNotice);
+  if (state === 'dirty') {
+    return <span className="font-medium text-attention">{saveBarLabel(state)}</span>;
+  }
+  if (state === 'saved') {
     return (
       <span className="flex items-center gap-1.5 font-medium text-accent">
-        <CheckCircle2 size={14} /> Đã lưu cài đặt
+        <CheckCircle2 size={14} /> {saveBarLabel(state)}
       </span>
     );
   }
-  return <span className="text-ink-faint">Mọi thay đổi đã đồng bộ</span>;
+  return <span className="text-ink-faint">{saveBarLabel(state)}</span>;
 }
 
 const REVIEW_ROUNDS_MIN = 1;
@@ -92,16 +95,10 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
   // Values from just before the last save, so "Hoàn tác" can put them back.
-  const [undo, setUndo] = useState<Draft | null>(null);
-
-  const isDirty = model !== savedModel || effort !== savedEffort || maxParallel !== savedParallel
-    || notifyThread !== savedNotifyThread
-    || reviewEnabled !== savedReviewEnabled || reviewRounds !== savedReviewRounds
-    || reviewAgent !== savedReviewAgent || reviewModel !== savedReviewModel || reviewEffort !== savedReviewEffort
-    || intervalSeconds !== savedIntervalSeconds || runWindow !== savedRunWindow;
+  const [undo, setUndo] = useState<SettingsDraft | null>(null);
 
   /** What the queue holds right now, so "Hoàn tác" restores the last saved values. */
-  function savedDraft(): Draft {
+  function savedDraft(): SettingsDraft {
     return {
       maxParallel: savedParallel,
       model: savedModel,
@@ -117,7 +114,23 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     };
   }
 
-  function applyDraft(next: Draft): void {
+  const draft: SettingsDraft = {
+    maxParallel,
+    model,
+    effort,
+    notifyThread,
+    reviewEnabled,
+    reviewRounds,
+    reviewAgent,
+    reviewModel,
+    reviewEffort,
+    intervalSeconds,
+    runWindow,
+  };
+
+  const isDirty = isSettingsDirty(savedDraft(), draft);
+
+  function applyDraft(next: SettingsDraft): void {
     setMaxParallel(next.maxParallel);
     setModel(next.model);
     setEffort(next.effort);
@@ -283,6 +296,9 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
       .join(' · '),
   }));
 
+  const pinnedProjects = snapshot.projects.filter((p) => Boolean(p.runner?.model || p.review?.model));
+  const singleAllowedRunner = snapshot.settings.allowedRunners.length <= 1;
+
   return (
     <div className="max-w-2xl space-y-6">
       <div
@@ -321,21 +337,51 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
         </div>
       </div>
 
+      <nav aria-label="Mục cài đặt" className="sticky top-0 z-20 -mx-1 flex flex-wrap gap-1 border-b border-line bg-canvas/95 px-1 py-2 backdrop-blur">
+        {SECTIONS.map((section) => (
+          <button
+            key={section.id}
+            type="button"
+            onClick={() => scrollToSection(section.id)}
+            className="cursor-pointer rounded-md border border-line bg-panel px-2.5 py-1 text-xs font-medium text-ink-dim transition-colors hover:border-line-strong hover:text-ink"
+          >
+            {section.label}
+          </button>
+        ))}
+      </nav>
+
       <section className="space-y-4">
         <SectionHead title="Cấu hình mặc định cho todo" />
         <p className="text-xs text-ink-dim">
           Giá trị được lưu trong <code className="font-mono text-ink">~/.config/intec/todos.yaml</code>. File{' '}
           <code className="font-mono text-ink">~/.pi/agent/settings.json</code> không bị ghi đè.
         </p>
+        {pinnedProjects.length > 0 ? (
+          <div className="rounded-lg border border-attention/40 bg-attention/10 px-3.5 py-2.5 text-xs text-ink">
+            <p className="font-medium text-attention">
+              {pinnedProjects.length} project đang ghim model riêng trong{' '}
+              <code className="font-mono">~/.config/intec/projects.yaml</code> (ưu tiên cao hơn mặc định ở đây):
+            </p>
+            <ul className="mt-1.5 space-y-0.5 font-mono text-xs text-ink-dim">
+              {pinnedProjects.map((p) => (
+                <li key={p.name}>
+                  <span className="font-medium text-ink">{p.name}</span>
+                  {p.runner?.model ? ` · runner: ${p.runner.model}` : ''}
+                  {p.review?.model ? ` · review: ${p.review.model}` : ''}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
 
         <div className="space-y-5 rounded-lg border border-line bg-panel p-4">
-          <div>
+          <div id="settings-model" className="scroll-mt-20">
             <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
               <label htmlFor="model-combobox" className="text-xs font-medium text-ink">
                 Model mặc định <span className="text-danger">*</span>
               </label>
               <div className="flex items-center gap-2">
-                <span className="text-[11px] text-ink-faint num">
+                <span className="text-xs text-ink-faint num">
                   {catalogue ? `${catalogue.models.length} model · cập nhật ${relative(catalogue.fetchedAt)}` : 'Đang tải danh sách'}
                 </span>
                 <Button size="sm" variant="ghost" disabled={loadingModels} onClick={() => void refreshModels()}>
@@ -354,7 +400,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
               clearLabel="Chưa cấu hình (chặn chạy agent)"
             />
             {catalogue?.error ? <p className="mt-1.5 text-xs text-attention">{catalogue.error}</p> : null}
-            <p id="model-help" className="mt-1.5 text-[11px] text-ink-faint">
+            <p id="model-help" className="mt-1.5 text-xs text-ink-faint">
               Danh sách đọc từ <code className="font-mono">pi --list-models</code> và cache cục bộ. Hỗ trợ tìm nhiều từ khoá (vd: <code className="font-mono">litellm gpt</code>).
             </p>
           </div>
@@ -367,12 +413,12 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
               options={EFFORTS.map((option) => ({ value: option.value, label: option.label }))}
               onChange={setEffort}
             />
-            <p className="mt-1.5 text-[11px] text-ink-faint">
+            <p className="mt-1.5 text-xs text-ink-faint">
               Pi map effort sang <code className="font-mono">--thinking</code> khi khởi chạy worktree.
             </p>
           </div>
 
-          <div className="space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
+          <div id="settings-review" className="scroll-mt-20 space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-ink">Review sau khi worker xong</span>
               <Switch
@@ -382,7 +428,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 onChange={setReviewEnabled}
               />
             </div>
-            <p className="text-[11px] text-ink-faint">
+            <p className="text-xs text-ink-faint">
               {reviewEnabled
                 ? 'Đang bật: mỗi todo xong được reviewer thứ hai trong cùng worktree đọc lại diff và trao đổi mail với worker tới khi cả hai chốt.'
                 : 'Đang tắt: todo xong sẽ vào thẳng danh sách chờ duyệt, không có vòng review thứ hai.'}{' '}
@@ -402,7 +448,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 onChange={(event) => setReviewRounds(event.target.value)}
                 className="w-20 text-center font-mono num"
               />
-              <p className="mt-1.5 text-[11px] text-ink-faint">
+              <p className="mt-1.5 text-xs text-ink-faint">
                 {REVIEW_ROUNDS_MIN}–{REVIEW_ROUNDS_MAX}; chạm trần thì review dừng ở <code className="font-mono">blocked</code> để người xem.
               </p>
             </div>
@@ -425,7 +471,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 <label htmlFor="review-model-combobox" className="text-xs font-medium text-ink">
                   Model review
                 </label>
-                <span className="text-[11px] text-ink-faint">Trống: dùng model của todo</span>
+                <span className="text-xs text-ink-faint">Trống: dùng model của todo</span>
               </div>
               <Combobox
                 id="review-model-combobox"
@@ -480,15 +526,15 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 <Plus size={14} />
               </Button>
             </div>
-            <p className="mt-1.5 text-[11px] text-ink-faint">
+            <p className="mt-1.5 text-xs text-ink-faint">
               Trường <code className="font-mono">maxParallel</code> trong <code className="font-mono">todos.yaml</code>; mục chờ phụ thuộc không chiếm slot.
             </p>
           </div>
 
-          <div className="space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
+          <div id="settings-schedule" className="scroll-mt-20 space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
             <div>
               <span className="block text-xs font-medium text-ink">Lịch chạy</span>
-              <p className="mt-1 text-[11px] text-ink-faint">
+              <p className="mt-1 text-xs text-ink-faint">
                 Nhịp và khung giờ <code className="font-mono">intec web</code> giao việc cho agent. Giá trị đọc lại mỗi lượt, nên đổi xong không cần restart service.
               </p>
             </div>
@@ -506,7 +552,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 onChange={(event) => setIntervalSeconds(event.target.value)}
                 className="w-24 text-center font-mono num"
               />
-              <p className="mt-1.5 text-[11px] text-ink-faint">
+              <p className="mt-1.5 text-xs text-ink-faint">
                 {TIMER_INTERVAL_MIN}–{TIMER_INTERVAL_MAX} giây; mặc định 90.
               </p>
             </div>
@@ -522,18 +568,23 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 placeholder="08:00-18:00"
                 className="w-40 font-mono"
               />
-              <p className="mt-1.5 text-[11px] text-ink-faint">
+              <p className="mt-1.5 text-xs text-ink-faint">
                 Giờ máy, dạng <code className="font-mono">HH:MM-HH:MM</code>; qua đêm được (<code className="font-mono">22:00-06:00</code>).
                 Để trống = chạy 24/7. Ngoài khung, todo chỉ chờ lâu hơn chứ không mất việc.
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-sunken px-3 py-2.5">
+          <div
+            id="settings-runner"
+            className="flex scroll-mt-20 flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-sunken px-3 py-2.5"
+          >
             <div>
-              <span className="block text-[11px] uppercase tracking-wider text-ink-faint">Runner được phép</span>
+              <span className="block text-xs uppercase tracking-wider text-ink-faint">Runner</span>
               <span className="text-xs text-ink-dim">
-                Hỗ trợ: {snapshot.settings.allowedRunners.join(', ')}
+                {singleAllowedRunner
+                  ? 'Agent chạy todo trong hàng đợi'
+                  : `Được phép: ${snapshot.settings.allowedRunners.join(', ')}`}
               </span>
             </div>
             <Badge tone="accent">{snapshot.settings.runner}</Badge>
@@ -550,15 +601,18 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
               placeholder="Để trống nếu không báo về chat"
               className="font-mono"
             />
-            <p className="mt-1.5 text-[11px] text-ink-faint">
+            <p className="mt-1.5 text-xs text-ink-faint">
               Todo tạo bằng <code className="font-mono">intec todo add</code> mà không truyền{' '}
               <code className="font-mono">--notify-thread</code> sẽ báo về thread này khi xong, lỗi hoặc cần bạn trả lời.
               Để trống thì không báo.
             </p>
           </div>
+        </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
-            <div className="flex items-center gap-2 text-xs">
+        {/* Reachable from any section: the form is long, saving must not require scrolling to the end. */}
+        <div className="sticky bottom-0 z-20 -mx-1 rounded-lg border border-line bg-panel/95 px-3.5 py-2.5 shadow-[var(--shadow-overlay)] backdrop-blur">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
               {statusLine(isDirty, savedNotice)}
               {error ? <span className="text-danger">{error}</span> : null}
             </div>
@@ -583,17 +637,113 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                   <RotateCcw size={13} /> Hoàn tác
                 </Button>
               ) : null}
-              <Button variant="primary" size="md" disabled={busy} onClick={() => void save()}>
-                {busy ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
-                {busy ? 'Đang lưu…' : 'Lưu cài đặt'}
-              </Button>
+              {isDirty ? (
+                <Button variant="primary" size="md" disabled={busy} onClick={() => void save()}>
+                  {busy ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
+                  {busy ? 'Đang lưu…' : 'Lưu cài đặt'}
+                </Button>
+              ) : null}
             </div>
           </div>
         </div>
       </section>
 
+      <McpSection />
+
       <InstallSection />
     </div>
+  );
+}
+
+/** Token cho MCP qua HTTP: tạo ở đây, giá trị chỉ hiện một lần. */
+function McpSection() {
+  const toast = useToast();
+  const [tokens, setTokens] = useState<McpTokenInfo[]>([]);
+  const [label, setLabel] = useState('');
+  const [fresh, setFresh] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const endpoint = `${window.location.origin}/mcp`;
+
+  const reload = useCallback(() => {
+    fetchMcpTokens().then((r) => setTokens(r.tokens)).catch((e: unknown) => {
+      toast.push(e instanceof Error ? e.message : String(e), 'error');
+    });
+  }, [toast]);
+  useEffect(reload, [reload]);
+
+  async function create() {
+    setBusy(true);
+    try {
+      const r = await createMcpToken(label);
+      setFresh(r.token);
+      setLabel('');
+      reload();
+    } catch (e) {
+      toast.push(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revoke(id: string) {
+    try {
+      await revokeMcpToken(id);
+      reload();
+    } catch (e) {
+      toast.push(e instanceof Error ? e.message : String(e), 'error');
+    }
+  }
+
+  const command = `claude mcp add --transport http intec ${endpoint} --header "Authorization: Bearer ${fresh ?? '<token>'}"`;
+  return (
+    <section id="settings-mcp" className="scroll-mt-20 space-y-4">
+      <SectionHead title="MCP" />
+      <div className="space-y-3 rounded-lg border border-line bg-panel p-4">
+        <p className="text-xs text-ink-dim">
+          Cho agent điều khiển hàng đợi todo qua MCP. Endpoint:{' '}
+          <code className="font-mono text-ink">{endpoint}</code> (gửi kèm{' '}
+          <code className="font-mono text-ink">Authorization: Bearer &lt;token&gt;</code>). Agent chạy cùng máy có thể
+          dùng <code className="font-mono text-ink">intec mcp</code> (stdio) mà không cần token.
+        </p>
+        <div className="flex gap-2">
+          <Input
+            value={label}
+            placeholder="Nhãn token, ví dụ: laptop-claude"
+            maxLength={60}
+            onChange={(e) => setLabel(e.target.value)}
+          />
+          <Button variant="primary" size="md" disabled={busy || label.trim() === ''} onClick={() => void create()}>
+            {busy ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />} Tạo token
+          </Button>
+        </div>
+        {fresh ? (
+          <div className="space-y-2 rounded-md border border-line p-3">
+            <p className="text-xs font-medium text-attention">Lưu token ngay, sẽ không hiện lại:</p>
+            <code className="block break-all font-mono text-xs text-ink">{fresh}</code>
+            <code className="block break-all font-mono text-xs text-ink-dim">{command}</code>
+            <Button size="md" onClick={() => setFresh(null)}>Đã lưu</Button>
+          </div>
+        ) : null}
+        {tokens.length === 0 ? (
+          <p className="text-xs text-ink-faint">Chưa có token nào.</p>
+        ) : (
+          <ul className="divide-y divide-line text-xs">
+            {tokens.map((t) => (
+              <li key={t.id} className="flex items-center justify-between gap-2 py-2">
+                <span>
+                  <span className="font-medium text-ink">{t.label}</span>{' '}
+                  <span className="font-mono text-ink-faint">{t.id}</span>
+                  <span className="block text-ink-faint">
+                    Tạo {relative(t.createdAt)} · dùng gần nhất {t.lastUsedAt ? relative(t.lastUsedAt) : 'chưa'}
+                  </span>
+                </span>
+                <Button variant="danger" size="sm" onClick={() => void revoke(t.id)}>Thu hồi</Button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -606,7 +756,7 @@ function InstallSection() {
   // `installed` covers the moment between `appinstalled` and the next page load.
   const isInstalled = standalone || installed;
   return (
-    <section className="space-y-4">
+    <section id="settings-pwa" className="scroll-mt-20 space-y-4">
       <SectionHead title="Cài ứng dụng" />
       <div className="space-y-3 rounded-lg border border-line bg-panel p-4">
         <p className="text-xs text-ink-dim">
@@ -637,12 +787,12 @@ function InstallSection() {
         ) : null}
 
         {!isInstalled && dismissed ? (
-          <p className="text-[11px] text-ink-faint">
+          <p className="text-xs text-ink-faint">
             Bạn đã đóng gợi ý cài ứng dụng. Mục này vẫn giữ cách cài lại bất cứ lúc nào.
           </p>
         ) : null}
 
-        <p className="text-[11px] text-ink-faint">
+        <p className="text-xs text-ink-faint">
           PWA chỉ hoạt động trên HTTPS hoặc localhost; mở qua địa chỉ HTTP trong mạng LAN sẽ không cài được.
         </p>
       </div>

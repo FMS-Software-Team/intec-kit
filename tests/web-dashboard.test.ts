@@ -146,7 +146,7 @@ describe('url state', () => {
   it('reads sort and direction and falls back on unknown values', () => {
     const state = readUrlState('?view=todos&filter=problem&sort=status&dir=asc&project=be&q=x&todo=7');
     expect(state).toEqual({
-      view: 'todos', todo: 7, filter: 'problem', project: 'be', q: 'x', sort: 'status', dir: 'asc',
+      view: 'todos', mode: 'table', todo: 7, filter: 'problem', project: 'be', q: 'x', sort: 'status', dir: 'asc',
     });
     expect(readUrlState('?sort=wut&dir=sideways')).toMatchObject({ sort: 'id', dir: 'desc' });
   });
@@ -156,7 +156,7 @@ describe('url state', () => {
     const search = buildUrlSearch(start, { filter: 'all', q: '', todo: 3 });
     expect(search).toBe('?view=todos&todo=3&project=be&sort=updated&dir=asc');
     const next = readUrlState(search);
-    expect(next).toEqual({ view: 'todos', todo: 3, filter: 'all', project: 'be', q: '', sort: 'updated', dir: 'asc' });
+    expect(next).toEqual({ view: 'todos', mode: 'table', todo: 3, filter: 'all', project: 'be', q: '', sort: 'updated', dir: 'asc' });
     expect(buildUrlSearch(readUrlState(''))).toBe('');
   });
 });

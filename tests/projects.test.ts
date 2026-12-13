@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadRegistry, saveRegistry, registryPath, resolveProjects, listOrcaRepos } from '../src/projects.js';
+import { loadRegistry, saveRegistry, registryPath, resolveProjects, listOrcaRepos, resolvePiExecutable } from '../src/projects.js';
 import { project as projectCommand } from '../src/commands.js';
 import { DEFAULT_CAPACITY } from '../src/verify.js';
 
@@ -103,6 +103,8 @@ describe('capacity and verify blocks', () => {
     expect(reg.capacity).toEqual({
       cpu_budget: 2, disk_floor_gb: 30, max_warm_stacks: 4,
       stack_idle_ttl_seconds: 7200, port_band: [3200, 3600],
+      // A capacity block that predates the key keeps the documented default.
+      agent_memory_budget_gb: 8,
     });
     const be = reg.sessions[0].verify!;
     expect(be.kind).toBe('compose');
@@ -122,6 +124,13 @@ describe('capacity and verify blocks', () => {
   it('names the failing key path for a bad capacity value', () => {
     writeRegistry('version: 1\ncapacity:\n  cpu_budget: many\nsessions: []\n');
     expect(() => loadRegistry(home)).toThrow(/capacity\.cpu_budget/);
+  });
+
+  it('accepts a fractional agent memory budget and rejects zero', () => {
+    writeRegistry('version: 1\ncapacity:\n  agent_memory_budget_gb: 2.5\nsessions: []\n');
+    expect(loadRegistry(home)!.capacity!.agent_memory_budget_gb).toBe(2.5);
+    writeRegistry('version: 1\ncapacity:\n  agent_memory_budget_gb: 0\nsessions: []\n');
+    expect(() => loadRegistry(home)).toThrow(/capacity\.agent_memory_budget_gb/);
   });
 });
 
@@ -247,6 +256,28 @@ describe('resolveProjects', () => {
     expect(() => resolveProjects(reg, ['lms'], home, repos())).toThrow(/does not exist/);
     expect(() => resolveProjects(reg, ['nope'], home, repos())).toThrow(/not in the registry/);
     expect(() => resolveProjects(reg, ['fms-be', 'fms-web'], home, [])).toThrow(/fms-be[\s\S]*fms-web/);
+  });
+});
+
+describe('resolvePiExecutable', () => {
+  const noFind = () => null;
+
+  it('returns the executable found on PATH', () => {
+    expect(resolvePiExecutable(null, { find: () => '/usr/local/bin/pi', executable: () => false })).toBe('/usr/local/bin/pi');
+  });
+
+  it('falls back to the usual install dirs when PATH misses', () => {
+    const hit = path.join(home, '.bun', 'bin', 'pi');
+    expect(resolvePiExecutable(null, { find: noFind, home, executable: (p) => p === hit })).toBe(hit);
+  });
+
+  it('returns null when pi is nowhere to be found', () => {
+    expect(resolvePiExecutable(null, { find: noFind, home, executable: () => false })).toBeNull();
+  });
+
+  it('returns an explicit absolute path as-is and resolves a relative one on PATH', () => {
+    expect(resolvePiExecutable('/opt/pi/bin/pi', { find: noFind })).toBe('/opt/pi/bin/pi');
+    expect(resolvePiExecutable('pi', { find: () => '/x/pi' })).toBe('/x/pi');
   });
 });
 

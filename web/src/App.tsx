@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, Copy, FolderGit2, LayoutDashboard, ListTodo, Menu, PanelLeftClose, PanelLeftOpen,
+  Activity, AlertTriangle, Copy, FolderGit2, Layers, LayoutDashboard, ListTodo, Menu, PanelLeftClose, PanelLeftOpen,
   PlugZap, RefreshCw, Search, Settings2, WifiOff, X,
 } from 'lucide-react';
 import { api, ApiError, openEvents, type EventStream } from './lib/api';
 import { cn } from './lib/cn';
 import { countTodos } from './lib/dashboard';
 import { copyText, relative } from './lib/format';
-import type { Snapshot, TodoView } from './lib/types';
+import type { CapacityPayload, QueuePayload, Snapshot, TodoSummaryItem, TodoView } from './lib/types';
 import {
-  readUrlState, writeUrlState, type SortDir, type TodoFilter, type TodoSort, type ViewPage,
+  readUrlState, writeUrlState, type SortDir, type TodoFilter, type TodoMode, type TodoSort, type ViewPage,
 } from './lib/url-state';
 import { Badge } from './components/ui/badge';
 import { Button } from './components/ui/button';
@@ -17,7 +17,9 @@ import { CommandPalette } from './components/ui/command-palette';
 import { DashboardSkeleton } from './components/ui/skeleton';
 import { ToastProvider, useToast } from './components/ui/toast';
 import { AddProjectDialog } from './components/add-project-dialog';
+import { CapacityPanel } from './components/capacity-panel';
 import { PwaInstallBanner } from './components/pwa-install-banner';
+import { QueuePanel } from './components/queue-panel';
 import { TodoDrawer } from './components/todo-drawer';
 import { OverviewPage } from './pages/overview';
 import { TodosPage } from './pages/todos';
@@ -27,6 +29,8 @@ import { SettingsPage } from './pages/settings';
 const NAV: { value: ViewPage; label: string; icon: typeof LayoutDashboard }[] = [
   { value: 'overview', label: 'Cần bạn xử lý', icon: LayoutDashboard },
   { value: 'todos', label: 'Todos', icon: ListTodo },
+  { value: 'queue', label: 'Hàng đợi', icon: Layers },
+  { value: 'capacity', label: 'Tài nguyên', icon: Activity },
   { value: 'projects', label: 'Dự án', icon: FolderGit2 },
   { value: 'settings', label: 'Cài đặt', icon: Settings2 },
 ];
@@ -46,7 +50,11 @@ function Dashboard() {
   const initialUrl = useMemo(() => readUrlState(), []);
 
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [todoSummaries, setTodoSummaries] = useState<TodoSummaryItem[]>([]);
+  const [queuePayload, setQueuePayload] = useState<QueuePayload | null>(null);
+  const [capacityPayload, setCapacityPayload] = useState<CapacityPayload | null>(null);
   const [page, setPage] = useState<ViewPage>(initialUrl.view);
+  const [todoMode, setTodoMode] = useState<TodoMode>(initialUrl.mode);
   const [todoFilter, setTodoFilter] = useState<TodoFilter>(initialUrl.filter);
   const [todoProject, setTodoProject] = useState<string>(initialUrl.project);
   const [todoQuery, setTodoQuery] = useState<string>(initialUrl.q);
@@ -70,14 +78,26 @@ function Dashboard() {
   });
   const [now, setNow] = useState(() => Date.now());
 
+  const loadAux = useCallback(async () => {
+    const [todosRes, queueRes, capRes] = await Promise.allSettled([
+      api.todos(),
+      api.queue(),
+      api.capacity(),
+    ]);
+    if (todosRes.status === 'fulfilled') setTodoSummaries(todosRes.value.items);
+    if (queueRes.status === 'fulfilled') setQueuePayload(queueRes.value);
+    if (capRes.status === 'fulfilled') setCapacityPayload(capRes.value);
+  }, []);
+
   const load = useCallback(async () => {
     try {
       setSnapshot(await api.state());
       setError(null);
+      void loadAux();
     } catch (e) {
       setError(e instanceof ApiError ? e.message : String(e));
     }
-  }, []);
+  }, [loadAux]);
 
   useEffect(() => {
     void load();
@@ -102,12 +122,16 @@ function Dashboard() {
   useEffect(() => {
     const timer = setTimeout(() => setSseSettled(true), 2000);
     const stream = openEvents(
-      (next) => setSnapshot(next),
+      (next) => {
+        setSnapshot(next);
+        void loadAux();
+      },
       (isUp) => {
         setConnected(isUp);
         if (isUp) setSseSettled(true);
       },
       probeSession,
+      (cap) => setCapacityPayload(cap),
     );
     streamRef.current = stream;
     return () => {
@@ -115,7 +139,7 @@ function Dashboard() {
       stream.close();
       streamRef.current = null;
     };
-  }, [probeSession]);
+  }, [probeSession, loadAux]);
 
   // iOS drops the EventSource while the app is in the background; coming back must resync
   // data and leave exactly one stream open.
@@ -150,6 +174,7 @@ function Dashboard() {
     const onPopState = (): void => {
       const next = readUrlState();
       setPage(next.view);
+      setTodoMode(next.mode);
       setOpenId(next.todo);
       setTodoFilter(next.filter);
       setTodoProject(next.project);
@@ -270,7 +295,7 @@ function Dashboard() {
           {isCompact ? null : (
             <div className="min-w-0">
               <div className="truncate text-[13px] font-semibold tracking-tight text-ink">intec web</div>
-              <div className="truncate text-[11px] text-ink-faint">{window.location.host}</div>
+              <div className="truncate text-xs text-ink-faint">{window.location.host}</div>
             </div>
           )}
         </div>
@@ -335,7 +360,7 @@ function Dashboard() {
         })}
       </nav>
 
-      <div className="border-t border-line p-3 text-[11px] text-ink-faint">
+      <div className="border-t border-line p-3 text-xs text-ink-faint">
         {isCompact ? (
           <div className="flex flex-col items-center gap-2">
             <span
@@ -361,10 +386,10 @@ function Dashboard() {
               title={defaultModel ?? 'Chưa cấu hình model mặc định'}
             >
               <span className="min-w-0">
-                <span className="block text-[10px] uppercase tracking-wider text-ink-faint">Model mặc định</span>
+                <span className="block text-xs uppercase tracking-wider text-ink-faint">Model mặc định</span>
                 <span
                   className={cn(
-                    'block truncate font-mono text-[11px] font-medium',
+                    'block truncate font-mono text-xs font-medium',
                     defaultModel ? 'text-accent' : 'text-danger',
                   )}
                 >
@@ -373,11 +398,11 @@ function Dashboard() {
               </span>
             </button>
             <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5">
+              <span className="flex shrink-0 items-center gap-1.5">
                 <span className={cn('size-2 rounded-full', connected ? 'bg-accent' : 'bg-attention pulse-dot')} />
                 <span>{connected ? 'Realtime' : 'Kết nối lại'}</span>
               </span>
-              <span className="num" title={`lần dữ liệu đổi cuối: ${snapshot.generatedAt}`}>
+              <span className="truncate num" title={`lần dữ liệu đổi cuối: ${snapshot.generatedAt}`}>
                 {/* Khung SSE chỉ đến khi dữ liệu đổi, nên đây là lần đổi cuối, không phải nhịp poll. */}
                 cập nhật {relative(snapshot.generatedAt, now)}
               </span>
@@ -458,7 +483,7 @@ function Dashboard() {
               <h1 className="truncate text-[15px] font-semibold tracking-tight text-ink">
                 {activeNav?.label}
               </h1>
-              <p className="truncate text-[11px] text-ink-faint num">
+              <p className="truncate text-xs text-ink-faint num">
                 {snapshot.todos.length} todo · {snapshot.projects.length} dự án · slots {counts.active}/
                 {snapshot.settings.maxParallel}
               </p>
@@ -474,7 +499,7 @@ function Dashboard() {
             >
               <Search size={13} />
               <span className="hidden sm:inline">Tìm nhanh</span>
-              <kbd className="hidden rounded border border-line bg-sunken px-1 py-0.5 font-mono text-[10px] text-ink-faint md:inline">
+              <kbd className="hidden rounded border border-line bg-sunken px-1 py-0.5 font-mono text-[11px] text-ink-faint md:inline">
                 Ctrl K
               </kbd>
             </Button>
@@ -525,12 +550,19 @@ function Dashboard() {
             {page === 'todos' ? (
               <TodosPage
                 snapshot={snapshot}
+                mode={todoMode}
                 filter={todoFilter}
                 project={todoProject}
                 query={todoQuery}
                 sort={todoSort}
                 dir={todoDir}
                 counts={counts}
+                todoSummaries={todoSummaries}
+                queuePayload={queuePayload}
+                onModeChange={(nextMode) => {
+                  setTodoMode(nextMode);
+                  writeUrlState({ view: 'todos', mode: nextMode }, true);
+                }}
                 onSortChange={(sort, dir) => {
                   setTodoSort(sort);
                   setTodoDir(dir);
@@ -549,6 +581,22 @@ function Dashboard() {
                   writeUrlState({ q: next }, true);
                 }}
                 onOpen={(todo) => selectTodo(todo.id)}
+                onRefresh={() => void load()}
+              />
+            ) : null}
+            {page === 'queue' ? (
+              <QueuePanel
+                queue={queuePayload}
+                capacity={capacityPayload}
+                todos={snapshot.todos}
+                onRefresh={() => void load()}
+                onOpenTodo={(todo) => selectTodo(todo.id)}
+              />
+            ) : null}
+            {page === 'capacity' ? (
+              <CapacityPanel
+                capacity={capacityPayload}
+                onRefresh={() => void loadAux()}
               />
             ) : null}
             {page === 'projects' ? (
