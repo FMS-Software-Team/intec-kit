@@ -4,6 +4,8 @@ Mục lục trung tâm cho cả đội ngũ phát triển (PO, kỹ sư) lẫn A
 
 > **Nguyên tắc phân quyền tài liệu:** Mã nguồn sở hữu **WHAT** và **HOW**; tài liệu trong `docs/` sở hữu **WHY** (quyết định thiết kế, phương án đã loại bỏ, ràng buộc nghiệp vụ, thuật ngữ) và **WHERE** (ranh giới module, điểm vào thực thi). Mọi kiểm kê chi tiết hay danh sách cờ CLI đều trỏ về file sở hữu thực thi thay vì sao chép lại.
 
+Worker của intec chạy skill pi theo dạng `/skill:<tên>` (không phải `/ak-cook`), xem [Skill của worker](../README.md#skill-của-worker---skill).
+
 ---
 
 ## 1. Bộ tài liệu hiện trạng (Baseline — phản ánh code hiện tại)
