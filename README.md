@@ -86,14 +86,14 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 | `intec update` | package: cài bản `latest` từ registry rồi install · checkout: `git pull --ff-only` rồi install (fail sớm nếu file đã track có thay đổi chưa commit; file chưa track không chặn) |
 | `intec remove <name>` | gỡ khỏi manifest + xoá bản cài trên **mọi** agent detect được (chỉ khi hash khớp lockfile); match theo `installAs`/basename hoặc `path` — một `installAs` dùng chung nhiều variant (khác `targets`) gỡ hết các entry khớp; `--delete-source` xoá luôn thư mục trong kit |
 | `intec new <name>` | scaffold skill mới (SKILL.md + frontmatter) và đăng ký vào manifest |
-| `intec project list\|add\|remove\|resolve` | quản lý registry dự án per-máy `~/.config/intec/projects.yaml` (chạy được từ mọi thư mục); `resolve <a,b> --json` trả `cwd` tuyệt đối + Orca repo id cho skill `advise-dispatch` |
+| `intec project list\|add\|set\|remove\|resolve` | quản lý registry dự án per-máy `~/.config/intec/projects.yaml` (chạy được từ mọi thư mục); `set <name>` đặt `runner:`/`review:` (agent/model/effort) và giữ nguyên comment/khoá khác; `list` có cột model runner/review; `resolve <a,b> --json` trả `cwd` tuyệt đối + Orca repo id cho skill `advise-dispatch` |
 | `intec preview plan\|rotate-auth` | `plan <repo>`: phân tích repo, in kế hoạch onboarding Docker preview + unit `intec-preview.slice` (dry-run, không tự `sudo`); `rotate-auth`: xoay mật khẩu basic auth proxy Caddy (`0600`) |
 | `intec todo add\|list\|show\|review\|ask\|reply\|send\|run\|verify\|test\|queue\|stack\|wait\|approve\|retry\|cancel\|unblock\|timer` | hàng đợi brief per-máy `~/.config/intec/todos.yaml`: xếp việc, giao qua Orca theo slot, `show <id> --json` (cùng serializer với `GET /api/todos/:id`), `test <id>` chạy AI tester, `queue pause\|resume\|priority`, `stack list\|reap` (QA + preview); `intec web` chạy `todo run` theo lịch cấu hình (mặc định 90 giây) |
 | `intec web` | dashboard để xem dự án, todo, task pi đang chạy; duyệt/huỷ/retry todo, đặt model/effort mặc định, và tự chạy `intec todo run` theo nhịp/khung giờ trong `todos.yaml` (mặc định 90 giây, 24/7). `passwd` đặt mật khẩu; `start`/`stop`/`status`/`restart`/`logs` chạy nền; `service install\|uninstall\|status` cài service tự khởi động |
 
 ## Flags
 
-`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove) · `--cwd <path>` / `--role <role>` (project add) · `--json` (project list/resolve, todo list) · `--brief-file <f>|-` / `--project a,b` / `--agent pi` / `--name <name>` / `--after 1,2` / `--now` (todo add; `--model`/`--effort` bị từ chối) · `--all` (todo list kèm `approved`/`cancelled`) · `--thread <id>` (todo notify-test) · `--timeout <s>` / `--interval <s>` / `--ignore-input` / `--json` (todo wait) · `--interval <30-900>` / `--window <HH:MM-HH:MM>\|off` (todo timer set) · `--json` (todo ask) · `--text-file <f>|-` (todo reply, todo send) · `--verify` (todo add) · `--dry-run` (todo verify) · `--apply` (todo stack reap) · `--review` / `--review-rounds <1-10>` / `--review-agent <id>` (todo add) · `--review-timeout <giây>` / `--attempt <n>` / `--wait` (todo review) · `--yes` / `--reconfigure` / `--project <name>=<path>` / `--password-stdin` / `--model` / `--effort` (setup) · `--port <n>` (web, mặc định 4317 và **không** tự đổi port) · `--host <addr>` (web, mặc định 127.0.0.1; `0.0.0.0` mở LAN) · `--password-stdin` (web passwd) · `--lines <n>` / `--follow` (web logs)
+`--agent pi,omp,codex,claude` (install/status/update/new — `remove` **từ chối** `--agent` vì nó sửa manifest global) · `--skill a,b` · `--dry-run` · `--force` (ghi đè local-modified) · `--no-pull` (update) · `--type skill|agent|rule` (new) · `--home <dir>` (scope sang home khác, dùng cho test) · `--delete-source` (remove) · `--cwd <path>` / `--role <role>` (project add) · `--agent <id>` / `--model <id>` / `--effort <level>` / `--review-agent <id>` / `--review-model <id>` / `--review-effort <level>` / `--unset <field,...>` (project set; `--unset` vd `model,review.effort`) · `--json` (project list/resolve, todo list) · `--brief-file <f>|-` / `--project a,b` / `--agent pi` / `--name <name>` / `--after 1,2` / `--now` (todo add; `--model`/`--effort` bị từ chối) · `--all` (todo list kèm `approved`/`cancelled`) · `--thread <id>` (todo notify-test) · `--timeout <s>` / `--interval <s>` / `--ignore-input` / `--json` (todo wait) · `--interval <30-900>` / `--window <HH:MM-HH:MM>\|off` (todo timer set) · `--json` (todo ask) · `--text-file <f>|-` (todo reply, todo send) · `--verify` (todo add) · `--dry-run` (todo verify) · `--apply` (todo stack reap) · `--review` / `--review-rounds <1-10>` / `--review-agent <id>` (todo add) · `--review-timeout <giây>` / `--attempt <n>` / `--wait` (todo review) · `--yes` / `--reconfigure` / `--project <name>=<path>` / `--password-stdin` / `--model` / `--effort` (setup) · `--port <n>` (web, mặc định 4317 và **không** tự đổi port) · `--host <addr>` (web, mặc định 127.0.0.1; `0.0.0.0` mở LAN) · `--password-stdin` (web passwd) · `--lines <n>` / `--follow` (web logs)
 
 ## Hàng đợi todo per-máy
 
@@ -145,8 +145,12 @@ sessions:
 ```
 
 `intec project add/remove` viết lại registry mà vẫn giữ nguyên `runner:`, `review:`, `verify:` và
-`capacity:`. Todo cũ còn `model`/`effort`/`reviewConfig.model` vẫn đọc được nhưng các giá trị đó bị
-**bỏ qua** (một dòng cảnh báo), để đổi model chỉ cần sửa registry.
+`capacity:`. `intec project set <name> --model … --review-effort …` (thêm `--unset model,review.effort`
+để xoá, `--dry-run` để xem trước) và dialog **Cấu hình model** trên trang Dự án của `intec web` cùng
+ghi qua một hàm, sửa trực tiếp trên YAML nên giữ nguyên comment và mọi khoá khác (`stopAfterDone`,
+`idleGraceSec`, `verify`, `preview`, `capacity`). Đặt một trường về rỗng/null sẽ xoá khoá đó; khối
+`runner:`/`review:` rỗng sau khi xoá thì tự biến mất. Todo cũ còn `model`/`effort`/`reviewConfig.model`
+vẫn đọc được nhưng các giá trị đó bị **bỏ qua** (một dòng cảnh báo), để đổi model chỉ cần sửa registry.
 
 `todos.yaml` có khối `defaults` cạnh `maxParallel`, dùng khi dự án không khai `runner:`/`review:`:
 
@@ -160,7 +164,10 @@ defaults:
 items: []
 ```
 
-Sửa bằng `intec web` → Cài đặt (có combobox model đọc từ `pi --list-models`), hoặc sửa tay file.
+Sửa bằng `intec web` → Cài đặt (mặc định cho queue) hoặc trang Dự án → **Cấu hình model** (theo
+từng dự án, model đọc từ `pi --list-models`); hoặc `intec project set <name> …` và
+`intec project list` để xem model runner/review đang ghim. Thay đổi chỉ áp dụng cho lần spawn kế tiếp,
+không đổi phiên agent đang chạy.
 **Model chỉ là mặc định lúc spawn, không bắt buộc:** model resolve được từ `projects.yaml` hoặc
 `defaults` được truyền `--model` khi intec khởi động agent; không có thì agent dùng model mặc định của
 nó. Sau khi agent chạy, bạn đổi model ngay trong agent (ví dụ `/model` của pi) mà intec không ép lại.
@@ -749,6 +756,7 @@ HTML hay `/api/*`).
 | `GET /api/capacity` | RAM của máy và của từng agent: `{ schemaVersion: "1", generatedAt, host {totalMb, availableMb, psiSome10}, agents [{todoId, agent, model, rssMb, estimateMb, source, state}], budget {agentMemoryBudgetMb, reservedMb} }`; chỉ đọc, không lộ đường dẫn hay command line |
 | `GET /api/models[?refresh=1]`, `POST /api/models/refresh` | catalogue từ `pi --list-models`, cache 6 giờ |
 | `POST /api/projects` | `{mode:"orca"}` hoặc `{mode:"path"}`: kiểm git repo, `orca repo add` nếu Orca chưa biết, rồi ghi `projects.yaml` |
+| `POST /api/projects/config` | `{name, runner?:{agent?,model?,effort?}|null, review?:{…}|null}`: patch một phần vào `projects.yaml`, giữ comment/khoá khác, rồi phát SSE; project không tồn tại → `400` |
 | `POST /api/projects/remove` | xoá alias khỏi registry (không đụng queue/worktree) |
 | `POST /api/todos/<id>/approve\|cancel\|retry` | đúng ba thao tác của queue; web **không** tạo todo |
 | `POST /api/todos/<id>/send` | `{text}`: giao thêm việc cho todo `done`/`failed`; server spawn `intec todo send <id> --text-file -` trong tiến trình con (Orca đồng bộ + `--wait-submit` không được chặn dashboard), trả `200 {ok:true}` hoặc `400` kèm output lỗi của con |

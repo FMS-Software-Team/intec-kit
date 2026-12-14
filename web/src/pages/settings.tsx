@@ -6,6 +6,7 @@ import { api, ApiError, createMcpToken, fetchMcpTokens, revokeMcpToken, type Mcp
 import { usePwaInstall } from '../lib/pwa';
 import type { ModelCache, Snapshot } from '../lib/types';
 import { relative } from '../lib/format';
+import { EFFORTS, type Effort } from '../lib/efforts';
 import { isSettingsDirty, saveBarLabel, saveBarState, type SettingsDraft } from '../lib/settings-draft';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
@@ -15,15 +16,6 @@ import { Segmented } from '../components/ui/segmented';
 import { Switch } from '../components/ui/switch';
 import { useToast } from '../components/ui/toast';
 import { SectionHead } from './overview';
-
-const EFFORTS = [
-  { value: '', label: 'Mặc định' },
-  { value: 'low', label: 'low' },
-  { value: 'medium', label: 'medium' },
-  { value: 'high', label: 'high' },
-] as const;
-
-type Effort = (typeof EFFORTS)[number]['value'];
 
 /** In-page shortcuts, so a long form never hides where a setting lives. */
 const SECTIONS = [
