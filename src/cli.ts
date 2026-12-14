@@ -76,6 +76,7 @@ options:
   --effort <level>      setup: default agent reasoning effort (todo add không nhận cờ này)
   --name <name>         todo add: worktree name (default: slug from the brief objective)
   --after 1,2           todo add: wait until these todos are approved
+  --skill "<tên> [--đối-số]"  todo add: skill pi cho worker (mặc định: runner.skill → defaults.skill → ak-vibe --beta)
   --notify-thread <id>  todo add: report done/failed/questions to this openmausbot chat thread
   --review, --review-*  todo add: bị từ chối — intec không còn chạy review hai phiên
   --label <tên>         mcp token create: nhãn để nhận ra token

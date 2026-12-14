@@ -1,4 +1,4 @@
-# `intec web` HTTP API Reference (`schemaVersion: "1"`)
+# `intec web` HTTP API Reference
 
 This document defines the HTTP API exposed by `intec web` (default `http://127.0.0.1:4317`) for the Dashboard Web UI, CLI parity (`intec todo show <id> --json`), and external consumer agents.
 
@@ -6,10 +6,11 @@ This document defines the HTTP API exposed by `intec web` (default `http://127.0
 
 ## 1. General Contract
 
-### Versioning & Compatibility (`schemaVersion: "1"`)
+### Versioning & Compatibility
 
-- All JSON snapshots and preview/queue/capacity responses include `"schemaVersion": "1"` at the root of a **flat JSON object** (no wrapping `data` envelope so existing clients reading `/api/state` and `/api/events` SSE frames remain unbroken).
-- **Additive-only compatibility:** Within `schemaVersion: "1"`, endpoints only **add** new fields. Existing field names, JSON types, and semantics are never renamed, retyped, or removed.
+- All JSON snapshots and preview/queue/capacity responses include `schemaVersion` at the root of a **flat JSON object** (no wrapping `data` envelope so existing clients reading `/api/state` and `/api/events` SSE frames remain unbroken).
+- **Additive-only compatibility:** Within one `schemaVersion`, endpoints only **add** new fields. Existing field names, JSON types, and semantics are never renamed, retyped, or removed; a removal bumps the version.
+- **Current versions:** the dashboard snapshot (`GET /api/state`, SSE `message` frames, `?view=todos`, `GET /?format=json`) is `"2"` because the two-session review was removed: todos no longer carry `review`, `reviewRun` or `reviewer`, and settings no longer carry `defaults.review` (see `SNAPSHOT_SCHEMA_VERSION` in [src/dashboard/snapshot.ts](../src/dashboard/snapshot.ts)). Preview, queue and capacity responses stay at `"1"`.
 
 ### Authentication & Authorization
 
@@ -57,15 +58,15 @@ Supported error `code` values and HTTP status mapping:
 
 ### `GET /api/state`
 
-Full dashboard snapshot (also emitted as the opening `message` frame on `GET /api/events` SSE). Retains all 7 legacy fields and adds `schemaVersion: "1"` at root:
+Full dashboard snapshot (also emitted as the opening `message` frame on `GET /api/events` SSE). Retains all 7 legacy fields and adds `schemaVersion: "2"` at root:
 
 ```json
 {
-  "schemaVersion": "1",
+  "schemaVersion": "2",
   "generatedAt": "2026-12-10T07:00:00.000Z",
   "settings": {
     "maxParallel": 2,
-    "defaults": { "agent": "pi", "model": "litellm/opencode_go/deepseek-v4.1-flash", "effort": "high" },
+    "defaults": { "agent": "pi", "model": "litellm/opencode_go/deepseek-v4.1-flash", "effort": "high", "skill": "ak-vibe --beta" },
     "timer": { "intervalSeconds": 90, "window": null },
     "runner": "pi",
     "allowedRunners": ["pi"]
@@ -80,7 +81,7 @@ Full dashboard snapshot (also emitted as the opening `message` frame on `GET /ap
 
 Query modifiers:
 - `?fields=generatedAt,todos` — returns only requested fields (`generatedAt`, `settings`, `projects`, `suggestions`, `todos`, `brokenRuns`, `errors`, `runner`). Unknown field names return `400`.
-- `?view=todos` — returns `{ generatedAt, todos }` with slim items (`id`, `name`, `projects`, `state`, `attention`, `review`, `notify`, `updatedAt`). Takes precedence over `fields=`.
+- `?view=todos` — returns `{ schemaVersion, generatedAt, todos }` with slim items (`id`, `name`, `projects`, `state`, `attention`, `notify`, `updatedAt`). Takes precedence over `fields=`.
 
 ---
 
@@ -212,7 +213,6 @@ Returns full detail for a single todo using the **exact same serializer** (`seri
   },
   "counters": {
     "test": 0,
-    "review": 0,
     "lint": 0,
     "ci": 0
   },
@@ -447,10 +447,10 @@ Partial failure (`409`): worktrees that were removed are already gone from the t
 `intec web` exposes deterministic, secret-free Markdown views for AI agents:
 
 - **`GET /api/state.md`** (and **`GET /index.md`**):
-  - Renders `# intec web snapshot` with `- Generated`, `- Runner`, `- Default model`, `- Default effort`, `- Review`, `- Max parallel`, `- Projects`, `- Todos`, followed by `## Todos` (one line per todo: `- #<id> [<state> (<phase>)] <name> | projects: ... | model: ...`) and `## Projects`.
+  - Renders `# intec web snapshot` with `- Generated`, `- Runner`, `- Default model`, `- Default effort`, `- Max parallel`, `- Projects`, `- Todos`, followed by `## Todos` (one line per todo: `- #<id> [<state> (<phase>)] <name> | projects: ... | model: ...`) and `## Projects`.
   - Existing lines and structure are strictly preserved; preview/lifecycle additions are additive only so snapshot tests stay intact.
 - **`GET /api/todos/:id.md`**:
-  - Renders `# #<id> <name>` with project, state, attention reason, branch, worktree, agent, model, effort, timestamps, handoff files, `## Notify`, `## Review`, and `## Lỗi` (plus additive preview summary/verdict fields without ever exposing cookies, passwords, or env values). Returns `404` when `:id` is missing.
+  - Renders `# #<id> <name>` with project, state, attention reason, branch, worktree, agent, model, effort, timestamps, handoff files, `## Notify`, `## Preview`, and `## Lỗi` (plus additive preview summary/verdict fields without ever exposing cookies, passwords, or env values). Returns `404` when `:id` is missing.
 - **`GET /?format=md`** and **`GET /?format=json`**:
   - Apply `filter`, `project`, `q`, `sort`, `dir` query parameters identically to the UI and `src/dashboard/ax.ts`.
 - **`GET /llms.txt`**:

@@ -4,6 +4,13 @@ All notable changes to `intec-kit` are documented in this file.
 
 ## Unreleased
 
+### Breaking
+- **Bỏ review hai phiên:** gỡ `intec todo review`, các cờ `--review*` (giờ bị từ chối), tham số MCP `review`, `defaults.review` qua `/api/settings` (400) và notify `review-agreed`/`review-blocked`. Worker tự review bằng skill rồi mở PR. Dữ liệu review cũ được chuyển đổi khi đọc; trước khi cài nên `intec todo queue pause` và chờ các review đang chạy xong.
+- Snapshot `/api/state`, `?view=todos` và `/?format=json` lên `schemaVersion: "2"` và không còn field `review`.
+
+### Added
+- **Chọn skill cho worker:** `todo add --skill`, MCP `skill`, `runner.skill` trong `projects.yaml`, `defaults.skill` (mặc định `ak-vibe --beta`), `GET /api/skills` lấy catalogue từ pi. Prompt dùng `/skill:<tên>` (dạng `/ak-cook` không nạp skill trong pi).
+
 ### Changed
 - **Preview system (`IK-25a`):** replaced Coolify provider with local Docker preview (`git archive <head-sha>` builds via `docker buildx`, Caddy HTTPS reverse proxy with shared `0600` basic auth, `intec-preview.slice` 4-tier capacity model, 13-state lifecycle projection + `preview-journal.jsonl`, target-repo pre-build lint gate, `` ```yaml verify `` contract + `verdict.md` evidence enforcement, `schemaVersion: "1"` HTTP API, CLI `intec preview plan|rotate-auth`, `intec todo show <id> --json`, and `ik-preview-onboarding` skill).
 

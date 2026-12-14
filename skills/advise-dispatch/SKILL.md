@@ -70,8 +70,6 @@ Nạp skill `ak-advise` theo cơ chế của runtime đang chạy (Pi: đọc `~
 - Sau khi xác nhận, đưa phần tư vấn ngắn gọn (nên làm, không nên làm, chưa kiểm chứng) và sinh handoff brief:
 
 ```text
-/ak-cook
-
 Objective: ...
 Workspace: ...
 Đọc trước: ...
@@ -88,8 +86,8 @@ Stop and ask only if: ...
 1. Xác định executable Orca: dùng `$ORCA_CLI_COMMAND` nếu có; không thì `orca-ide` trên Linux ngoài terminal Orca. Không bao giờ chạy `orca` trần ngoài terminal Orca (đó là trình đọc màn hình GNOME). Kiểm tra agent có trong `ORCA agent installed --json`; model không chắc đúng id thì tra `pi --list-models` và chọn id khớp nhất, mơ hồ thì hỏi một câu. Đây chỉ là kiểm tra sớm: bước giao thật do queue làm sau.
 2. **Phụ thuộc**: chạy `intec todo list --json` (không có file thì queue rỗng). Nếu có todo cùng dự án ở state `ready`, `running` hoặc `done`, hỏi đúng một câu: "Có cần chờ todo nào không?" kèm danh sách `#id — name (state)`. Người dùng chọn thì điền `--after <id[,id]>`; không chọn thì bỏ trống.
 3. Ghi brief đã chốt (file trong `plans/reports/`, thường chưa commit nên dùng **đường dẫn tuyệt đối**) vào queue:
-   `intec todo add --brief-file <đường dẫn brief> --project <a[,b]> [--agent <id>] [--name <tên>] [--after 1,2] [--notify-thread "$OMB_THREAD_ID"] [--review]`
-   Không truyền `--model`, `--effort`, `--review-model`, `--review-effort`: `intec todo add` từ chối bốn cờ này. Muốn đổi model thì sửa `runner:`/`review:` trong `projects.yaml` rồi báo người dùng. Dự án chưa khai `runner.model` và `defaults.model` cũng trống thì todo sẽ `failed` với lỗi nêu tên dự án và khoá thiếu — báo người dùng cấu hình trước khi xếp việc.
+   `intec todo add --brief-file <đường dẫn brief> --project <a[,b]> [--agent <id>] [--name <tên>] [--after 1,2] [--notify-thread "$OMB_THREAD_ID"] [--skill "<tên> [--đối-số]"]`
+   Không truyền `--model`, `--effort` hay bất kỳ cờ review nào: `intec todo add` từ chối chúng (intec không còn review hai phiên; worker tự review bằng skill rồi mở PR). Muốn đổi model thì sửa `runner:` trong `projects.yaml` rồi báo người dùng. Chỉ thêm `--skill` khi người dùng chốt một skill khác cho riêng việc này; bỏ trống thì worker chạy `runner.skill` của dự án → `defaults.skill` → `ak-vibe --beta`. Dự án chưa khai `runner.model` và `defaults.model` cũng trống thì todo sẽ `failed` với lỗi nêu tên dự án và khoá thiếu — báo người dùng cấu hình trước khi xếp việc.
    Không có `intec` trên PATH thì `node <intec-kit>/dist/cli.js todo add ...`. Alias đầu trong `--project` là repo chính (có agent); các alias sau là repo phụ, queue tạo worktree riêng cho chúng và nối đường dẫn vào prompt của agent.
    - Chạy trong bot openmausbot (biến `OMB_THREAD_ID` không rỗng) thì **luôn** thêm `--notify-thread "$OMB_THREAD_ID"`: queue tự gửi một tin gộp về thread đó khi todo xong, hỏng hoặc cần người trả lời. Vì vậy bot **không** tự gọi `intec todo wait` hay `intec todo list` để theo dõi — chỉ chờ tin báo.
 4. **Giao ngay** khi người dùng yêu cầu: thêm `--now` vào đúng lệnh trên. Nó thêm todo rồi giao ngay mục đó, bỏ qua giới hạn slot, dùng chung một đường giao với queue — skill không tự gọi `worktree create` nữa.

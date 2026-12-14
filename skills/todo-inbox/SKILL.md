@@ -38,7 +38,7 @@ trả lời vào đúng terminal, rồi xác nhận worker đã chạy tiếp.
 ## Vòng đời một todo
 
 ```text
-intec todo add ──► ready ──(intec web 90s / todo run / --now)──► running ──► done ──(review + merge)──► approve
+intec todo add ──► ready ──(intec web 90s / todo run / --now)──► running ──► done ──(duyệt PR + merge)──► approve
                                                                    │  ▲                      │
                                           agent dừng hỏi (blocked/ │  │ intec todo reply    │ intec todo send
                                           waiting trong Orca)      ▼  │ <id> "<trả lời>"      ▼ <id> "<yêu cầu>"
@@ -50,7 +50,7 @@ intec todo add ──► ready ──(intec web 90s / todo run / --now)──►
   `intec todo ask` luôn đồng bộ trước khi in.
 - Trạng thái todo vẫn là `running` khi worker chờ: worker vẫn giữ slot, nên một worker hỏi mà không ai
   trả lời sẽ chặn hàng đợi.
-- Mỗi worker nhận ghi chú "chạy không có người trông" ở đầu prompt (sau `/ak-cook`): tự quyết những gì
+- Mỗi worker nhận ghi chú "chạy không có người trông" ở đầu prompt (sau dòng `/skill:<skill>` của todo; lượt `todo send` dùng `/skill:ak-cook`): tự quyết những gì
   quyết được, ghi giả định vào báo cáo, chỉ hỏi khi thật sự bị chặn. Câu hỏi tới tay bạn vì vậy thường
   là thứ worker không thể tự suy ra.
 

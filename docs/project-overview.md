@@ -16,12 +16,12 @@ Hiện trạng mã nguồn bao gồm 4 khối chức năng chính:
 - Hỗ trợ phát hiện harness (`init`), kiểm tra sai lệch (`status`), cập nhật từ GitHub Packages hoặc `git pull --ff-only` (`update`), tạo skill mới (`new`), gỡ tài nguyên đồng bộ (`remove`) và wizard cài đặt một lần từ đầu (`setup`).
 
 ### 1.2 Registry Dự án & Hàng đợi Todo Per-machine
-- Đăng ký dự án cục bộ trong `~/.config/intec/projects.yaml` (`intec project add|list|remove|resolve`), gắn alias dự án với `cwd`, `role`, cấu hình `runner:`/`review:`, `verify:` và `capacity:`.
+- Đăng ký dự án cục bộ trong `~/.config/intec/projects.yaml` (`intec project add|list|remove|resolve`), gắn alias dự án với `cwd`, `role`, cấu hình `runner:` (agent, model, effort, skill), `verify:` và `capacity:`.
 - Hàng đợi brief đã chốt nằm trong `~/.config/intec/todos.yaml` (`intec todo ...`), hỗ trợ:
   - Điều phối song song theo `maxParallel` và ngưỡng tài nguyên máy, khai báo phụ thuộc `--after`, ưu tiên xét trước `--now`.
   - Xác thực lớp 1 (`--verify`) chạy 5 pha lệnh do dự án tự khai báo (`up`, `health`, `seed`, `test`, `down`) trong worktree cùng dọn dẹp container QA gắn nhãn `intec.qa=1` (`todo stack list|reap`).
-  - Review hai phiên (`--review`, bật/tắt toàn cục bằng công tắc `defaults.review.enabled`) giữa worker và reviewer trên cùng worktree thông qua trao đổi mail nội bộ.
-  - Báo cáo trạng thái (`done`, `failed`, `ask`, `review-agreed`, `review-blocked`) về thread chat **openmausbot** (`--notify-thread`) kèm prompt chân trang cấu hình được một dòng (`defaults.notifyPrompt`).
+  - Worker mở bằng skill chọn được (`--skill` → `runner.skill` → `defaults.skill` → `ak-vibe --beta`), kiểm trước với catalogue skill của pi; skill mặc định tự review và tự mở PR nên intec không chạy vòng review riêng.
+  - Báo cáo trạng thái (`done`, `failed`, `ask`) về thread chat **openmausbot** (`--notify-thread`) kèm prompt chân trang cấu hình được một dòng (`defaults.notifyPrompt`).
   - Tối ưu tài nguyên vòng đời agent: dừng agent đã xong việc (opt-in theo dự án qua `runner.stopAfterDone`), ghi nhận `session` để `todo send` resume đúng phiên cũ bằng nonce, và chặn spawn vượt trần `capacity.agent_memory_budget_gb` dựa trên ước lượng RAM từ lịch sử thực tế (`capacity-stats.jsonl`).
 
 ### 1.3 Control Room Web Dashboard (`intec web`)
@@ -31,7 +31,7 @@ Hiện trạng mã nguồn bao gồm 4 khối chức năng chính:
 
 ### 1.4 Pi Runtime Extensions
 Các extension dành riêng cho harness `pi` (khai báo trong [kit.manifest.json](../kit.manifest.json), biên dịch qua [tsconfig.extensions.json](../tsconfig.extensions.json)):
-- **`intec-status`** ([extensions/intec-status/](../extensions/intec-status/)) — Ghi trạng thái phiên `pi` đang chạy vào `~/.local/state/intec/runs/<todoId>.json` (hoặc `<todoId>.review-<attempt>.json`) để dashboard và `todo show` đọc mà không cần gọi HTTP.
+- **`intec-status`** ([extensions/intec-status/](../extensions/intec-status/)) — Ghi trạng thái phiên `pi` đang chạy vào `~/.local/state/intec/runs/<todoId>.json` để dashboard và `todo show` đọc mà không cần gọi HTTP.
 - **`pi-footer-cache-tps`** ([extensions/pi-footer-cache-tps.ts](../extensions/pi-footer-cache-tps.ts)) — Xuất dữ liệu TTL của prompt-cache và tốc độ sinh token (TPS) lên widget của `pi-footer`.
 
 ---
