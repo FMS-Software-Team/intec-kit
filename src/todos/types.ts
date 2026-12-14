@@ -354,8 +354,6 @@ export const REVIEW_LOG_TAIL_LINES = 5;
 export const DELIVERED_OUTCOMES = ['handed-to-terminal', 'journaled'];
 /** A launched follow-up agent needs time to appear in `orca agent list` before it reads as done. */
 export const SEND_GRACE_MS = 60_000;
-export const MISSING_MODEL_ERROR =
-  'Chưa cấu hình model: hãy đặt model mặc định tại intec web (Cài đặt) hoặc khai runner.model/review.model cho dự án trong ~/.config/intec/projects.yaml';
 
 
 export interface RunOptions {

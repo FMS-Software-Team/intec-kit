@@ -35,7 +35,7 @@ export function Combobox({
   onChange,
   placeholder = 'Chọn model mặc định',
   emptyLabel = 'Không có model nào khớp',
-  clearLabel = 'Chưa cấu hình (chặn chạy agent)',
+  clearLabel = 'Không đặt (dùng mặc định của agent)',
   allowClear = true,
   loading = false,
   ariaDescribedBy,

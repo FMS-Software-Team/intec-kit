@@ -305,32 +305,32 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
         className={
           savedModel
             ? 'flex items-start gap-3 rounded-lg border border-accent/35 bg-accent/10 px-4 py-3'
-            : 'flex items-start gap-3 rounded-lg border border-danger/45 bg-danger/10 px-4 py-3'
+            : 'flex items-start gap-3 rounded-lg border border-line bg-sunken px-4 py-3'
         }
       >
         {savedModel ? (
           <ShieldCheck size={18} className="mt-0.5 shrink-0 text-accent" />
         ) : (
-          <AlertTriangle size={18} className="mt-0.5 shrink-0 text-danger" />
+          <AlertTriangle size={18} className="mt-0.5 shrink-0 text-ink-faint" />
         )}
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className={savedModel ? 'text-[13px] font-semibold text-accent' : 'text-[13px] font-semibold text-danger'}>
-              {savedModel ? 'Sẵn sàng chạy agent theo model đã cấu hình' : 'Agent đang bị chặn: chưa có model mặc định'}
+            <span className={savedModel ? 'text-[13px] font-semibold text-accent' : 'text-[13px] font-semibold text-ink'}>
+              {savedModel ? 'Agent khởi động bằng model đã cấu hình' : 'Chưa đặt model mặc định: agent dùng model mặc định của chính nó'}
             </span>
-            <Badge tone={savedModel ? 'accent' : 'danger'}>
-              {savedModel ? 'Enforced' : 'Blocked'}
+            <Badge tone={savedModel ? 'accent' : 'neutral'}>
+              {savedModel ? 'Mặc định' : 'Agent tự chọn'}
             </Badge>
           </div>
           <p className="mt-1 text-xs text-ink-dim">
             {savedModel ? (
               <>
-                Mọi todo không truyền <code className="font-mono text-ink">--model</code> sẽ tự kế thừa{' '}
-                <code className="rounded bg-sunken px-1.5 py-0.5 font-mono text-ink">{savedModel}</code> và luôn chạy đúng model này.
+                Mọi todo không truyền <code className="font-mono text-ink">--model</code> sẽ khởi động bằng{' '}
+                <code className="rounded bg-sunken px-1.5 py-0.5 font-mono text-ink">{savedModel}</code>; bạn vẫn đổi được model ngay trong agent.
               </>
             ) : (
               <>
-                Cần chọn một model mặc định bên dưới hoặc truyền <code className="font-mono text-ink">--model</code> cho từng todo; chưa cấu hình thì hệ thống từ chối spawn agent.
+                Có thể chọn một model mặc định bên dưới (hoặc khai <code className="font-mono text-ink">runner.model</code> cho dự án); không đặt thì agent dùng model mặc định của chính nó, và bạn vẫn đổi được model ngay trong agent.
               </>
             )}
           </p>
@@ -396,8 +396,8 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
               onChange={setModel}
               loading={loadingModels}
               ariaDescribedBy="model-help"
-              placeholder={loadingModels ? 'Đang đọc danh sách model…' : 'Chọn model mặc định (bắt buộc để chạy agent)'}
-              clearLabel="Chưa cấu hình (chặn chạy agent)"
+              placeholder={loadingModels ? 'Đang đọc danh sách model…' : 'Chọn model mặc định (tuỳ chọn)'}
+              clearLabel="Không đặt (dùng mặc định của agent)"
             />
             {catalogue?.error ? <p className="mt-1.5 text-xs text-attention">{catalogue.error}</p> : null}
             <p id="model-help" className="mt-1.5 text-xs text-ink-faint">

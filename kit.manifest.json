@@ -161,13 +161,6 @@
     },
     {
       "type": "extension",
-      "path": "extensions/intec-guard",
-      "targets": [
-        "pi"
-      ]
-    },
-    {
-      "type": "extension",
       "path": "extensions/intec-compact",
       "targets": [
         "pi"

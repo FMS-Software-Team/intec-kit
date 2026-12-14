@@ -83,7 +83,7 @@ export function renderLlmsTxt(snap: Snapshot): string {
     '',
     '> Loopback control dashboard for intec-kit per-machine projects, todo queue, and strict pi model enforcement.',
     '',
-    `- Active default model: ${snap.settings.defaults.model ?? 'unconfigured (agent spawn blocked)'}`,
+    `- Active default model: ${snap.settings.defaults.model ?? 'unconfigured (agent default)'}`,
     `- Runner: ${snap.settings.runner} (maxParallel=${snap.settings.maxParallel})`,
     '',
     '## Endpoints',

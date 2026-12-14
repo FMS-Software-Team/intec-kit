@@ -8,7 +8,7 @@ import {
 } from "./types.js";
 import {
   acquireLock, acquireTodoLock, asRecord, clearNeedsInput, clearVerifyResult, errorMessageOf,
-  errorText, loadTodos, missingModelError, requireTodo, resolveRunner, saveTodos, sendableNow,
+  errorText, loadTodos, requireTodo, resolveRunner, saveTodos, sendableNow,
   shorten, sleepSync, warnLegacyModelFields, withLock,
 } from "./store.js";
 import {
@@ -203,7 +203,7 @@ function closeTerminalQuietly(handle: string, ctx: SendContext): void {
 }
 
 interface ResumeContext extends SendContext {
-  model: string;
+  model: string | null;
   effort: string | null;
 }
 
@@ -311,7 +311,6 @@ export function deliverSend(
   warnLegacyModelFields(home, item, ctx.log, 'runner');
   const effective = resolveRunner(ctx.registry, item, queue);
   const model = effective.model;
-  if (!model) throw new Error(`todo #${item.id}: ${missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model'])}`);
 
   // The worker is stopped: bring the very same session back before considering a fresh agent.
   const policy = stopPolicyOf(ctx.registry, item.projects[0]);
@@ -338,8 +337,8 @@ export function deliverSend(
     '--agent', item.agent,
     '--worktree', `path:${item.worktreePath}`,
     '--surface', 'terminal',
-    '--model', model,
   ];
+  if (model) args.push('--model', model);
   if (effective.effort) args.push('--effort', effective.effort);
   args.push('--prompt', buildContinuePrompt(item, text), '--json');
   const launched = launchWithReplay({ cmd: ctx.cmd, run: ctx.run }, args, 'agent launch');

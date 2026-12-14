@@ -275,7 +275,7 @@ function previousViolations(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
-/** Read-modify-write so the guard's report and violations survive a status update. */
+/** Read-modify-write so a report and violations already in the file survive a status update. */
 export function mergeRun(file: string, next: RunRecord): RunRecord {
   let previous: Partial<RunRecord> = {};
   if (fs.existsSync(file)) {
@@ -300,7 +300,7 @@ export function mergeRun(file: string, next: RunRecord): RunRecord {
     violations: previousViolations(previous.violations).length >= next.violations.length
       ? previousViolations(previous.violations)
       : next.violations,
-    // A terminal phase (report, missing report) is the guard's answer; a later tick must not
+    // A terminal phase (report, missing report) is a final answer; a later tick must not
     // downgrade it back to "working" just because the agent process is still alive.
     phase: terminalPhase(previous.phase) ? (previous.phase as RunPhase) : next.phase,
   };

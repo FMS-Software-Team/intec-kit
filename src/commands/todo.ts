@@ -173,9 +173,6 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
   console.log(`todo #${item.id} added: ${item.name} [${item.projects.join(',')}]${modelNote} — ${item.state}`);
   if (flags.verify === true) console.log(`  verify: ${verifyNote(home, item)}`);
   if (item.notifyThread) console.log(`  reports to chat thread ${item.notifyThread} when it ends or asks`);
-  if (!effective.model) {
-    console.log('warning: chưa cấu hình model; todo sẽ không chạy cho tới khi khai runner.model trong ~/.config/intec/projects.yaml hoặc đặt defaults.model ở intec web (Cài đặt)');
-  }
   if (flags.now !== true) {
     console.log('queued; intec web dispatches it at the next 90s pass (or run: intec todo run)');
     return;

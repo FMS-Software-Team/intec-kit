@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowDown, ArrowRight, ArrowUp, Check, Copy } from 'lucide-react';
+import { ArrowDown, ArrowRight, ArrowUp, Check, Copy } from 'lucide-react';
 import { useState } from 'react';
 import { copyText, relative } from '../lib/format';
 import { reviewLabelOf, runDuration, shortModel } from '../lib/dashboard';
@@ -286,7 +286,8 @@ export function TodoTable({
 const STICKY_HEAD = 'sticky top-0 z-10 bg-panel-2';
 
 /**
- * Surfaces configured vs actual model clearly and flags unconfigured or drifted runs.
+ * Surfaces configured vs actual model clearly: an unset model runs on the agent default, and a
+ * model switched inside the agent shows next to the configured one.
  * A truncated ref keeps its full value in the `title` and offers a copy button.
  */
 function ModelCell({ todo, compact = false }: { todo: TodoView; compact?: boolean }) {
@@ -295,9 +296,7 @@ function ModelCell({ todo, compact = false }: { todo: TodoView; compact?: boolea
   const actual = todo.run?.model ?? null;
   if (!configured && !actual) {
     return (
-      <Badge tone="danger">
-        <AlertTriangle size={11} /> Chưa cấu hình
-      </Badge>
+      <Badge tone="neutral">Mặc định agent</Badge>
     );
   }
   if (!configured) {

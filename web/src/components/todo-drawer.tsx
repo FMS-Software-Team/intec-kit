@@ -272,8 +272,8 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
   }
 
   function modelBadge() {
-    if (!configuredModel) return <Badge tone="danger">Chưa cấu hình</Badge>;
-    if (modelDrift) return <Badge tone="attention">Lệch model</Badge>;
+    if (!configuredModel) return <Badge tone="neutral">Mặc định agent</Badge>;
+    if (modelDrift) return <Badge tone="neutral">Đã đổi model</Badge>;
     if (actualModel) return <Badge tone="accent">Khớp cấu hình</Badge>;
     return <Badge tone="neutral">Đã gán</Badge>;
   }
@@ -398,7 +398,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
                 {configuredModel ? (
                   <ModelRef value={configuredModel} className="text-ink" />
                 ) : (
-                  <div className="truncate font-mono text-ink">Chưa cấu hình (sẽ bị chặn)</div>
+                  <div className="truncate font-mono text-ink">Chưa đặt (mặc định của agent)</div>
                 )}
               </div>
               <div>
