@@ -8,7 +8,7 @@ import { parsePreviewData, serializePreviewData, type QueuePausedState } from ".
 import type { ProjectEntry, ProjectRegistry } from "../projects.js";
 import {
   ALLOWED_RUNNERS, DEFAULT_AGENT, DEFAULT_DEFAULTS, DEFAULT_MAX_PARALLEL,
-  DEFAULT_NOTIFY_PROMPT, MISSING_MODEL_ERROR, NOTIFY_DEFAULT_MAX_ATTEMPTS,
+  DEFAULT_NOTIFY_PROMPT, NOTIFY_DEFAULT_MAX_ATTEMPTS,
   NOTIFY_LOCK_RETRY_INTERVAL_MS, NOTIFY_LOCK_RETRY_MS, NOTIFY_MAX_ATTEMPTS,
   NOTIFY_MIN_ATTEMPTS, REVIEW_DEFAULT_ROUNDS,
   REVIEW_DEFAULT_TURN_TIMEOUT_S, REVIEW_HARD_CAP_MS, REVIEW_MAX_MAX_PARALLEL,
@@ -82,14 +82,6 @@ export function resolveReviewer(
   };
 }
 
-/**
- * The one error shape for a run with no model: it names the project and every key that could
- * have supplied one, so a person knows exactly which line of `projects.yaml` is missing.
- */
-export function missingModelError(projectName: string | undefined, keys: readonly string[]): string {
-  const where = projectName ? `dự án "${projectName}"` : 'todo';
-  return `${MISSING_MODEL_ERROR} (${where} thiếu ${keys.join(' hoặc ')})`;
-}
 
 const LEGACY_MODEL_WARNED = new Set<string>();
 
@@ -1010,7 +1002,3 @@ export function settleOpenReview(item: TodoItem): ReviewState | null {
   return previous;
 }
 
-/** The keys a reviewer model may come from, named when none of them has a value. */
-export const REVIEW_MODEL_KEYS: readonly string[] = [
-  'review.model (projects.yaml)', 'defaults.review.model', 'runner.model (projects.yaml)', 'defaults.model',
-];

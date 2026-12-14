@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity, AlertTriangle, Copy, FolderGit2, Layers, LayoutDashboard, ListTodo, Menu, PanelLeftClose, PanelLeftOpen,
+  Activity, Copy, FolderGit2, Layers, LayoutDashboard, ListTodo, Menu, PanelLeftClose, PanelLeftOpen,
   PlugZap, RefreshCw, Search, Settings2, WifiOff, X,
 } from 'lucide-react';
 import { api, ApiError, openEvents, type EventStream } from './lib/api';
@@ -323,10 +323,8 @@ function Dashboard() {
           const active = page === item.value;
           // One badge only: "Cần bạn xử lý" is the number of rows the overview lists as needing a person.
           const badgeCount = item.value === 'overview' ? counts.needsYou : 0;
-          const needsModel = item.value === 'settings' && !defaultModel;
           const showLabel = !isCompact;
           const showBadge = showLabel && badgeCount > 0;
-          const showModelDot = showLabel && needsModel;
           return (
             <button
               key={item.value}
@@ -349,12 +347,6 @@ function Dashboard() {
                   {badgeCount}
                 </Badge>
               ) : null}
-              {showModelDot ? (
-                <span
-                  className="size-2 shrink-0 rounded-full bg-danger"
-                  title="Chưa cấu hình model mặc định"
-                />
-              ) : null}
             </button>
           );
         })}
@@ -368,8 +360,8 @@ function Dashboard() {
               title={connected ? 'Realtime' : 'Đang kết nối lại'}
             />
             <span
-              className={cn('size-2.5 rounded-full', defaultModel ? 'bg-accent/70' : 'bg-danger')}
-              title={defaultModel ? `Model: ${defaultModel}` : 'Chưa cấu hình model'}
+              className={cn('size-2.5 rounded-full', defaultModel ? 'bg-accent/70' : 'bg-ink-faint')}
+              title={defaultModel ? `Model: ${defaultModel}` : 'Model mặc định của agent'}
             />
           </div>
         ) : (
@@ -379,21 +371,19 @@ function Dashboard() {
               onClick={() => navigate('settings')}
               className={cn(
                 'flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left transition-colors',
-                defaultModel
-                  ? 'border-line bg-sunken hover:border-line-strong'
-                  : 'border-danger/45 bg-danger/10 hover:bg-danger/15',
+                'border-line bg-sunken hover:border-line-strong',
               )}
-              title={defaultModel ?? 'Chưa cấu hình model mặc định'}
+              title={defaultModel ?? 'Chưa đặt: agent dùng model mặc định của chính nó'}
             >
               <span className="min-w-0">
                 <span className="block text-xs uppercase tracking-wider text-ink-faint">Model mặc định</span>
                 <span
                   className={cn(
                     'block truncate font-mono text-xs font-medium',
-                    defaultModel ? 'text-accent' : 'text-danger',
+                    defaultModel ? 'text-accent' : 'text-ink-dim',
                   )}
                 >
-                  {defaultModel ?? 'Chưa cấu hình'}
+                  {defaultModel ?? 'Mặc định của agent'}
                 </span>
               </span>
             </button>
@@ -521,20 +511,6 @@ function Dashboard() {
         </header>
 
         <PwaInstallBanner />
-
-        {!defaultModel && page !== 'settings' ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-danger/35 bg-danger/10 px-4 py-2 text-xs lg:px-6">
-            <div className="flex min-w-0 items-center gap-2 text-danger">
-              <AlertTriangle size={14} className="shrink-0" />
-              <span>
-                Chưa cấu hình model mặc định. Mọi agent không có <code className="font-mono">--model</code> riêng sẽ bị chặn không chạy.
-              </span>
-            </div>
-            <Button size="sm" variant="primary" onClick={() => navigate('settings')}>
-              Cấu hình model
-            </Button>
-          </div>
-        ) : null}
 
         <main id="main-content" className="min-h-0 flex-1 overflow-y-auto px-4 py-5 lg:px-6 lg:py-6">
           <div className="mx-auto max-w-[1280px]">

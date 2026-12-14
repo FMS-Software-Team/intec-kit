@@ -11,8 +11,8 @@ import {
   type ReviewJob, type ReviewSpawnResult, type RunOptions, type TodoItem, type TodoQueue, type TodoReview,
 } from "./types.js";
 import {
-  errorText, loadTodos, missingModelError, normalizeOptional, requireTodo, resolveReview,
-  resolveReviewTimeoutMs, reviewEnabled, reviewHardCapMs, reviewLockPath, REVIEW_MODEL_KEYS,
+  errorText, loadTodos, normalizeOptional, requireTodo, resolveReview,
+  resolveReviewTimeoutMs, reviewEnabled, reviewHardCapMs, reviewLockPath, 
   saveTodos, settleOpenReview, shorten, withLock,
 } from "./store.js";
 import {
@@ -450,7 +450,7 @@ export function settleDisabledReviews(
 
 /**
  * A `done` todo with review enabled must end in `agreed` or `blocked`. When the review cannot even
- * start (no worktree, no model), it is marked `blocked` here — inside the pass lock, before
+ * start (no worktree), it is marked `blocked` here — inside the pass lock, before
  * notifications are computed — so the chat gets one message instead of the todo sitting silent.
  */
 export function blockUnstartableReviews(
@@ -468,8 +468,6 @@ export function blockUnstartableReviews(
     let reason: string | null = null;
     if (!normalizeOptional(item.worktreePath)) {
       reason = 'không có worktree để review; worker chưa tạo worktree';
-    } else if (!config.model) {
-      reason = missingModelError(item.projects[0], REVIEW_MODEL_KEYS);
     }
     if (reason === null) continue;
     item.review = {

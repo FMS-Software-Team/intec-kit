@@ -8,7 +8,7 @@ import {
   type ReviewVia, type RunOptions, type TodoItem, type TodoReview,
 } from "./types.js";
 import {
-  REVIEW_MODEL_KEYS, errorText, loadTodos, missingModelError, normalizeOptional, requireTodo,
+  errorText, loadTodos, normalizeOptional, requireTodo,
   resolveReview, resolveReviewTimeoutMs, reviewHardCapMs, reviewLockPath, saveTodos,
   settleOpenReview, sleepSync, warnLegacyModelFields, withLock, withLockRetry, type ResolvedReview,
 } from "./store.js";
@@ -30,15 +30,14 @@ import { blockReviewJob, defaultSpawnReview } from "./review-runner.js";
 
 /** One launch for the whole conversation: same worktree, terminal surface, read-only brief. */
 function launchReviewer(item: TodoItem, config: ResolvedReview, cmd: string, run: OrcaRun, prompt: string): WorktreeLaunch {
-  // Never launch with an empty `--model`: an unset model is a config error, not a default run.
-  if (!config.model) throw new Error(missingModelError(item.projects[0], REVIEW_MODEL_KEYS));
   const args = [
     'agent', 'launch',
     '--agent', config.agent,
     '--worktree', `path:${item.worktreePath}`,
     '--surface', 'terminal',
-    '--model', config.model,
   ];
+  // No configured model means the agent's own default; never an empty `--model`.
+  if (config.model) args.push('--model', config.model);
   if (config.effort) args.push('--effort', config.effort);
   args.push('--prompt', prompt, '--json');
   const launched = launchWithReplay({ cmd, run }, args, 'agent launch');
@@ -185,7 +184,6 @@ export function reviewTodo(home: string, id: number, options: ReviewOptions = {}
     if (claimed.attempt === 1) warnLegacyModelFields(home, claimed.item, log, 'review');
     try {
       if (!claimed.item.worktreePath) throw new Error('no worktree to review; the worker never created one');
-      if (!config.model) throw new Error(missingModelError(claimed.item.projects[0], REVIEW_MODEL_KEYS));
       return runReview(home, claimed.item, config, turn, cmd, run, now, claimed.attempt, claimed.reuse, log);
     } catch (e) {
       failReview(home, id, e, log, claimed.attempt);
@@ -222,9 +220,6 @@ export function startReviewAttempt(home: string, id: number, options: ReviewOpti
   assertReviewable(before, verifyConfigOf(registry, before));
   if (!normalizeOptional(before.worktreePath)) {
     throw new Error(`todo #${id} has no worktree to review; the worker never created one`);
-  }
-  if (!resolveReview(before, loadTodos(home), registry).model) {
-    throw new Error(missingModelError(before.projects[0], REVIEW_MODEL_KEYS));
   }
   const claim = withLock(home, () => {
     const queue = loadTodos(home);

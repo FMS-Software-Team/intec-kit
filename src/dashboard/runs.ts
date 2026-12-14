@@ -41,7 +41,7 @@ export interface RunViolation {
 
 export interface RunWorkspace {
   worktreePath: string | null;
-  /** Extra repo worktrees of the same todo; the guard allows writes in these too. */
+  /** Extra repo worktrees of the same todo. */
   worktrees: string[];
 }
 
@@ -291,7 +291,7 @@ export function clearRun(home: string, todoId: number): void {
 
 /**
  * A follow-up typed into a live worker: the previous conclusion stops being the current answer.
- * Only the fields that describe the finished turn move, so the guard still recognises the session
+ * Only the fields that describe the finished turn move, so intec-status still recognises the session
  * (`sessionId`, `workspace`, models) and the next settle cannot read the old `done` as this turn's.
  */
 export function resetWorkerRun(home: string, todoId: number, now = Date.now()): RunState | null {

@@ -62,7 +62,7 @@ const REVIEW_ONLY_NOTE = [
   '- KHÔNG sửa, tạo hay xoá file; KHÔNG commit, push, đổi branch, không cài dependency.',
   '- Được đọc code, đọc git log/diff, chạy build/test chỉ đọc nếu cần.',
   '- Chỉ đọc trong repo: src/, tests/, plans/ và docs/; KHÔNG ls/cat/grep trong node_modules, dist,',
-  '  build, .next hay coverage — guard của pi chặn những đường dẫn đó và làm hỏng cả lượt.',
+  '  build, .next hay coverage — những thư mục đó rất lớn và làm hỏng cả lượt.',
   '- Cần API của một dependency thì dùng git diff / git show, hoặc đọc file trong src/,',
   '  không mở node_modules.',
   '- Không hỏi lại người: nếu thiếu thông tin, ghi vào findings.',
@@ -479,8 +479,8 @@ function protocolReminder(nonce: string): string {
 }
 
 /**
- * The reminder typed into a terminal whose pi turn ended abnormally (a guard hook refusing a path,
- * a cancelled turn, a length cut). It names the live nonce and sends the reviewer past the guarded
+ * The reminder typed into a terminal whose pi turn ended abnormally (a hook refusing a path,
+ * a cancelled turn, a length cut). It names the live nonce and sends the reviewer past the refused
  * paths, while the block shape stays a placeholder so an echo is never parsed as an answer.
  */
 function abnormalStopReminder(nonce: string, reason: string, errorMessage: string | null): string {
@@ -488,7 +488,7 @@ function abnormalStopReminder(nonce: string, reason: string, errorMessage: strin
   return [
     `[intec] Lượt vừa rồi kết thúc bất thường (stopReason "${reason}"${detail}). Đây là lời nhắc làm tiếp, không phải kết luận.`,
     `Nonce hợp lệ của lượt này là ${nonce}.`,
-    'Nếu guard của pi chặn một đường dẫn, bỏ qua đường dẫn đó: chỉ đọc src/, tests/, plans/, docs/;',
+    'Nếu một đường dẫn bị chặn hoặc quá lớn, bỏ qua nó: chỉ đọc src/, tests/, plans/, docs/;',
     'không ls/cat/grep trong node_modules, dist, build, .next, coverage.',
     'Cần API của dependency thì dùng git diff / git show, hoặc đọc file trong src/.',
     'Trả lời lại ngay bằng đúng MỘT khối, thay <nonce> bằng nonce trên:',

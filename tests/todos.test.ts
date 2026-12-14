@@ -10,7 +10,7 @@ import {
   acquireLock, addTodo, approveTodo, assertDependencies, buildStartPrompt, cancelTodo, dispatchNow,
   defaultName,
   buildNotificationText, DEFAULT_NOTIFY_PROMPT, NOTIFY_PROMPT_MAX_CHARS,
-  findAgent, isEligible, isWithinWindow, listAgents, loadTodos, MISSING_MODEL_ERROR, notificationSendId,
+  findAgent, isEligible, isWithinWindow, listAgents, loadTodos, notificationSendId,
   parseWorktreeCreate, pendingNotifications, resolveNotifyPrompt, resolveTimer, SEND_ID_PATTERN, todosPath, closeTodo,
   parseWorktreeRemoval, removeWorktree, isDirtyWorktreeRefusal,
   reconcileQueue, reconcileReviewChildren, retryLaunchId, retryTodo, reviewsToStart, reviewLockPath,
@@ -914,21 +914,20 @@ describe('dispatchNow', () => {
     expect(stateOf(2)).toBe('ready');
   });
 
-  it('refuses to spawn in runQueue or dispatchNow when no model is configured', () => {
+  it('spawns on the agent default model, without --model, when no model is configured', () => {
     const orca = fakeOrca();
     seed([baseItem(1)], 2, { agent: 'pi', model: null, effort: null });
     const report = runQueue(home, { run: orca.run, cmd: 'orca-ide', log: (line) => logs.push(line) });
-    expect(report.dispatched).toEqual([]);
-    expect(orca.calls).toHaveLength(0);
-    expect(stateOf(1)).toBe('failed');
-    expect(loadTodos(home).items[0].error).toContain(MISSING_MODEL_ERROR);
-    expect(loadTodos(home).items[0].error).toContain('dự án "be"');
-    expect(loadTodos(home).items[0].error).toContain('runner.model');
+    expect(report.dispatched).toEqual([1]);
+    expect(orca.creates()[0]).not.toContain('--model');
+    expect(orca.creates()[0]).not.toContain('--effort');
+    expect(loadTodos(home).items[0].error).toBeNull();
+    expect(loadTodos(home).items[0].model).toBeNull();
 
     addTodo(home, { projects: ['be'], brief: 'Objective: second' });
-    expect(() => dispatchNow(home, 2, { run: orca.run, cmd: 'orca-ide' })).toThrow(/Chưa cấu hình model/);
-    expect(orca.calls).toHaveLength(0);
-    expect(stateOf(2)).toBe('failed');
+    dispatchNow(home, 2, { run: orca.run, cmd: 'orca-ide' });
+    expect(orca.creates()).toHaveLength(2);
+    expect(orca.creates()[1]).not.toContain('--model');
   });
 
   it('dispatches with queue defaults.model when item.model is null and passes --model to Orca', () => {
@@ -942,17 +941,6 @@ describe('dispatchNow', () => {
     expect(loadTodos(home).items[0].model).toBe('litellm/from-settings');
   });
 
-  it('dispatches a retried todo after configuring defaults.model', () => {
-    const orca = fakeOrca();
-    seed([baseItem(1)], 2, { agent: 'pi', model: null, effort: null });
-    runQueue(home, { run: orca.run, cmd: 'orca-ide' });
-    expect(stateOf(1)).toBe('failed');
-    updateQueueSettings(home, { defaults: { model: 'litellm/recovered' } });
-    retryTodo(home, 1);
-    const report = runQueue(home, { run: orca.run, cmd: 'orca-ide' });
-    expect(report.dispatched).toEqual([1]);
-    expect(loadTodos(home).items[0].model).toBe('litellm/recovered');
-  });
 });
 
 
@@ -1557,12 +1545,13 @@ describe('send more work', () => {
     expect(orca.sends).toEqual([]);
   });
 
-  it('needs a configured model before starting a new agent', () => {
+  it('starts a new agent on its own default model when no model is configured', () => {
     seed([finished()], 2, { agent: 'pi', model: null, effort: null });
     const orca = sendOrca();
-    expect(() => sendTodo(home, 1, 'x', { run: orca.run, cmd: 'orca-ide' })).toThrow(new RegExp(MISSING_MODEL_ERROR.slice(0, 20)));
-    expect(orca.launches).toEqual([]);
-    expect(loadTodos(home).items[0].state).toBe('done');
+    sendTodo(home, 1, 'x', { run: orca.run, cmd: 'orca-ide' });
+    expect(orca.launches).toHaveLength(1);
+    expect(orca.launches[0]).not.toContain('--model');
+    expect(loadTodos(home).items[0].state).toBe('running');
   });
 
   it('keeps a sent todo running for the grace window while the new agent starts', () => {
@@ -3877,7 +3866,7 @@ describe('review lifecycle', () => {
     expect(item.notified).toEqual(['review-blocked#1']);
   });
 
-  it('blocks a done todo whose review has no model anywhere', () => {
+  it('starts a review on the agent default model when no model is configured anywhere', () => {
     seed([done({ notifyThread: 'thread-1' })], 2, {
       agent: 'pi', model: null, effort: null, review: { enabled: true },
     });
@@ -3894,11 +3883,9 @@ describe('review lifecycle', () => {
       pidAlive: () => true,
     });
     const item = loadTodos(home).items[0];
-    expect(item.review?.state).toBe('blocked');
-    expect(item.review?.error).toContain(MISSING_MODEL_ERROR);
-    expect(item.review?.error).toContain('review.model');
-    expect(sent).toHaveLength(1);
-    expect(sent[0].text).toContain('review blocked');
+    expect(item.review?.state).not.toBe('blocked');
+    expect(item.review?.error ?? null).toBeNull();
+    expect(sent.some((m) => m.text.includes('review blocked'))).toBe(false);
   });
 
   it('does not reopen a concluded attempt when a late child arrives', () => {

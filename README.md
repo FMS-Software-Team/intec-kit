@@ -130,8 +130,8 @@ Model/effort được resolve **lúc chạy**, không chụp vào todo khi `todo
 - **Worker:** `runner.<field>` của dự án trong `projects.yaml` → `defaults.<field>` trong `todos.yaml` → `pi`.
 - **Reviewer:** `review.<field>` của dự án → `defaults.review.<field>` → giá trị đã resolve của worker.
 - Todo nhiều dự án dùng dự án đầu (`projects[0]`).
-- Thiếu cả model dự án lẫn `defaults` thì lần giao việc `failed` với lỗi nêu tên dự án và khoá thiếu
-  (`runner.model` / `defaults.model`), và `intec-guard` chặn tool call vì không có model để enforce.
+- Thiếu cả model dự án lẫn `defaults` thì agent vẫn được spawn, không kèm `--model`/`--effort`, và
+  chạy bằng model mặc định của chính agent.
 
 ```yaml
 # ~/.config/intec/projects.yaml
@@ -161,9 +161,9 @@ items: []
 ```
 
 Sửa bằng `intec web` → Cài đặt (có combobox model đọc từ `pi --list-models`), hoặc sửa tay file.
-**Bắt buộc có model:** mỗi lần giao việc phải resolve được model từ `projects.yaml` hoặc `defaults`;
-nếu không, `intec todo run` và `--now` từ chối spawn agent và todo `failed`, đồng thời `intec-guard`
-chặn mọi tool call nếu model thực tế của phiên pi lệch khỏi model đã cấu hình.
+**Model chỉ là mặc định lúc spawn, không bắt buộc:** model resolve được từ `projects.yaml` hoặc
+`defaults` được truyền `--model` khi intec khởi động agent; không có thì agent dùng model mặc định của
+nó. Sau khi agent chạy, bạn đổi model ngay trong agent (ví dụ `/model` của pi) mà intec không ép lại.
 intec **không bao giờ** ghi `~/.pi/agent/settings.json` và không đọc/hiển thị `models.json` hay
 `auth.json`; danh sách model chỉ lấy từ `pi --list-models` và cache ở
 `~/.local/state/intec/models.json`.
@@ -277,10 +277,9 @@ chạy trong khung.
 Extension `intec-status` ghi trạng thái phiên worker vào `~/.local/state/intec/runs/<todoId>.json`;
 phiên reviewer ghi file riêng `runs/<todoId>.review-<attempt>.json` (intec tạo claim trước khi launch,
 có `role: reviewer`, `attempt`, `configuredModel`, `nonce`, `workspace`). Hai file không bao giờ ghi
-đè nhau, nên `report`/`phase`/`violations` của worker nguyên vẹn. `intec-guard` và `intec-status`
-nhận vai trò theo `sessionId`, rồi tới marker `[intec role=reviewer todo=<id> attempt=<n>]` trong
-prompt; không xác định được thì no-op. Reviewer bị khoá chỉ đọc: mọi `write`/`edit`/`patch`/`multi_edit`
-và lệnh bash ghi file bị chặn, không bị đòi `intec_report`. File vẫn atomic, throttle 2 giây, ghi khi
+đè nhau, nên `phase` của worker nguyên vẹn. `intec-status` nhận vai trò theo `sessionId`, rồi tới
+marker `[intec role=reviewer todo=<id> attempt=<n>]` trong prompt; không xác định được thì no-op.
+Reviewer được yêu cầu chỉ đọc qua prompt review. File vẫn atomic, throttle 2 giây, ghi khi
 `cwd` trùng worktree của todo (worker) hoặc của claim reviewer. File có
 `runner`, `phase`, `model`, `effort`, `tokens`, `checklist` (đọc từ pi-todo), `lastActivity`,
 `workspace` (worktree chính + worktree phụ), `report`, `reportMissing`, `violations`. Schema trung
@@ -767,7 +766,7 @@ Mọi endpoint mới đều nằm sau phiên đăng nhập như cũ và không i
 Giao diện: trang mặc định "Cần bạn xử lý" (agent chờ, todo `done` chờ duyệt, `failed`/`blocked`,
 thiếu báo cáo, nhãn "có thể treo" khi đang chạy mà hoạt động cuối quá 10 phút) và "Đang chạy" bên
 dưới; sidebar có Todos / Dự án / Cài đặt, góc trên hiện đúng host đang mở. Trạng thái luôn là icon +
-chữ + màu. Bấm một dòng mở drawer: checklist pi-todo, token/context, vi phạm guard, báo cáo markdown,
+chữ + màu. Bấm một dòng mở drawer: checklist pi-todo, token/context, báo cáo markdown,
 brief. Todo `done`/`failed` còn worktree có thêm ô "Giao thêm việc": gửi yêu cầu mới rồi theo dõi lại như một lượt chạy, kèm lịch sử các lần gửi (`followUps`).
 
 Số liệu trên dashboard lấy từ **một** hàm đếm (`web/src/lib/dashboard.ts`), dùng chung cho badge
@@ -790,22 +789,21 @@ với thao tác đó bị bỏ qua và được báo rõ. Trang Cài đặt dùn
 hiện "Đã lưu" cùng nút "Hoàn tác" sau khi lưu, và có trường `defaults.notifyThread` (để trống = không
 báo) mà `intec todo add` dùng khi không truyền `--notify-thread`.
 
-## Ba extension pi
+## Các extension pi
 
 | extension | việc |
 |---|---|
 | `intec-status` | ghi `runs/<todoId>.json` (phase, model thực tế, token, checklist, hoạt động cuối); ngoài worktree của todo thì no-op; không gọi HTTP |
-| `intec-guard` | chặn `write`/`edit`/`patch` trỏ ra ngoài worktree chính + worktree phụ (theo realpath, symlink tính đúng), bắt best-effort các lệnh bash ghi rõ ràng (`>`, `tee`, `cp/mv` đích, `rm` đường dẫn tuyệt đối); đăng ký tool `intec_report({status, summary, doneMeans})` và nhắc tối đa 2 lần ở `agent_before_settle`, sau đó ghi `reportMissing` |
 | `intec-compact` | nén phiên sớm khi context vượt trần tuyệt đối `min(300000, contextWindow - 32000)` tại ranh giới run đã settle, cooldown 32k token sau mỗi lần nén; `INTEC_COMPACT=off` để tắt |
 
-Cả ba nằm trong `kit.manifest.json` với `type: extension`, `targets: ["pi"]`, nên `intec install`
+Cả hai nằm trong `kit.manifest.json` với `type: extension`, `targets: ["pi"]`, nên `intec install`
 copy vào `~/.pi/agent/extensions/<tên>/index.ts`. Kiểm trước khi cài:
 
 ```bash
-intec install --dry-run --agent pi     # thấy dòng extension intec-status / intec-guard / intec-compact
+intec install --dry-run --agent pi     # thấy dòng extension intec-status / intec-compact
 ```
 
-`intec-status` và `intec-guard` cần `INTEC_HOME` (không bắt buộc) khi bạn muốn chúng đọc/ghi ở home khác.
+`intec-status` cần `INTEC_HOME` (không bắt buộc) khi bạn muốn chúng đọc/ghi ở home khác.
 
 `intec-compact` chỉ dùng env `INTEC_COMPACT` (`off` = tắt, mặc định bật) và không đọc/ghi file cấu hình nào.
 Ngưỡng trần, cách đổi `CAP`/`FLOOR`, cooldown và quan hệ với `compaction.reserveTokens`,
@@ -837,7 +835,7 @@ intec **không bao giờ ghi `settings.json`**: chỉ `pi install` sửa file đ
 
 `npm run eval:live` chạy tay trên máy có Orca + pi thật: tạo git repo fixture trong thư mục tạm,
 đăng ký Orca, thêm dự án qua web API, xếp một todo, để pi chạy, rồi kiểm worktree, runs file, web
-API, việc guard chặn ghi ra ngoài, báo cáo kết thúc và thao tác approve. In PASS/FAIL từng bước và
+API và thao tác approve. In PASS/FAIL từng bước và
 tự dọn worktree, repo, process web. Không chạy trong CI. Chi tiết: `evals/intec-web/README.md`.
 
 ## Manifest

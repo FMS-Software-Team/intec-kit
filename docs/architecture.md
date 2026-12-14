@@ -30,7 +30,7 @@ flowchart TB
     subgraph Execution["Orca & Pi Agent Runtime"]
         Orca["Orca CLI (orca-ide)"]
         Worker["Worker / Reviewer Pi Sessions"]
-        Ext["Extensions: intec-status, intec-guard, pi-footer-cache-tps"]
+        Ext["Extensions: intec-status, intec-compact, pi-footer-cache-tps"]
         Verify["Layer-1 Verify & QA Stacks (src/verify.ts)"]
     end
 
@@ -87,7 +87,7 @@ flowchart TB
 ### 2.3 Giao diện Web, Extensions, Skills & Evals
 
 - **Frontend Control Room (`web/src/`):** Thiết kế theo [DESIGN.md](../DESIGN.md). Entry tại [web/src/App.tsx](../web/src/App.tsx) với 4 trang: `overview` (`Cần bạn xử lý`), `todos` (`Todos`), `projects` (`Dự án`), `settings` (`Cài đặt`), kèm `TodoDrawer`, `CommandPalette` (`Ctrl/Cmd+K`), `AddProjectDialog` và `PwaInstallBanner`. Logic lọc/bucket tại [web/src/lib/dashboard.ts](../web/src/lib/dashboard.ts) giữ đồng bộ hành vi với [src/dashboard/ax.ts](../src/dashboard/ax.ts) (được khóa bởi test parity).
-- **Pi Extensions (`extensions/`):** [intec-status](../extensions/intec-status/index.ts), [intec-guard](../extensions/intec-guard/index.ts), [intec-compact](../extensions/intec-compact/index.ts), [pi-footer-cache-tps.ts](../extensions/pi-footer-cache-tps.ts).
+- **Pi Extensions (`extensions/`):** [intec-status](../extensions/intec-status/index.ts), [intec-compact](../extensions/intec-compact/index.ts), [pi-footer-cache-tps.ts](../extensions/pi-footer-cache-tps.ts).
 - **Skills (`skills/`):** Toàn bộ danh mục và target harness khai báo tại [kit.manifest.json](../kit.manifest.json).
 - **Evals (`evals/`):** Live browser/API eval cho dashboard tại [evals/intec-web/live.mjs](../evals/intec-web/live.mjs) và bộ eval cho skill `vt-fastendpoint` tại [evals/vt-fastendpoint/](../evals/vt-fastendpoint/).
 

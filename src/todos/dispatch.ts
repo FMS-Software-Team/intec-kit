@@ -18,7 +18,7 @@ import {
 } from "./types.js";
 import {
   acquireLock, acquireTodoLock, blockingDependency, clearNeedsInput, 
-  errorText, isEligible, loadTodos, missingModelError, normalizeOptional,
+  errorText, isEligible, loadTodos, normalizeOptional,
   requireTodo, resolveNotifyPrompt, resolveRunner, reviewEnabled, saveTodos,
   sendableNow, sleepSync, todosPath, warnLegacyModelFields, withLock,
 } from "./store.js";
@@ -54,13 +54,8 @@ export function worktreeChanges(worktree: string | null, gitStatus: (path: strin
 /** One dispatch path for both `run` and `--now`. Throws after recording a failure. */
 function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): void {
   const effective = resolveRunner(ctx.registry, item, queue);
-  if (!effective.model) {
-    const error = missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model']);
-    item.state = 'failed';
-    item.error = error;
-    saveTodos(ctx.home, queue);
-    throw new Error(`todo #${item.id}: ${error}`);
-  }
+  // The configured model is only the default the agent starts on: none configured means the
+  // agent's own default, and the person may switch models inside the agent at any time.
   const model = effective.model;
   // A trace of the run that is starting; the next run resolves again, so this never locks it.
   item.model = model;
@@ -94,8 +89,8 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
       '--name', item.name,
       '--no-parent',
       '--agent', item.agent,
-      '--model', model,
     ];
+    if (model) args.push('--model', model);
     if (effective.effort) args.push('--effort', effective.effort);
     // A project that stops finished workers gets a marker in the prompt, so the worker's own
     // session can be told apart from every reviewer and fixer sharing the worktree.
@@ -459,10 +454,7 @@ function fillSlots(
     .filter((item) => isEligible(item, queue.items) && !isQueuePausedFor(queue, item.projects[0]))
     .sort((a, b) => ((b.priority ?? 0) - (a.priority ?? 0)) || (a.id - b.id));
   if (eligible.length === 0) return;
-  const read = registryFor(home, log);
-  const ctx = eligible.some((item) => Boolean(resolveRunner(read.registry, item, queue).model))
-    ? makeContext(home, options)
-    : null;
+  const ctx = makeContext(home, options);
   const capacity = capacityContext(home, options, log);
   for (const item of eligible) {
     if (free <= 0) break;
@@ -475,16 +467,8 @@ function fillSlots(
       queueAsWaiting(home, queue, item, admission, log);
       continue;
     }
-    if (!resolveRunner(read.registry, item, queue).model) {
-      const error = missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model']);
-      item.state = 'failed';
-      item.error = error;
-      saveTodos(home, queue);
-      log(`todo #${item.id}: ${error}`);
-      continue;
-    }
     try {
-      dispatchItem(queue, item, ctx!);
+      dispatchItem(queue, item, ctx);
       report.dispatched.push(item.id);
       free--;
     } catch (e) {
@@ -849,13 +833,6 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
       return item;
     }
     warnLegacyModelFields(home, item, log, 'runner');
-    if (!resolveRunner(capacity.registry, item, queue).model) {
-      const error = missingModelError(item.projects[0], ['runner.model (projects.yaml)', 'defaults.model']);
-      item.state = 'failed';
-      item.error = error;
-      saveTodos(home, queue);
-      throw new Error(`todo #${id}: ${error}`);
-    }
     dispatchItem(queue, item, makeContext(home, options));
     log(`dispatched #${id} via --now`);
     return item;
