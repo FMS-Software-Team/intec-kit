@@ -7,7 +7,8 @@ import path from 'node:path';
  * queue pass (a child process) and the dashboard (the service) read the same history.
  */
 
-export type AgentKind = 'worker' | 'reviewer';
+/** Only the worker is sampled; a stats line an older intec wrote for its reviewer is skipped. */
+export type AgentKind = 'worker';
 
 /** Where a peak came from; a p90 never mixes the two, because they are not comparable. */
 export type MemorySource = 'sampled' | 'cgroup-peak';
@@ -57,7 +58,7 @@ function sampleOf(raw: unknown): CapacitySample | null {
   const key = o.key;
   if (!key || typeof key !== 'object' || Array.isArray(key)) return null;
   const k = key as Record<string, unknown>;
-  if (k.kind !== 'worker' && k.kind !== 'reviewer') return null;
+  if (k.kind !== 'worker') return null;
   if (typeof k.agent !== 'string' || !k.agent) return null;
   const model = typeof k.model === 'string' ? k.model : null;
   const project = typeof k.project === 'string' ? k.project : null;

@@ -17,8 +17,9 @@ import {
   type TodoItem, type TodoQueue,
 } from "./types.js";
 import {
-  asRecord, errorMessageOf, errorText, obj, resolveReviewer, resolveRunner, saveTodos, text,
+  asRecord, errorMessageOf, errorText, obj, resolveRunner, saveTodos, text,
 } from "./store.js";
+import { legacyReviewerOf } from "./legacy-review.js";
 
 export interface AgentRow {
   orcaSessionId?: string | null;
@@ -242,7 +243,7 @@ export const UNATTENDED_NOTE = [
 export function buildStartPrompt(brief: string, extras: ExtraRepo[], marker?: string): string {
   const parts = ['/ak-cook', '', UNATTENDED_NOTE];
   // Only a project that stops finished workers needs a marker: it is how the worker's own session
-  // is later told apart from every reviewer and fixer that shares the worktree.
+  // is later told apart from every subagent and fixer that shares the worktree.
   if (marker) parts.push('', marker);
   parts.push('', brief.trim());
   if (extras.length) {
@@ -341,11 +342,10 @@ export function admissionFor(
   queue: Pick<TodoQueue, 'maxParallel' | 'items'> & Partial<Pick<TodoQueue, 'defaults'>>,
   item: TodoItem,
   mode: 'dispatch' | 'verify' = 'dispatch',
-  kind: 'worker' | 'reviewer' = 'worker',
 ): Admission {
   const needMb = mode === 'verify'
     ? 0
-    : estimateForAgent(queue, item, capacity.registry, capacity.estimate, kind).mb;
+    : estimateForAgent(queue, item, capacity.registry, capacity.estimate).mb;
   const config = capacity.configOf(item);
   if (!config) {
     return canDispatch(queue, capacity.capacity, {
@@ -440,21 +440,16 @@ export interface CapacityContext {
 }
 
 /**
- * The memory an agent of this todo is expected to peak at: the worker when dispatching a worker,
- * the reviewer when a review starts. A verify starts no agent and therefore needs nothing.
+ * The memory the worker of this todo is expected to peak at. A verify starts no agent and therefore
+ * needs nothing.
  */
 export function estimateForAgent(
   queue: Pick<TodoQueue, 'items'> & Partial<Pick<TodoQueue, 'defaults'>>,
   item: TodoItem,
   registry: ProjectRegistry | null,
   estimate: (key: AgentMemoryKey) => MemoryEstimate,
-  kind: 'worker' | 'reviewer' = 'worker',
 ): MemoryEstimate {
   const project = item.projects[0] ?? null;
-  if (kind === 'reviewer') {
-    const reviewer = resolveReviewer(registry, item, queue);
-    return estimate({ kind: 'reviewer', agent: reviewer.agent, model: reviewer.model, project });
-  }
   const runner = resolveRunner(registry, item, queue);
   return estimate({ kind: 'worker', agent: runner.agent, model: runner.model, project });
 }
@@ -471,10 +466,7 @@ export function liveAgentMemoryMb(
   for (const item of queue.items) {
     if (excludeId !== undefined && item.id === excludeId) continue;
     if (item.state === 'running' || item.state === 'dispatching') {
-      total += estimateForAgent(queue, item, registry, estimator, 'worker').mb;
-    }
-    if (item.review?.state === 'running' || item.review?.state === 'queued') {
-      total += estimateForAgent(queue, item, registry, estimator, 'reviewer').mb;
+      total += estimateForAgent(queue, item, registry, estimator).mb;
     }
   }
   return total;
@@ -615,17 +607,11 @@ export function ownAgentTerminals(item: TodoItem, cmd: string, run: OrcaRun): st
 }
 
 /**
- * Terminals the review already claimed. A reviewer opens a terminal of the same agent in the same
- * worktree, so every handle it ever used must never be mistaken for the worker, whether or not the
- * review was reused; a record written before the list existed names only one.
+ * Terminals an older intec opened for its reviewer: the same agent in the same worktree, so until
+ * the next `todo run` closes them they must never be mistaken for the worker.
  */
-export function reviewerHandles(item: TodoItem): string[] {
-  const review = item.review;
-  if (!review) return [];
-  return [...new Set([
-    ...(review.reviewerTerminals ?? []),
-    ...(review.reviewerTerminal ? [review.reviewerTerminal] : []),
-  ].filter((handle): handle is string => typeof handle === 'string' && handle.length > 0))];
+function reviewerHandles(item: TodoItem): string[] {
+  return legacyReviewerOf(item)?.terminals ?? [];
 }
 
 /** The live, writable terminal of the todo's agent in its main worktree. */

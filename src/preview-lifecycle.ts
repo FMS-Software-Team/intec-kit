@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
+import { migrateLegacyReview } from './todos/legacy-review.js';
 import {
   DEFAULT_DEFAULTS, DEFAULT_MAX_PARALLEL, type TodoItem, type TodoQueue, type TodoState,
 } from './todos/types.js';
@@ -49,6 +50,8 @@ export const BLOCKED_REASONS = [
   'review',
   'pr-closed',
   'pr-in-use',
+  'pr-foreign',
+  'pr-base-mismatch',
   'capacity',
   'disk',
   'verify-spec',
@@ -61,14 +64,12 @@ export type PreviewActor = 'queue' | 'cli' | 'dashboard' | `bot:${string}`;
 
 export interface PreviewCounters {
   test: number;   // cap 3; reset on manual retry/unblock
-  review: number; // cap 4; reset on review agreed or manual retry/unblock
   lint: number;   // cap 5; reset on lint pass or manual retry/unblock
   ci: number;     // cap 4; reset on CI pass or manual retry/unblock
 }
 
 export const PREVIEW_COUNTER_CAPS: PreviewCounters = {
   test: 3,
-  review: 4,
   lint: 5,
   ci: 4,
 };
@@ -146,7 +147,7 @@ export class PreviewTransitionError extends Error {
 }
 
 export function defaultPreviewCounters(): PreviewCounters {
-  return { test: 0, review: 0, lint: 0, ci: 0 };
+  return { test: 0, lint: 0, ci: 0 };
 }
 
 export function blankPreviewData(maxRounds = 3): PreviewData {
@@ -196,7 +197,6 @@ function parseCounters(raw: unknown): PreviewCounters {
   if (!o) return defaultPreviewCounters();
   return {
     test: nonNegInt(o.test, 0),
-    review: nonNegInt(o.review, 0),
     lint: nonNegInt(o.lint, 0),
     ci: nonNegInt(o.ci, 0),
   };
@@ -318,7 +318,6 @@ export function serializePreviewData(preview: PreviewData): Record<string, unkno
     maxRounds: preview.maxRounds,
     counters: {
       test: preview.counters.test,
-      review: preview.counters.review,
       lint: preview.counters.lint,
       ci: preview.counters.ci,
     },
@@ -406,14 +405,13 @@ export function loadTodosTolerant(
       branch: typeof o.branch === 'string' ? o.branch : null,
       error: typeof o.error === 'string' ? o.error : null,
       ...(o.needsInput === true ? { needsInput: true, question: typeof o.question === 'string' ? o.question : null } : {}),
-      ...(o.reviewConfig && typeof o.reviewConfig === 'object' ? { reviewConfig: o.reviewConfig as TodoItem['reviewConfig'] } : {}),
-      ...(o.review && typeof o.review === 'object' ? { review: o.review as TodoItem['review'] } : {}),
       ...(o.verify && typeof o.verify === 'object' ? { verify: o.verify as TodoItem['verify'] } : {}),
       ...(typeof o.verifySlot === 'number' ? { verifySlot: o.verifySlot } : {}),
       ...(typeof o.verifyOut === 'string' ? { verifyOut: o.verifyOut } : {}),
       ...(priority !== undefined ? { priority } : {}),
       ...(preview ? { preview } : {}),
     };
+    migrateLegacyReview(o, item);
     items.push(item);
   }
   items.sort((a, b) => a.id - b.id);
@@ -439,19 +437,10 @@ export function loadTodosTolerant(
 // ---------------------------------------------------------------------------
 // 13-state pure projection (GAP-01)
 
-function isReviewEnabledFor(
-  item: Pick<TodoItem, 'reviewConfig'>,
-  queue?: Pick<TodoQueue, 'defaults'>,
-): boolean {
-  const shared = queue?.defaults?.review ?? {};
-  const own = item.reviewConfig ?? {};
-  if (shared.enabled === false) return false;
-  return own.enabled ?? shared.enabled ?? false;
-}
-
 export function projectPreviewState(
   item: TodoItemWithPreview,
-  queue?: Pick<TodoQueue, 'defaults'>,
+  // Kept so existing callers still compile; the projection no longer reads the queue.
+  _queue?: Pick<TodoQueue, 'defaults'>,
 ): PreviewState {
   const preview = item.preview;
   const phase = preview?.phase;
@@ -481,14 +470,10 @@ export function projectPreviewState(
       return 'building';
     }
     case 'done': {
-      if (item.review?.state === 'blocked') return 'blocked';
       if (phase === 'merged') return 'merged';
       if (phase === 'pr_open') return 'pr_open';
       if (phase === 'ready') return 'ready';
       if (phase === 'reviewing') return 'reviewing';
-      if (preview && isReviewEnabledFor(item, queue) && item.review?.state !== 'agreed') {
-        return 'reviewing';
-      }
       return 'ready';
     }
     default:
@@ -524,7 +509,7 @@ export function resetCountersOnTransition(
   counters: PreviewCounters,
   from: PreviewState,
   to: PreviewState,
-  opts: { manualRetry?: boolean; reviewAgreed?: boolean } = {},
+  opts: { manualRetry?: boolean } = {},
 ): PreviewCounters {
   if (opts.manualRetry || (from === 'blocked' && to === 'queued')) {
     return defaultPreviewCounters();
@@ -532,9 +517,6 @@ export function resetCountersOnTransition(
   const next = { ...counters };
   if (from === 'linting' && to === 'building') {
     next.lint = 0;
-  }
-  if ((from === 'reviewing' && to === 'pr_open') || opts.reviewAgreed) {
-    next.review = 0;
   }
   if (from === 'pr_open' && to === 'ready') {
     next.ci = 0;
@@ -582,7 +564,6 @@ export interface TransitionOptions {
   blockedMessage?: string;
   now?: number;
   manualRetry?: boolean;
-  reviewAgreed?: boolean;
 }
 
 export function transitionPreviewState(opts: TransitionOptions): {
@@ -619,7 +600,6 @@ export function transitionPreviewState(opts: TransitionOptions): {
   const preview = opts.item.preview ?? blankPreviewData();
   const nextCounters = resetCountersOnTransition(preview.counters, from, to, {
     manualRetry: opts.manualRetry,
-    reviewAgreed: opts.reviewAgreed,
   });
   const nextPhases = recordPhaseTransitionTiming(preview.phases, from, to, nowIso);
 

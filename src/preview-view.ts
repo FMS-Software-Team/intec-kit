@@ -210,7 +210,7 @@ export function serializeTodoSummary(opts: {
   const lifecycleState = projectPreviewState(item, queue);
   const hasPreview = Boolean(item.preview || cfg);
   const blockedReason: BlockedReason | null = item.preview?.blockedReason
-    ?? (lifecycleState === 'blocked' ? (item.review?.state === 'blocked' ? 'review' : 'infrastructure') : null);
+    ?? (lifecycleState === 'blocked' ? 'infrastructure' : null);
 
   return {
     id: item.id,

@@ -135,7 +135,7 @@ describe('capacity and verify blocks', () => {
 });
 
 
-/** A registry that pins a worker and a reviewer model per project, beside capacity and verify. */
+/** A registry that pins a worker model per project beside capacity and verify, plus an old `review:` block. */
 const WITH_RUNNER = `version: 1
 capacity:
   cpu_budget: 2
@@ -157,31 +157,32 @@ sessions:
     role: dev
     runner:
       model: litellm/web-runner
+      stopAfterDone: true
 `;
 
-describe('runner and review blocks', () => {
-  it('parses both blocks and keeps absent fields absent', () => {
+describe('runner block and the retired review block', () => {
+  it('parses the runner block and ignores an old review block', () => {
     writeRegistry(WITH_RUNNER);
     const reg = loadRegistry(home)!;
     expect(reg.sessions[0].runner).toEqual({
       agent: 'pi', model: 'litellm/opencode_go/deepseek-v4.1-flash', effort: 'high',
     });
-    expect(reg.sessions[0].review).toEqual({ agent: 'pi', model: 'devin/swe-2.1', effort: 'medium' });
-    expect(reg.sessions[1].runner).toEqual({ model: 'litellm/web-runner' });
-    expect(reg.sessions[1].review).toBeUndefined();
-    // The other blocks are untouched by the new keys.
+    expect(reg.sessions[0]).not.toHaveProperty('review');
+    expect(reg.sessions[1].runner).toEqual({ model: 'litellm/web-runner', stopAfterDone: true });
+    expect(reg.sessions[1]).not.toHaveProperty('review');
+    // The other blocks are untouched by the retired key.
     expect(reg.capacity?.cpu_budget).toBe(2);
     expect(reg.sessions[0].verify?.kind).toBe('none');
   });
 
-  it('rejects a blank value or a non-mapping block instead of guessing', () => {
+  it('rejects a blank runner value, and no longer validates a review block nobody reads', () => {
     writeRegistry('version: 1\nsessions:\n  - name: a\n    cwd: /x\n    runner:\n      model: "  "\n');
     expect(() => loadRegistry(home)).toThrow(/sessions\[0\]\.runner\.model must be a non-empty string/);
     writeRegistry('version: 1\nsessions:\n  - name: a\n    cwd: /x\n    review: [a]\n');
-    expect(() => loadRegistry(home)).toThrow(/sessions\[0\]\.review must be a mapping/);
+    expect(loadRegistry(home)?.sessions[0]).not.toHaveProperty('review');
   });
 
-  it('keeps runner/review through project add and remove', () => {
+  it('keeps runner/verify through project add and remove, and drops the review block', () => {
     writeRegistry(WITH_RUNNER);
     const before = loadRegistry(home)!;
     const extra = path.join(home, 'work', 'extra');
@@ -191,18 +192,20 @@ describe('runner and review blocks', () => {
     projectCommand(home, {}, ['remove', 'extra']);
     const after = loadRegistry(home)!;
     expect(after.sessions[0].runner).toEqual(before.sessions[0].runner);
-    expect(after.sessions[0].review).toEqual(before.sessions[0].review);
     expect(after.sessions[1].runner).toEqual(before.sessions[1].runner);
+    expect(after.sessions[1].runner?.stopAfterDone).toBe(true);
     expect(after.sessions[0].verify).toEqual(before.sessions[0].verify);
     expect(after.capacity).toEqual(before.capacity);
 
     const text = fs.readFileSync(registryPath(home), 'utf-8');
     for (const line of [
       '    runner: { agent: pi, model: litellm/opencode_go/deepseek-v4.1-flash, effort: high }',
-      '      model: devin/swe-2.1',
       '      model: litellm/web-runner',
+      '      stopAfterDone: true',
       '      test: npm test',
     ]) expect(text).toContain(line);
+    expect(text).not.toContain('review:');
+    expect(text).not.toContain('devin/swe-2.1');
   });
 });
 

@@ -58,7 +58,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'todo_show',
-    description: 'Chi tiết một todo: state, branch, worktree, review mail.',
+    description: 'Chi tiết một todo: state, branch, worktree, verify, preview.',
     inputSchema: idSchema,
     readOnly: true,
     build: (i) => ({ args: ['todo', 'show', todoId(i), '--json'] }),
@@ -80,7 +80,6 @@ export const TOOLS: ToolDef[] = [
         projects: { type: 'array', items: { type: 'string' }, minItems: 1 },
         name: { type: 'string' },
         after: { type: 'array', items: { type: 'integer' } },
-        review: { type: 'boolean' },
         verify: { type: 'boolean' },
         now: { type: 'boolean' },
       },
@@ -99,7 +98,8 @@ export const TOOLS: ToolDef[] = [
         if (i.after.some((n) => !Number.isInteger(n) || (n as number) < 1)) throw new Error('"after" phải là các id nguyên dương');
         args.push('--after', i.after.join(','));
       }
-      if (i.review === true) args.push('--review');
+      // The two-session review is gone; a caller still asking for it is told so instead of ignored.
+      if (i.review !== undefined) throw new Error('"review" không còn được hỗ trợ: intec đã bỏ review hai phiên');
       if (i.verify === true) args.push('--verify');
       if (i.now === true) args.push('--now');
       return { args, stdin: str(i, 'brief') };

@@ -19,7 +19,7 @@ import {
 import {
   acquireLock, acquireTodoLock, blockingDependency, clearNeedsInput, 
   errorText, isEligible, loadTodos, normalizeOptional,
-  requireTodo, resolveNotifyPrompt, resolveRunner, reviewEnabled, saveTodos,
+  requireTodo, resolveNotifyPrompt, resolveRunner, saveTodos,
   sendableNow, sleepSync, todosPath, warnLegacyModelFields, withLock,
 } from "./store.js";
 import {
@@ -29,10 +29,7 @@ import {
   type AgentRow, type DispatchContext, type ExtraRepo, type WorktreeChanges, type WorktreeLaunch,
 } from "./orca.js";
 import { notifyThreads, pendingNotifications } from "./notify.js";
-import {
-  blockUnstartableReviews, claimReviews, pidAlive, reconcileReviewChildren,
-  reviewLivenessProbe, settleDisabledReviews, spawnReviews,
-} from "./review-runner.js";
+import { stopLegacyReviewers } from "./legacy-review.js";
 import { deliverSend, type SendContext } from "./interact.js";
 
 /** Untracked `plans/` output is the one thing a worker may leave behind (R8). */
@@ -93,7 +90,7 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
     if (model) args.push('--model', model);
     if (effective.effort) args.push('--effort', effective.effort);
     // A project that stops finished workers gets a marker in the prompt, so the worker's own
-    // session can be told apart from every reviewer and fixer sharing the worktree.
+    // session can be told apart from every subagent and fixer sharing the worktree.
     const marker = stopPolicyOf(ctx.registry, item.projects[0]).stopAfterDone ? sessionMarkerOf(item) : undefined;
     args.push('--prompt', buildStartPrompt(item.brief, extras, marker), '--json');
 
@@ -126,7 +123,7 @@ export interface RunReport {
 
 
 /**
- * Records the worker's own session once, matched by the marker in its opening prompt. A reviewer or
+ * Records the worker's own session once, matched by the marker in its opening prompt. A subagent or
  * fixer writes its own transcript in the same worktree, so "newest file" is never used: only the
  * file whose first user entry carries this todo's nonce can be the worker.
  *
@@ -156,20 +153,11 @@ export function recordWorkerSession(
 /** One reason the finished worker must stay alive; null when every stop condition holds. */
 function stopBlocker(
   item: TodoItem,
-  queue: Pick<TodoQueue, 'defaults'>,
   agent: AgentRow | undefined,
   gitStatus: (worktree: string) => string,
 ): string | null {
   if (item.needsInput) return 'agent đang chờ người trả lời';
   if (item.pendingSend) return 'còn request chờ gửi';
-  if (reviewEnabled(item, queue)) {
-    // An enabled review with no record yet is about to start and types into the worker's terminal,
-    // so it counts as "not concluded". `blockUnstartableReviews` turns it into `blocked` first.
-    if (!item.review) return 'review chưa bắt đầu';
-    if (item.review.state === 'queued' || item.review.state === 'running') {
-      return `review đang ${item.review.state}`;
-    }
-  }
   if (agent?.state === 'working') return 'agent vẫn đang làm việc';
   const changes = worktreeChanges(item.worktreePath, gitStatus);
   if (!changes.clean) return changes.error ?? `worktree còn ${changes.count} file chưa commit`;
@@ -190,7 +178,7 @@ export interface StopContext {
 /**
  * Stops the agent of every `done` todo whose project asks for it, once every condition holds for
  * the idle grace. Each stop is re-checked under the per-todo lock right before the close, because
- * a person can answer, a review can start, or a file can appear during the grace.
+ * a person can answer or a file can appear during the grace.
  */
 function stopFinishedWorkers(
   queue: TodoQueue,
@@ -211,7 +199,7 @@ function stopFinishedWorkers(
   const stopped: number[] = [];
   for (const item of candidates) {
     const policy = stopPolicyOf(registry, item.projects[0]);
-    const blocker = stopBlocker(item, queue, findAgent(agents, item.worktreePath ?? ''), ctx.gitStatus);
+    const blocker = stopBlocker(item, findAgent(agents, item.worktreePath ?? ''), ctx.gitStatus);
     if (blocker) {
       item.stopEligibleAt = undefined;
       ctx.log(`todo #${item.id}: giữ agent — ${blocker}`);
@@ -233,7 +221,7 @@ function stopFinishedWorkers(
         ctx.log(`todo #${item.id}: không đọc lại được orca agent list, chưa dừng: ${errorText(e)}`);
         continue;
       }
-      const again = stopBlocker(item, queue, findAgent(fresh, item.worktreePath ?? ''), ctx.gitStatus);
+      const again = stopBlocker(item, findAgent(fresh, item.worktreePath ?? ''), ctx.gitStatus);
       if (again) {
         item.stopEligibleAt = undefined;
         ctx.log(`todo #${item.id}: giữ agent — ${again}`);
@@ -458,7 +446,7 @@ function fillSlots(
   const capacity = capacityContext(home, options, log);
   for (const item of eligible) {
     if (free <= 0) break;
-    warnLegacyModelFields(home, item, log, 'runner');
+    warnLegacyModelFields(home, item, log);
     const admission = admissionFor(capacity, queue, item);
     if (!admission.ok) {
       // A full slot list just stops this pass; a cpu or disk shortfall is a wait state that the
@@ -555,8 +543,8 @@ function queueAsWaiting(
 /**
  * One pass: reconcile running items with `orca agent list`, free their slots, then
  * dispatch eligible items in id order until `maxParallel` is reached. Afterwards the project's
- * own verify commands run for every `work-done` todo whose capacity gate allows it, and only then
- * may an enabled review start. The chat message about what changed goes out after the lock.
+ * own verify commands run for every `work-done` todo whose capacity gate allows it. The chat message
+ * about what changed goes out after the lock.
  */
 export function runQueue(home: string, options: RunOptions = {}): RunReport {
   const log = options.log ?? (() => {});
@@ -578,22 +566,11 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
       queue, options.cmd ?? orcaCommand(), options.run ?? execOrca,
       report, now, finish,
     );
-    // A child that died leaves a `queued`/`running` claim behind; settle it before notifications.
-    // A `running` record with no pid is judged on its reviewer too, so a live one keeps its slot.
-    const lost = reconcileReviewChildren(
-      queue, now, log, options.pidAlive ?? pidAlive, home,
-      reviewLivenessProbe(home, options.cmd ?? orcaCommand(), options.run ?? execOrca),
-    );
-    for (const id of lost) if (!report.blocked.includes(id)) report.blocked.push(id);
-    // `defaults.review.enabled: false` is a master switch: a review left queued or running is closed
-    // before notifications, so its `done` news can leave and its review slot is freed.
-    settleDisabledReviews(home, queue, log);
-    // A review that cannot start is blocked now, so its one report leaves in this same pass.
-    const unstartable = blockUnstartableReviews(home, queue, now, log);
-    for (const id of unstartable) if (!report.blocked.includes(id)) report.blocked.push(id);
+    // A reviewer an older intec started has nobody left to conclude it; stop it before it writes.
+    stopLegacyReviewers(home, queue, options.cmd ?? orcaCommand(), options.run ?? execOrca, log);
     blockDependents(queue, report);
     // A worker that finished keeps its agent only until its project says it may go: record which
-    // session it is, then stop it once the grace, the review and the worktree all agree.
+    // session it is, then stop it once the grace and the worktree agree.
     for (const item of queue.items) {
       if (item.state !== 'running') continue;
       if (!stopPolicyOf(finish.registry, item.projects[0]).stopAfterDone) continue;
@@ -619,7 +596,7 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
   });
   notifyThreads(home, pass.pending, options, log, new Date((options.now ?? Date.now)()).toISOString(), pass.notifyPrompt);
 
-  // Verify first, review second (R12); a verify never holds the queue lock while commands run.
+  // A verify never holds the queue lock while its commands run.
   for (const id of pass.toVerify) {
     try {
       const outcome = verifyTodo(home, id, { ...options, log });
@@ -639,9 +616,6 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
       log(`preview pass lỗi: ${errorText(e)}`);
     }
   }
-  // A review runs in a detached child: `todo run` claims it, spawns it, and returns immediately.
-  const jobs = claimReviews(home, (options.now ?? Date.now)(), log);
-  spawnReviews(home, jobs, options, log);
   return pass.report;
 }
 
@@ -799,7 +773,7 @@ export function verifyTodo(home: string, id: number, options: RunOptions = {}): 
       item.error = [item.error, 'cảnh báo: QA_OUT rỗng, không ghi được evidence'].filter(Boolean).join(' · ');
     }
     saveTodos(home, queue);
-    if (item.state === 'done' && !reviewEnabled(item, queue)) tryPersistEvidenceBundle({ home, item, queue });
+    if (item.state === 'done') tryPersistEvidenceBundle({ home, item, queue });
     return item;
   });
   log(`todo #${id}: verify ${plan.state}${plan.reason ? ` — ${plan.reason}` : ''}`);
@@ -832,7 +806,7 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
       queueAsWaiting(home, queue, item, admission, log);
       return item;
     }
-    warnLegacyModelFields(home, item, log, 'runner');
+    warnLegacyModelFields(home, item, log);
     dispatchItem(queue, item, makeContext(home, options));
     log(`dispatched #${id} via --now`);
     return item;

@@ -1,9 +1,9 @@
 import type http from "node:http";
 import {
   ALLOWED_RUNNERS, findAgent, listAgents, loadTodos, normalizeOptional,
-  resolveReviewer, resolveRunner, resolveTimer,
+  resolveRunner, resolveTimer,
   TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
-  type AgentRow, type ReviewConfig, type TimerPatch, type TodoDefaults, type TodoItem, type TodoQueue,
+  type AgentRow, type TimerPatch, type TodoDefaults, type TodoItem, type TodoQueue,
 } from "../todos.js";
 import { listOrcaRepos, loadRegistry, type OrcaRepo, type OrcaRun } from "../projects.js";
 import type { CapacityPayload } from "../capacity.js";
@@ -76,10 +76,7 @@ export function attachStream(wiring: StreamWiring): SseClient {
   return opened;
 }
 
-export type DefaultsPatch = Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread' | 'notifyPrompt'>> & {
-  /** `null` removes the review block from the queue defaults. */
-  review?: ReviewConfig | null;
-};
+export type DefaultsPatch = Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread' | 'notifyPrompt'>>;
 
 export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?: DefaultsPatch; timer?: TimerPatch | null } {
   const patch: { maxParallel?: number; defaults?: DefaultsPatch; timer?: TimerPatch | null } = {};
@@ -103,18 +100,6 @@ export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?
   }
   if (defaults.notifyPrompt === null || typeof defaults.notifyPrompt === 'string') {
     next.notifyPrompt = defaults.notifyPrompt;
-  }
-  if (defaults.review === null) {
-    next.review = null;
-  } else if (defaults.review && typeof defaults.review === 'object' && !Array.isArray(defaults.review)) {
-    const review = defaults.review as Record<string, unknown>;
-    const reviewPatch: ReviewConfig = {};
-    if (typeof review.enabled === 'boolean') reviewPatch.enabled = review.enabled;
-    if (typeof review.rounds === 'number') reviewPatch.rounds = review.rounds;
-    if (typeof review.agent === 'string') reviewPatch.agent = review.agent;
-    if (review.model === null || typeof review.model === 'string') reviewPatch.model = normalizeOptional(review.model);
-    if (review.effort === null || typeof review.effort === 'string') reviewPatch.effort = normalizeOptional(review.effort);
-    next.review = reviewPatch;
   }
   patch.defaults = next;
   return patch;
@@ -156,7 +141,6 @@ export interface SettingsSnapshot {
     effort: string | null;
     notifyThread?: string | null;
     notifyPrompt?: string | null;
-    review?: ReviewConfig;
   };
   /** Effective dispatch schedule: seconds between passes, and the window (`null` = 24/7). */
   timer: { intervalSeconds: number; window: string | null };
@@ -165,13 +149,10 @@ export interface SettingsSnapshot {
 }
 
 export interface TodoView extends TodoItem {
-  /** The worker's run record; a reviewer writes its own file and never this one. */
+  /** The worker's run record. */
   run: RunState | null;
-  /** The reviewer record of the latest attempt, labelled by role and attempt. */
-  reviewRun: RunState | null;
-  /** Models the next dispatch and the next review would use right now. */
+  /** Models the next dispatch would use right now. */
   runner: { agent: string; model: string | null; effort: string | null };
-  reviewer: { agent: string; model: string | null; effort: string | null };
   /** True when a working run went quiet for longer than the stale window. */
   stale: boolean;
   staleMinutes: number | null;
@@ -295,14 +276,8 @@ export function buildSnapshot(deps: SnapshotDeps): Snapshot {
   } catch (e) {
     errors.queue = e instanceof Error ? e.message : String(e);
   }
-  const { runs, reviewRuns, broken } = listRuns(home);
+  const { runs, broken } = listRuns(home);
   const runById = new Map(runs.map((r) => [r.todoId, r]));
-  // Only the newest attempt is shown; an older reviewer record is history, not current state.
-  const reviewRunById = new Map<number, RunState>();
-  for (const r of reviewRuns) {
-    const current = reviewRunById.get(r.todoId);
-    if (!current || (r.attempt ?? 0) > (current.attempt ?? 0)) reviewRunById.set(r.todoId, r);
-  }
   const settings: SettingsSnapshot = {
     maxParallel: queue?.maxParallel ?? 2,
     defaults: queue?.defaults ?? { agent: "pi", model: null, effort: null },
@@ -318,9 +293,7 @@ export function buildSnapshot(deps: SnapshotDeps): Snapshot {
     return {
       ...item,
       run: r,
-      reviewRun: reviewRunById.get(item.id) ?? null,
       runner: resolveRunner(reg, item, queue ?? { defaults: undefined }),
-      reviewer: resolveReviewer(reg, item, queue ?? { defaults: undefined }),
       stale: r ? isStale(r, now()) : false,
       staleMinutes: last ? Math.round(minutesSince(last, now())) : null,
       agentState: agent?.state ?? null,

@@ -792,40 +792,6 @@ describe('http surface', () => {
     expect(loadTodos(home).defaults).toMatchObject({ agent: 'pi', model: 'litellm/m', effort: 'high' });
   });
 
-  it('saves the review defaults and rejects a round count outside 1..10', async () => {
-    seedProjects();
-    seedQueue();
-    const handle = await start();
-    const origin = `http://127.0.0.1:${handle.port}`;
-    const saved = await get(handle, '/api/settings', {
-      method: 'POST',
-      headers: { origin, 'content-type': 'application/json' },
-      body: JSON.stringify({
-        defaults: { review: { enabled: true, rounds: 3, agent: 'pi', model: '  litellm/reviewer  ', effort: 'high' } },
-      }),
-    });
-    expect(saved.status).toBe(200);
-    expect(loadTodos(home).defaults?.review).toEqual({
-      enabled: true, rounds: 3, agent: 'pi', model: 'litellm/reviewer', effort: 'high',
-    });
-
-    const bad = await get(handle, '/api/settings', {
-      method: 'POST',
-      headers: { origin, 'content-type': 'application/json' },
-      body: JSON.stringify({ defaults: { review: { rounds: 11 } } }),
-    });
-    expect(bad.status).toBe(400);
-    expect(loadTodos(home).defaults?.review?.rounds).toBe(3);
-
-    const cleared = await get(handle, '/api/settings', {
-      method: 'POST',
-      headers: { origin, 'content-type': 'application/json' },
-      body: JSON.stringify({ defaults: { review: null } }),
-    });
-    expect(cleared.status).toBe(200);
-    expect(loadTodos(home).defaults?.review).toBeUndefined();
-  });
-
   it('saves the dispatch schedule, rejects bad values and reports it in the snapshot', async () => {
     seedProjects();
     seedQueue();
@@ -939,7 +905,7 @@ describe('http surface', () => {
     expect(snapshotMd).toContain('model: unconfigured');
   });
 
-  it('serves one todo as Markdown with review mail, notify state and no secrets', async () => {
+  it('serves one todo as Markdown with notify state and no secrets', async () => {
     seedProjects();
     saveTodos(home, {
       version: 1,
@@ -966,14 +932,6 @@ describe('http surface', () => {
         notifyError: 'send failed',
         notifyAttempts: 2,
         lastNotifyAt: '2026-12-03T00:00:00.000Z',
-        review: {
-          state: 'blocked',
-          round: 2,
-          messages: [
-            { at: '2026-12-03T01:00:00.000Z', from: 'reviewer', kind: 'findings', text: 'Thiếu test cho A1.', blocking: 1 },
-            { at: '2026-12-03T02:00:00.000Z', from: 'main', kind: 'answer', text: 'Đã thêm.' },
-          ],
-        },
       }],
     });
     const worktree = path.join(home, 'wt', 'job-seven');
@@ -993,10 +951,7 @@ describe('http surface', () => {
     expect(body).toContain('## Notify');
     expect(body).toContain('thread-7');
     expect(body).toContain('send failed');
-    expect(body).toContain('## Review');
-    expect(body).toContain('blocked · vòng 2');
-    expect(body).toContain('Thiếu test cho A1.');
-    expect(body).toContain('chặn 1');
+    expect(body).not.toContain('## Review');
     expect(body).toContain('handoff-7.md');
     expect(body).toContain('boom');
     expect(body).not.toContain(PASSWORD);
@@ -1094,10 +1049,9 @@ describe('http surface', () => {
     const slim = await (await get(handle, '/api/state?view=todos')).json() as any;
     expect(Object.keys(slim).sort()).toEqual(['generatedAt', 'todos']);
     expect(Object.keys(slim.todos[0]).sort()).toEqual(
-      ['attention', 'id', 'name', 'notify', 'projects', 'review', 'state', 'updatedAt'].sort(),
+      ['attention', 'id', 'name', 'notify', 'projects', 'state', 'updatedAt'].sort(),
     );
     expect(slim.todos[0]).toMatchObject({ id: 1, name: 'job-one', state: 'done', attention: 'approve' });
-    expect(slim.todos[0].review).toEqual({ state: 'idle' });
     expect(slim.todos[0].notify).toEqual({ error: null });
   });
 
@@ -1127,7 +1081,7 @@ describe('http surface', () => {
     expect(filtered.headers.get('content-type')).toContain('text/markdown');
     const body = await filtered.text();
     expect(body).toContain('# intec web — todos (problem)');
-    expect(body).toContain('| # | Dự án | Tiêu đề | Trạng thái | Review | Cập nhật |');
+    expect(body).toContain('| # | Dự án | Tiêu đề | Trạng thái | Cập nhật |');
     expect(body).toContain('job-two');
     expect(body).toContain('filter=problem');
     expect(body).not.toContain('job-one');

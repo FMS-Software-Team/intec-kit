@@ -20,7 +20,6 @@ import type { OrcaRun } from '../src/projects.js';
 import { registryPath } from '../src/projects.js';
 import { buildNotificationText, saveTodos, type TodoQueue } from '../src/todos.js';
 import { notifyThreads } from '../src/todos/notify.js';
-import { summarizeReviewForBundle } from '../src/todos/review-mail.js';
 import YAML from 'yaml';
 
 const PASSWORD = 'intec-evidence-password';
@@ -101,7 +100,7 @@ function sampleItem(overrides: Partial<TodoItemWithPreview> = {}): TodoItemWithP
       previewUrl: 'https://intec:supersecret@pr-7.preview.local/tms',
       imageDigest: 'sha256:abc123',
       contextDigest: 'ctx:def456',
-      counters: { test: 0, review: 0 },
+      counters: { test: 0, lint: 0, ci: 0 },
       lastTest: { sha: 'deadbeef', imageDigest: 'sha256:abc123', verdict: 'pass', at: '2026-12-01T00:55:00.000Z', counted: true },
     },
     ...overrides,
@@ -142,43 +141,25 @@ describe('EvidenceBundle build, security, caps & persistence', () => {
     expect(fs.existsSync(evidenceBundleReportPath(worktree, 7))).toBe(true);
   });
 
-  it('persists on done (review off) and review-agreed (review on), and survives worktree deletion', async () => {
+  it('persists every done todo, skips one still running, and survives worktree deletion', async () => {
     const wt = path.join(home, 'wt-del');
     fs.mkdirSync(wt, { recursive: true });
 
     const doneItem = sampleItem({ id: 10, state: 'done', worktreePath: wt });
-    const agreedItem = sampleItem({
-      id: 11,
-      state: 'done',
-      worktreePath: wt,
-      reviewConfig: { enabled: true, rounds: 3 },
-      review: {
-        state: 'agreed',
-        round: 2,
-        attempt: 1,
-        messages: [{ at: '2026-12-01T01:05:00.000Z', from: 'reviewer', kind: 'verdict', text: 'looks good' }],
-      },
-    });
-    const pendingReviewItem = sampleItem({
-      id: 12,
-      state: 'done',
-      reviewConfig: { enabled: true, rounds: 3 },
-      review: { state: 'running', round: 1, attempt: 1, messages: [] },
-    });
+    const agreedItem = sampleItem({ id: 11, state: 'done', worktreePath: wt });
+    const runningItem = sampleItem({ id: 12, state: 'running' });
 
     const queue: TodoQueue = {
       version: 1,
       maxParallel: 2,
       defaults: { agent: 'pi', model: 'litellm/m', effort: 'high' },
-      items: [doneItem, agreedItem, pendingReviewItem],
+      items: [doneItem, agreedItem, runningItem],
     };
     saveTodos(home, queue);
 
     persistBundlesForCompleted(home, queue, [10, 11, 12]);
     expect(loadEvidenceBundle(home, 10)).not.toBeNull();
-    expect(loadEvidenceBundle(home, 11)?.reviewSummary).toEqual(
-      summarizeReviewForBundle(agreedItem.review, true),
-    );
+    expect(loadEvidenceBundle(home, 11)?.todoId).toBe(11);
     expect(loadEvidenceBundle(home, 12)).toBeNull();
 
     // Simulate worktree deletion after merge/cleanup; HTTP JSON + Markdown still include the cached bundle.
@@ -200,6 +181,15 @@ describe('EvidenceBundle build, security, caps & persistence', () => {
     expect(mdText).toContain('## Evidence Bundle (#11)');
     expect(mdText).toContain('sha256:abc123');
     expect(mdText).not.toContain('supersecret');
+  });
+
+  it('drops the review summary an older intec stored in a bundle', () => {
+    const bundle = buildEvidenceBundle({ item: sampleItem({ id: 30, state: 'done', worktreePath: null }) });
+    fs.mkdirSync(path.dirname(evidenceBundlePath(home, 30)), { recursive: true });
+    fs.writeFileSync(evidenceBundlePath(home, 30), JSON.stringify({ ...bundle, reviewSummary: { state: 'agreed', rounds: 2 } }));
+    const loaded = loadEvidenceBundle(home, 30) as Record<string, unknown> | null;
+    expect(loaded?.todoId).toBe(30);
+    expect(loaded).not.toHaveProperty('reviewSummary');
   });
 
   it('appends EvidenceBundle to notify before footer when cached, and keeps bare-done unchanged without a bundle', () => {

@@ -18,10 +18,6 @@ export interface MarkdownOptions extends TodoQuery {
 export function renderStateMarkdown(snap: Snapshot, options: MarkdownOptions = {}): string {
   const defaultModel = snap.settings.defaults.model ?? 'CHƯA CẤU HÌNH (chặn chạy agent)';
   const defaultEffort = snap.settings.defaults.effort ?? 'mặc định';
-  const review = snap.settings.defaults.review;
-  const reviewLine = review?.enabled
-    ? `on (${review.rounds ?? 4} rounds, agent ${review.agent ?? snap.settings.defaults.agent})`
-    : 'off';
   const rows = options.filter || options.project || options.q || options.sort || options.dir
     ? selectTodos(snap.todos, options)
     : snap.todos;
@@ -32,7 +28,6 @@ export function renderStateMarkdown(snap: Snapshot, options: MarkdownOptions = {
     `- Runner: ${snap.settings.runner}`,
     `- Default model: ${defaultModel}`,
     `- Default effort: ${defaultEffort}`,
-    `- Review: ${reviewLine}`,
     `- Max parallel: ${snap.settings.maxParallel}`,
     `- Projects: ${snap.projects.length}`,
     `- Todos: ${snap.todos.length}`,
@@ -45,12 +40,11 @@ export function renderStateMarkdown(snap: Snapshot, options: MarkdownOptions = {
   if (rows.length === 0) {
     lines.push(rows.length === snap.todos.length ? 'No todos in queue.' : 'Không có todo nào khớp bộ lọc này.');
   } else if (options.table) {
-    lines.push('| # | Dự án | Tiêu đề | Trạng thái | Review | Cập nhật |');
-    lines.push('| --- | --- | --- | --- | --- | --- |');
+    lines.push('| # | Dự án | Tiêu đề | Trạng thái | Cập nhật |');
+    lines.push('| --- | --- | --- | --- | --- |');
     for (const todo of rows) {
-      const review = todo.review?.state ?? '-';
       const previewNote = todo.preview?.phase ? ` · preview:${todo.preview.phase}` : '';
-      lines.push(`| ${todo.id} | ${mdCell(todo.projects.join(', '))} | ${mdCell(todo.name)} | ${todo.state}${todo.run?.phase ? ` (${todo.run.phase})` : ''}${previewNote} | ${review} | ${todo.run?.lastActivity?.at ?? todo.createdAt} |`);
+      lines.push(`| ${todo.id} | ${mdCell(todo.projects.join(', '))} | ${mdCell(todo.name)} | ${todo.state}${todo.run?.phase ? ` (${todo.run.phase})` : ''}${previewNote} | ${todo.run?.lastActivity?.at ?? todo.createdAt} |`);
     }
     const withError = rows.filter((todo) => todo.error);
     if (withError.length > 0) {
@@ -123,11 +117,11 @@ export function renderLlmsTxt(snap: Snapshot): string {
     '',
     '- `GET /api/state` — snapshot đầy đủ (shape giữ nguyên cho web).',
     '- `GET /api/state?fields=generatedAt,todos` — chỉ các trường được chọn; nhận `generatedAt, settings, projects, suggestions, todos, brokenRuns, errors, runner`.',
-    '- `GET /api/state?view=todos` — `{ generatedAt, todos }` rút gọn: `id, name, projects, state, attention, review.state, notify.error, updatedAt`.',
+    '- `GET /api/state?view=todos` — `{ generatedAt, todos }` rút gọn: `id, name, projects, state, attention, notify.error, updatedAt`.',
     '- Nếu gửi cả `view=todos` và `fields`, `view=todos` thắng; muốn giảm payload cho một lượt duyệt nhiều todo thì gọi `?view=todos` trước rồi mới lấy `/api/todos/<id>.md` cho vài id cần đọc kỹ (mỗi lần gọi đều chạy `orca repo list` + `orca agent list`).',
     '- `GET /api/state.md` và `GET /index.md` — Markdown của toàn bộ snapshot.',
     '- `GET /api/capacity` — `{ schemaVersion: "1", generatedAt, host {totalMb, availableMb, psiSome10}, agents [{todoId, agent, model, rssMb, estimateMb, source, state}], budget {agentMemoryBudgetMb, reservedMb} }`; chỉ đọc, không lộ đường dẫn hay command line.',
-    '- `GET /api/todos/<id>.md` — Markdown một todo: trạng thái, nhánh/worktree, model/effort/agent, mốc thời gian, notify, review (mail), preview, handoff, lỗi; 404 khi không có todo.',
+    '- `GET /api/todos/<id>.md` — Markdown một todo: trạng thái, nhánh/worktree, model/effort/agent, mốc thời gian, notify, preview, handoff, lỗi; 404 khi không có todo.',
     '- `GET /api/todos/<id>` — chi tiết JSON một todo (chung serializer với `intec todo show <id> --json`).',
     '- `GET /api/todos/<id>/preview-log?round=<n>` — tail log đã redact của vòng build/test preview (<= 2 MB).',
     '- `GET /?format=md` (và `/?view=todos&format=md`) — Markdown theo đúng `filter`, `project`, `q`, `sort`, `dir` của trang; `GET /?format=json` trả `{ generatedAt, todos }` rút gọn cùng bộ lọc.',

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { registryPath, type OrcaRun } from '../src/projects.js';
 import {
-  canDispatch, dispatchNow, loadTodos, reviewTodo, runQueue, saveTodos, sendTodo, verifyTodo,
+  canDispatch, dispatchNow, loadTodos, runQueue, saveTodos, sendTodo, verifyTodo,
   SEND_GRACE_MS,
   type Admission, type RunOptions, type TodoItem, type TodoQueue, type TodoVerifyResult,
 } from '../src/todos.js';
@@ -707,11 +707,6 @@ describe('a queue pass with verify configured', () => {
     expect(logs.some((line) => line.startsWith('disk gate: '))).toBe(true);
   });
 
-  it('refuses a review while verify has not passed', () => {
-    writeRegistry({ verify: '    verify:\n      kind: none\n      test: test-cmd\n' });
-    seed([item(1, { state: 'work-done', worktreePath: makeWorktree('job-1') })], 2);
-    expect(() => reviewTodo(home, 1, opts())).toThrow(/verify/);
-  });
 });
 
 // ---------------------------------------------------------------------------

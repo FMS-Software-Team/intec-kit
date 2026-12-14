@@ -10,7 +10,7 @@ import {
 } from "./types.js";
 import {
   errorText, loadTodos, normalizeOptional, notifyPromptTemplate, 
-  resolveNotifyMaxAttempts, resolveNotifyPrompt, reviewEnabled, saveTodos, shortHash,
+  resolveNotifyMaxAttempts, saveTodos, shortHash,
   shorten, withLockRetry,
 } from "./store.js";
 
@@ -36,11 +36,10 @@ export interface TodoNotification {
 }
 
 
-type NotifyKind = 'done' | 'failed' | 'ask' | 'review-agreed' | 'review-blocked' | 'preview-building';
+type NotifyKind = 'done' | 'failed' | 'ask' | 'preview-building';
 
 function eventKey(item: TodoItem, kind: NotifyKind, question: string | null): string {
   if (kind === 'preview-building') return `preview-building#r${item.preview?.round ?? 0}`;
-  if (kind === 'review-agreed' || kind === 'review-blocked') return `${kind}#${item.review?.attempt ?? 1}`;
   const round = item.followUps?.length ?? 0;
   return kind === 'ask' ? `ask#${round}:${shortHash(question ?? '')}` : `${kind}#${round}`;
 }
@@ -102,24 +101,10 @@ function askLine(item: TodoItem): string {
   return `#${item.id} cần trả lời: "${shorten(item.question ?? '', NOTIFY_QUESTION_MAX)}"`;
 }
 
-function reviewAgreedLine(item: TodoItem): string {
-  const branch = item.branch ? ` · branch ${item.branch}` : '';
-  const worktree = item.worktreePath ? ` · worktree ${item.worktreePath}` : '';
-  const preview = item.preview ? safePreviewUrl(item.preview.previewUrl) : null;
-  const pr = item.preview?.prUrl ? ` · PR ${item.preview.prUrl}` : '';
-  return `#${item.id} review agreed · ${item.projects.join(',')}${branch}${worktree}${pr}${preview ? ` · preview ${preview}` : ''}`;
-}
-
-function reviewBlockedLine(item: TodoItem): string {
-  const why = item.review?.error ? `: ${shorten(item.review.error, NOTIFY_ERROR_MAX)}` : '';
-  return `#${item.id} review blocked · ${item.projects.join(',')}${why}`;
-}
-
 /**
  * Events this pass would report; nothing is remembered until a send succeeds.
  *
- * With review enabled, `done` is not news yet: the message waits for `agreed` or `blocked`.
- * For preview items, `done`/`review-agreed` is suppressed until `preview.phase === 'ready'`.
+ * For preview items, `done` is suppressed until `preview.phase === 'ready'`.
  */
 export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
   const out: TodoNotification[] = [];
@@ -145,13 +130,7 @@ export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
       if (item.preview && item.preview.phase !== 'ready') {
         continue;
       }
-      if (!reviewEnabled(item, queue)) {
-        add('done', doneLine(item));
-        continue;
-      }
-      // `queued`/`running` mean the news is not final yet; a failed review reports its own line.
-      if (item.review?.state === 'agreed') add('review-agreed', reviewAgreedLine(item));
-      else if (item.review?.state === 'blocked') add('review-blocked', reviewBlockedLine(item));
+      add('done', doneLine(item));
       continue;
     }
     if (NOTIFY_FAILED_STATES.includes(item.state)) add('failed', failedLine(item));
@@ -163,7 +142,7 @@ export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
 /** The notification kind of one event, read from its key — never from the todo state. */
 function notifyKindOf(event: TodoNotification): string {
   const prefix = /^([a-z-]+)#/.exec(event.key)?.[1];
-  const kinds: readonly string[] = ['done', 'failed', 'ask', 'review-agreed', 'review-blocked', 'preview-building'];
+  const kinds: readonly string[] = ['done', 'failed', 'ask', 'preview-building'];
   return (prefix && kinds.includes(prefix)) ? prefix : event.item.state;
 }
 
@@ -186,8 +165,8 @@ function capNotifyPrompt(text: string): string {
 }
 
 /**
- * Render the one-line prompt for one batch. `{event}`/`{state}` are the notification kind, so a
- * `done` todo whose review blocked renders `review-blocked`, never `done`. One pass only: values
+ * Render the one-line prompt for one batch. `{event}`/`{state}` are the notification kind, read from
+ * the event key rather than the todo state. One pass only: values
  * inserted are never re-scanned, unknown `{tokens}` stay literal, and per-todo values of a merged
  * message join with `, ` (empty ones dropped). `{ids}` renders `#1,#2`.
  */
@@ -233,7 +212,7 @@ export function buildNotificationText(
   if (home) {
     const seenIds = new Set<number>();
     for (const event of events) {
-      if (!event.key.startsWith('done#') && !event.key.startsWith('review-agreed#')) continue;
+      if (!event.key.startsWith('done#')) continue;
       if (seenIds.has(event.item.id)) continue;
       seenIds.add(event.item.id);
       const bundle = loadEvidenceBundle(home, event.item.id);
@@ -265,10 +244,8 @@ export function notificationSendId(events: TodoNotification[]): string {
     : `${SEND_ID_PREFIX}${joined}`;
 }
 
-/** `22-done-r0` / `22-ask-r0-<hash6>` / `22-review-agreed-a2`; deterministic per event. */
+/** `22-done-r0` / `22-ask-r0-<hash6>`; deterministic per event. */
 function eventSendIdPart(event: TodoNotification): string {
-  const review = /^review-(agreed|blocked)#(\d+)$/.exec(event.key);
-  if (review) return `${event.item.id}-review-${review[1]}-a${review[2]}`;
   const match = /^(done|failed|ask)#(\d+)(?::([0-9a-f]+))?$/.exec(event.key);
   if (!match) return `${event.item.id}-event-${shortHash(event.key, 6)}`;
   const [, kind, round, questionHash] = match;
@@ -532,20 +509,3 @@ export function notifyThreads(
   }
 }
 
-/** Sends whatever the review just made reportable, without waiting for the next 90s pass. */
-export function flushReviewNotifications(
-  home: string,
-  id: number,
-  options: RunOptions,
-  log: (line: string) => void,
-): void {
-  try {
-    const queue = loadTodos(home);
-    const events = pendingNotifications(queue).filter((event) => event.item.id === id);
-    if (events.length === 0) return;
-    const nowIso = new Date((options.now ?? Date.now)()).toISOString();
-    notifyThreads(home, events, options, log, nowIso, resolveNotifyPrompt(queue));
-  } catch (e) {
-    log(`todo #${id}: không gửi được notify review ngay: ${errorText(e)} — lượt sau thử lại`);
-  }
-}

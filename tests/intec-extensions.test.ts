@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import intecStatus from '../extensions/intec-status/index.js';
 import { loadTodos, saveTodos, type TodoQueue, type TodoItem } from '../src/todos.js';
-import { readRun, runPath as runFile, reviewRunPath, writeReviewerRun } from '../src/dashboard/runs.js';
+import { listRuns, readRun, runPath as runFile } from '../src/dashboard/runs.js';
 
 /**
  * Drives the status extension through a fake pi host: the same events pi emits, the same
@@ -164,63 +164,54 @@ describe('intec-status', () => {
   });
 });
 
-describe('worker and reviewer roles', () => {
-  const reviewerCtx = (overrides: Record<string, unknown> = {}) => ({
+describe('worker runs only', () => {
+  const oldReviewerCtx = () => ({
     ...ctx(),
     model: { provider: 'litellm', id: 'reviewer-b' },
-    thinkingLevel: 'high',
     sessionManager: {
       getSessionId: () => 'pi-rev-1',
       getBranch: () => [{ role: 'user', content: '[intec role=reviewer todo=4 attempt=2]' }],
     },
-    ...overrides,
   });
 
-  function claimReviewer(model = 'litellm/reviewer-b'): void {
-    writeReviewerRun(home, {
-      todoId: 4,
-      attempt: 2,
-      configuredModel: model,
-      configuredEffort: 'low',
-      worktreePath: worktree,
-      worktrees: [],
-      nonce: 'deadbeefdeadbeef',
-    });
-  }
-
-  /** Writes the worker record the way intec-status does at session start. */
-  async function workerRecord(model = 'litellm/worker-a'): Promise<void> {
-    seedTodo({ model, effort: 'high' });
+  it('publishes the worker session into runs/<id>.json as the worker', async () => {
+    seedTodo({ model: 'litellm/worker-a', effort: 'high' });
     const status = fakePi();
     intecStatus(status.pi);
     await status.emit('session_start', { reason: 'startup' }, ctx());
-  }
+    await status.emit('tool_execution_start', { toolName: 'read' }, ctx());
 
-  /** A review starts only after the worker ends, so the queue must say `done` by then. */
-  function finishWorker(): void {
+    const record = JSON.parse(fs.readFileSync(runFile(home, 4), 'utf-8')) as { role: string; todoId: number };
+    expect(record.role).toBe('worker');
+    expect(record.todoId).toBe(4);
+    expect(fs.readdirSync(path.dirname(runFile(home, 4))).filter((name) => name.endsWith('.json'))).toEqual(['4.json']);
+  });
+
+  it('writes nothing for a session that carries the old reviewer marker once the worker is done', async () => {
+    seedTodo({ model: 'litellm/worker-a', effort: 'high' });
+    const worker = fakePi();
+    intecStatus(worker.pi);
+    await worker.emit('session_start', { reason: 'startup' }, ctx());
     const queue = loadTodos(home);
     queue.items[0].state = 'done';
     saveTodos(home, queue);
-  }
-
-  it('publishes a reviewer session into the reviewer file, never the worker file', async () => {
-    await workerRecord();
-    finishWorker();
     const before = fs.readFileSync(runFile(home, 4), 'utf-8');
-    claimReviewer();
-    const status = fakePi();
-    intecStatus(status.pi);
-    await status.emit('session_start', { reason: 'startup' }, reviewerCtx());
-    await status.emit('tool_execution_start', { toolName: 'read' }, reviewerCtx());
+    // A claim an older intec wrote before launching its reviewer; nothing reads it any more.
+    const oldClaim = path.join(path.dirname(runFile(home, 4)), '4.review-2.json');
+    fs.writeFileSync(oldClaim, JSON.stringify({ role: 'reviewer', todoId: 4, attempt: 2, workspace: { worktreePath: worktree } }));
+    const claimBefore = fs.readFileSync(oldClaim, 'utf-8');
 
-    const reviewer = JSON.parse(fs.readFileSync(reviewRunPath(home, 4, 2), 'utf-8')) as {
-      role: string; attempt: number; configuredModel: string; workspace: { worktreePath: string };
-    };
-    expect(reviewer.role).toBe('reviewer');
-    expect(reviewer.attempt).toBe(2);
-    expect(reviewer.configuredModel).toBe('litellm/reviewer-b');
-    expect(reviewer.workspace.worktreePath).toBe(worktree);
-    // The worker record was not rewritten by the reviewer's ticks.
+    const reviewer = fakePi();
+    intecStatus(reviewer.pi);
+    await reviewer.emit('session_start', { reason: 'startup' }, oldReviewerCtx());
+    await reviewer.emit('tool_execution_start', { toolName: 'read' }, oldReviewerCtx());
+    await reviewer.emit('agent_end', {}, oldReviewerCtx());
+
     expect(fs.readFileSync(runFile(home, 4), 'utf-8')).toBe(before);
+    expect(fs.readFileSync(oldClaim, 'utf-8')).toBe(claimBefore);
+    // The dashboard lists the worker and neither breaks on nor shows the old reviewer record.
+    const listed = listRuns(home);
+    expect(listed.broken).toEqual([]);
+    expect(listed.runs.map((run) => run.todoId)).toEqual([4]);
   });
 });

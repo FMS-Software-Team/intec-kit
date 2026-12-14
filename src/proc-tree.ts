@@ -6,7 +6,7 @@ import fs from 'node:fs';
  * Orca does not expose a pid for a terminal, but it exports `ORCA_TERMINAL_HANDLE` into every
  * process it starts. That environment variable is inherited by the agent and by the MCP servers
  * the agent spawns, so scanning the environ files under /proc for it names exactly the tree of that terminal
- * and never a reviewer's — two sessions can share one worktree, and only the handle tells them
+ * and never another session's — two sessions can share one worktree, and only the handle tells them
  * apart.
  */
 

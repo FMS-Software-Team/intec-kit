@@ -154,8 +154,8 @@ export function renderSystemdUnit(ctx: ServiceContext): string {
     `ExecStart=${exec}`,
     'Restart=on-failure',
     'RestartSec=5',
-    // systemd's default `control-group` kills every child on stop, including a review child
-    // running in the same cgroup; stopping the dashboard must not end that review.
+    // systemd's default `control-group` kills every child on stop, including a queue or preview
+    // child running in the same cgroup; stopping the dashboard must not end that work.
     'KillMode=process',
     `StandardOutput=append:${ctx.logPath}`,
     `StandardError=append:${ctx.logPath}`,
@@ -257,7 +257,7 @@ export function servicePlan(ctx: ServiceContext, platform: NodeJS.Platform = pro
     limitations: [
       'systemd user manager phải chạy: bật `loginctl enable-linger $USER` nếu muốn service sống sau khi logout.',
       'Restart=on-failure: kill -9 được coi là lỗi nên systemd khởi động lại sau RestartSec=5.',
-      'KillMode=process: stop/restart chỉ dừng chính tiến trình intec web, không giết `intec todo review` đang chạy trong cùng cgroup.',
+      'KillMode=process: stop/restart chỉ dừng chính tiến trình intec web, không giết tiến trình con (preview, verify) đang chạy trong cùng cgroup.',
     ],
   };
 }

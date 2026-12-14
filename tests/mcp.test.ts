@@ -19,12 +19,27 @@ describe('intec mcp', () => {
   it('todo_add chuyển brief qua stdin và ghép cờ', async () => {
     let seen: { args: string[]; stdin?: string } | undefined;
     const run: CliRunner = (args, stdin) => { seen = { args, stdin }; return { status: 0, stdout: 'ok', stderr: '' }; };
-    const r = await callTool(run, 'todo_add', { brief: 'làm X', projects: ['a', 'b'], after: [1, 2], review: true });
+    const r = await callTool(run, 'todo_add', { brief: 'làm X', projects: ['a', 'b'], after: [1, 2], verify: true });
     expect(r.isError).toBe(false);
     expect(seen).toEqual({
-      args: ['todo', 'add', '--brief-file', '-', '--project', 'a,b', '--after', '1,2', '--review'],
+      args: ['todo', 'add', '--brief-file', '-', '--project', 'a,b', '--after', '1,2', '--verify'],
       stdin: 'làm X',
     });
+  });
+  it('todo_add has no review parameter and refuses a caller that still sends one', async () => {
+    const tool = TOOLS.find((t) => t.name === 'todo_add');
+    const properties = (tool?.inputSchema as { properties: Record<string, unknown> } | undefined)?.properties ?? {};
+    expect(tool).toBeDefined();
+    expect(properties).toHaveProperty('brief');
+    expect(properties).not.toHaveProperty('review');
+    let called = false;
+    const run: CliRunner = () => { called = true; return { status: 0, stdout: 'ok', stderr: '' }; };
+    for (const review of [true, false]) {
+      const r = await callTool(run, 'todo_add', { brief: 'làm X', projects: ['a'], review });
+      expect(r.isError).toBe(true);
+      expect(JSON.stringify(r.content)).toContain('review');
+    }
+    expect(called).toBe(false);
   });
   it('todo_close maps to the CLI flags and names the worktree removal', async () => {
     let seen: { args: string[]; stdin?: string } | undefined;

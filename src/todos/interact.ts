@@ -138,15 +138,6 @@ function recordSend(item: TodoItem, text: string, via: 'terminal' | 'launch' | '
 }
 
 /**
- * Records that a follow-up answers a blocked review, so the next pass may open a new attempt. The
- * attempt, mail and log stay: they are the history the next reviewer resumes from.
- */
-function reopenBlockedReview(item: TodoItem): void {
-  if (item.review?.state !== 'blocked') return;
-  item.review.reopen = true;
-}
-
-/**
  * Waits until the terminal this resume opened is running the todo's agent. The budget is counted in
  * polls, not wall clock time, so an injected clock and an injected sleep still end the wait.
  */
@@ -298,7 +289,6 @@ export function deliverSend(
   if (own.length === 1) {
     typeInto(item, own[0], text, ctx.cmd, ctx.run, 'the request');
     recordSend(item, text, 'terminal', ctx.now);
-    reopenBlockedReview(item);
     // The old conclusion is not this turn's answer: a stale `done`/report would read as finished
     // on the very next status tick, before the worker has done anything at all.
     resetWorkerRun(home, item.id, ctx.now);
@@ -308,7 +298,7 @@ export function deliverSend(
     return { via: 'terminal', terminal: own[0], agentHandle: own[0] };
   }
 
-  warnLegacyModelFields(home, item, ctx.log, 'runner');
+  warnLegacyModelFields(home, item, ctx.log);
   const effective = resolveRunner(ctx.registry, item, queue);
   const model = effective.model;
 
@@ -322,8 +312,7 @@ export function deliverSend(
       item.model = model;
       item.effort = effective.effort;
       recordSend(item, text, 'resume', ctx.now);
-      reopenBlockedReview(item);
-      // The old conclusion is not this turn's answer; the recorded session stays untouched.
+        // The old conclusion is not this turn's answer; the recorded session stays untouched.
       resetWorkerRun(home, item.id, ctx.now);
       delete item.stoppedAt;
       item.pendingSend = undefined;
@@ -348,7 +337,6 @@ export function deliverSend(
   item.orcaSessionId = launched.orcaSessionId;
   item.operationId = launched.operationId;
   recordSend(item, text, 'launch', ctx.now);
-  reopenBlockedReview(item);
   // A fresh session starts its own record; the concluded one must not be shown against it.
   clearRun(home, item.id);
   item.pendingSend = undefined;

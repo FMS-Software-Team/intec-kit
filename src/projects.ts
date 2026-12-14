@@ -10,14 +10,14 @@ import {
 import { parseCapacity, parseVerifyConfig, type Capacity, type VerifyConfig } from './verify.js';
 
 /**
- * How one project runs an agent: `runner:` for the worker, `review:` for the reviewer that
- * checks the worker's result. Every field is optional, so a project only names what it pins.
+ * How one project runs its worker agent (`runner:`). Every field is optional, so a project only
+ * names what it pins.
  */
 export interface AgentModelConfig {
   agent?: string;
   model?: string;
   effort?: string;
-  /** Worker only: stop the agent once its work and review have concluded. Absent means off. */
+  /** Stop the agent once its work has concluded. Absent means off. */
   stopAfterDone?: boolean;
   /** Seconds a finished agent is left alone before it is stopped; defaults to 120. */
   idleGraceSec?: number;
@@ -49,8 +49,6 @@ export interface ProjectEntry {
   role: string;
   /** Worker agent/model/effort for this project; absent falls back to `todos.yaml defaults`. */
   runner?: AgentModelConfig;
-  /** Reviewer agent/model/effort; absent falls back to `defaults.review`, then to the runner. */
-  review?: AgentModelConfig;
   /** How this project proves a change works; absent means the verify step is skipped entirely. */
   verify?: VerifyConfig;
   /** Docker self-hosted preview & AI verification configuration. */
@@ -147,9 +145,8 @@ export function loadRegistry(home: string): ProjectRegistry | null {
     if (e.runner !== undefined && e.runner !== null) {
       entry.runner = parseAgentModelConfig(e.runner, `${where}.runner`);
     }
-    if (e.review !== undefined && e.review !== null) {
-      entry.review = parseAgentModelConfig(e.review, `${where}.review`);
-    }
+    // `review:` belonged to the two-session review intec no longer runs; it is ignored here and
+    // dropped by the next `saveRegistry`.
     if (e.verify !== undefined && e.verify !== null) {
       entry.verify = parseVerifyConfig(e.verify, `${where}.verify`, e.name);
     }
@@ -163,8 +160,9 @@ export function loadRegistry(home: string): ProjectRegistry | null {
 
 /**
  * Writes the registry back without losing anything the reader does not own: `capacity:` and every
- * session's `runner:`/`review:`/`verify:` blocks (plus any other key a person added) survive
- * `project add`/`remove`. Only the keys `name`, `cwd` and `role` are rewritten.
+ * session's `runner:`/`verify:` blocks (plus any other key a person added) survive
+ * `project add`/`remove`. Only the keys `name`, `cwd` and `role` are rewritten, and the retired
+ * `review:` block is removed.
  */
 export function saveRegistry(home: string, reg: ProjectRegistry): string {
   const file = registryPath(home);
@@ -193,6 +191,7 @@ export function saveRegistry(home: string, reg: ProjectRegistry): string {
     if (node) {
       node.set('cwd', entry.cwd);
       node.set('role', entry.role);
+      node.delete('review');
       if (entry.preview && !node.has('preview')) {
         node.set('preview', doc.createNode(entry.preview));
       }

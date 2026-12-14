@@ -59,10 +59,30 @@ function makeItem(overrides: Partial<TodoItemWithPreview> = {}): TodoItemWithPre
 }
 
 describe('preview-lifecycle (AC-23, AC-24, AC-25, GAP-10)', () => {
-  it('AC-23: projects all 13 PreviewStates cleanly and handles legacy phases & review blocked', () => {
+  it('AC-23: projects all 13 PreviewStates cleanly and handles legacy phases & an old blocked review', () => {
     const queue: Pick<TodoQueueWithPreview, 'defaults'> = {
-      defaults: { agent: 'pi', model: null, effort: null, review: { enabled: true } },
+      defaults: { agent: 'pi', model: null, effort: null },
     };
+    // A queue written while intec still reviewed: the blocked review becomes a blocked todo on load.
+    const file = path.join(home, '.config', 'intec', 'todos.yaml');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, YAML.stringify({
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', review: { enabled: true } },
+      items: [{
+        id: 9, projects: ['be'], agent: 'pi', name: 'old-review', brief: 'b', after: [], state: 'done',
+        createdAt: '2026-12-01T00:00:00.000Z', worktreePath: '/w/9', orcaSessionId: null, operationId: null,
+        branch: 'old-review', error: null,
+        preview: { ...blankPreviewData(), phase: 'reviewing' },
+        review: { state: 'blocked', round: 2, attempt: 1, messages: [], error: 'thiếu test' },
+      }],
+    }));
+    const migrated = loadTodosTolerant(home).items[0];
+    expect(migrated.state).toBe('blocked');
+    expect(migrated.error).toContain('thiếu test');
+    expect(migrated.error).toContain('intec todo unblock 9');
+    expect(migrated).not.toHaveProperty('review');
 
     const cases: { name: string; item: TodoItemWithPreview; expected: PreviewState }[] = [
       { name: 'ready -> queued', item: makeItem({ state: 'ready' }), expected: 'queued' },
@@ -77,22 +97,14 @@ describe('preview-lifecycle (AC-23, AC-24, AC-25, GAP-10)', () => {
       { name: 'work-done starting -> starting', item: makeItem({ state: 'work-done', preview: { ...blankPreviewData(), phase: 'starting' } }), expected: 'starting' },
       { name: 'work-done testing -> testing', item: makeItem({ state: 'work-done', preview: { ...blankPreviewData(), phase: 'testing' } }), expected: 'testing' },
       { name: 'non-preview work-done -> testing', item: makeItem({ state: 'work-done', preview: undefined }), expected: 'testing' },
-      { name: 'done review-enabled -> reviewing', item: makeItem({ state: 'done', preview: { ...blankPreviewData(), phase: 'testing' } }), expected: 'reviewing' },
+      { name: 'done phase testing -> ready (no review gate)', item: makeItem({ state: 'done', preview: { ...blankPreviewData(), phase: 'testing' } }), expected: 'ready' },
       { name: 'done phase reviewing -> reviewing', item: makeItem({ state: 'done', preview: { ...blankPreviewData(), phase: 'reviewing' } }), expected: 'reviewing' },
       { name: 'done phase pr_open -> pr_open', item: makeItem({ state: 'done', preview: { ...blankPreviewData(), phase: 'pr_open' } }), expected: 'pr_open' },
       { name: 'done phase ready -> ready', item: makeItem({ state: 'done', preview: { ...blankPreviewData(), phase: 'ready' } }), expected: 'ready' },
       { name: 'done non-preview -> ready', item: makeItem({ state: 'done', preview: undefined }), expected: 'ready' },
       { name: 'blocked -> blocked', item: makeItem({ state: 'blocked' }), expected: 'blocked' },
       { name: 'failed -> blocked', item: makeItem({ state: 'failed' }), expected: 'blocked' },
-      {
-        name: 'done review.state=blocked -> blocked',
-        item: makeItem({
-          state: 'done',
-          preview: { ...blankPreviewData(), phase: 'reviewing' },
-          review: { state: 'blocked', round: 2, attempt: 1, messages: [] },
-        }),
-        expected: 'blocked',
-      },
+      { name: 'old blocked review, migrated on load -> blocked', item: migrated, expected: 'blocked' },
       { name: 'done phase merged -> merged', item: makeItem({ state: 'done', preview: { ...blankPreviewData(), phase: 'merged' } }), expected: 'merged' },
       { name: 'approved -> merged', item: makeItem({ state: 'approved' }), expected: 'merged' },
       { name: 'cancelled -> cancelled', item: makeItem({ state: 'cancelled' }), expected: 'cancelled' },
@@ -160,7 +172,7 @@ describe('preview-lifecycle (AC-23, AC-24, AC-25, GAP-10)', () => {
               phase: 'quantum-testing',
               round: 1,
               maxRounds: 3,
-              counters: { test: 0, review: 0, lint: 0, ci: 0 },
+              counters: { test: 0, lint: 0, ci: 0 },
               blockedReason: 'cosmic-ray',
             },
           },
@@ -190,7 +202,7 @@ describe('preview-lifecycle (AC-23, AC-24, AC-25, GAP-10)', () => {
         ...blankPreviewData(),
         phase: 'testing',
         round: 2,
-        counters: { test: 3, review: 1, lint: 2, ci: 0 },
+        counters: { test: 3, lint: 2, ci: 0 },
         blockedReason: 'test-fail',
         blockedMessage: 'exhausted rounds',
       },
@@ -207,7 +219,7 @@ describe('preview-lifecycle (AC-23, AC-24, AC-25, GAP-10)', () => {
     expect(projectPreviewState(blockedItem)).toBe('queued');
     expect(blockedItem.preview?.blockedReason).toBeUndefined();
     expect(blockedItem.preview?.blockedMessage).toBeUndefined();
-    expect(blockedItem.preview?.counters).toEqual({ test: 0, review: 0, lint: 0, ci: 0 });
+    expect(blockedItem.preview?.counters).toEqual({ test: 0, lint: 0, ci: 0 });
 
     // Every non-merged state can transition to cancelled; merged cannot
     const activeStates: PreviewState[] = [
@@ -318,36 +330,31 @@ describe('preview-lifecycle (AC-23, AC-24, AC-25, GAP-10)', () => {
   });
 
   it('GAP-10: enforces independent counter caps and exact reset rules', () => {
-    expect(PREVIEW_COUNTER_CAPS).toEqual({ test: 3, review: 4, lint: 5, ci: 4 });
+    expect(PREVIEW_COUNTER_CAPS).toEqual({ test: 3, lint: 5, ci: 4 });
 
-    const dirtyCounters = { test: 2, review: 3, lint: 4, ci: 3 };
+    const dirtyCounters = { test: 2, lint: 4, ci: 3 };
 
     // Lint pass resets ONLY lint
     expect(resetCountersOnTransition(dirtyCounters, 'linting', 'building')).toEqual({
-      test: 2, review: 3, lint: 0, ci: 3,
+      test: 2, lint: 0, ci: 3,
     });
 
-    // Review pass / agreed resets ONLY review
-    expect(resetCountersOnTransition(dirtyCounters, 'reviewing', 'pr_open')).toEqual({
-      test: 2, review: 0, lint: 4, ci: 3,
-    });
-    expect(resetCountersOnTransition(dirtyCounters, 'fixing', 'reviewing', { reviewAgreed: true })).toEqual({
-      test: 2, review: 0, lint: 4, ci: 3,
-    });
+    // Opening the PR resets nothing: no review budget sits between tests and the PR any more
+    expect(resetCountersOnTransition(dirtyCounters, 'reviewing', 'pr_open')).toEqual(dirtyCounters);
 
     // CI pass resets ONLY ci
     expect(resetCountersOnTransition(dirtyCounters, 'pr_open', 'ready')).toEqual({
-      test: 2, review: 3, lint: 4, ci: 0,
+      test: 2, lint: 4, ci: 0,
     });
 
     // Test counter does NOT reset on fixing/building/testing/reviewing/pr_open; resets ONLY on manual retry
     expect(resetCountersOnTransition(dirtyCounters, 'testing', 'fixing')).toEqual(dirtyCounters);
     expect(resetCountersOnTransition(dirtyCounters, 'fixing', 'building')).toEqual(dirtyCounters);
     expect(resetCountersOnTransition(dirtyCounters, 'blocked', 'queued')).toEqual({
-      test: 0, review: 0, lint: 0, ci: 0,
+      test: 0, lint: 0, ci: 0,
     });
     expect(resetCountersOnTransition(dirtyCounters, 'testing', 'fixing', { manualRetry: true })).toEqual({
-      test: 0, review: 0, lint: 0, ci: 0,
+      test: 0, lint: 0, ci: 0,
     });
   });
 });

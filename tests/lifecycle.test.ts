@@ -4,7 +4,20 @@ import os from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
 import { registryPath, type OrcaRun } from '../src/projects.js';
-import { piSessionDirName, piSessionFirstUserText, piSessionHasText } from '../src/pi-session.js';
+import { piSessionDirName, piSessionFirstUserText } from '../src/pi-session.js';
+
+/** Whether a pi session file carries `needle` in one of its user entries (what intec typed). */
+function sessionHasUserText(file: string, needle: string): boolean {
+  return fs.readFileSync(file, 'utf-8').split('\n').some((line) => {
+    try {
+      const entry = JSON.parse(line) as { type?: string; message?: { role?: string; content?: unknown } };
+      if (entry.type !== 'message' || entry.message?.role !== 'user') return false;
+      return JSON.stringify(entry.message.content ?? '').includes(needle);
+    } catch {
+      return false;
+    }
+  });
+}
 import { acquireFileLock } from '../src/flock.js';
 import {
   buildStartPrompt, loadTodos, replyTodo, saveTodos, sessionMarkerOf, sendTodo, todoLockPath, runQueue,
@@ -14,7 +27,7 @@ import type { ProcDeps } from '../src/proc-tree.js';
 
 /**
  * The lifecycle half of the queue: record which session a worker runs in, stop it once the work
- * and the review are over, and bring that same session back when more work arrives.
+ * is over, and bring that same session back when more work arrives.
  */
 
 let home: string;
@@ -41,19 +54,16 @@ afterEach(() => {
 function registry(options: {
   stopAfterDone?: boolean;
   idleGraceSec?: number;
-  reviewEnabled?: boolean;
   memoryBudgetGb?: number;
-  reviewAgent?: string;
 } = {}): void {
   const runner: Record<string, unknown> = { agent: 'pi', model: 'litellm/default', effort: 'high' };
   if (options.stopAfterDone !== undefined) runner.stopAfterDone = options.stopAfterDone;
   if (options.idleGraceSec !== undefined) runner.idleGraceSec = options.idleGraceSec;
   const capacity = options.memoryBudgetGb === undefined ? {} : { capacity: { agent_memory_budget_gb: options.memoryBudgetGb } };
-  const review = options.reviewEnabled ? { review: { agent: 'pi', model: 'litellm/review', effort: 'medium' } } : {};
   fs.writeFileSync(registryPath(home), YAML.stringify({
     version: 1,
     ...capacity,
-    sessions: [{ name: 'be', cwd: repoDir, role: 'dev', runner, ...review }],
+    sessions: [{ name: 'be', cwd: repoDir, role: 'dev', runner }],
   }));
 }
 
@@ -268,7 +278,7 @@ describe('worker session recording', () => {
   it('records the session whose first prompt carries the todo nonce, never the newest file', () => {
     registry({ stopAfterDone: true });
     const worker = sessionFile('worker.jsonl', `${sessionMarkerOf(item(1))}\n\nBrief`, 1_000);
-    sessionFile('reviewer.jsonl', '[intec role=reviewer todo=1 attempt=1]\n\nReview', 3_000);
+    sessionFile('subagent.jsonl', 'Review the diff of todo 1', 3_000);
     sessionFile('fixer.jsonl', 'fix the tests', 5_000);
     seed([item(1, { state: 'running', orcaSessionId: 's-1' })]);
     const proc = fakeProc();
@@ -281,8 +291,8 @@ describe('worker session recording', () => {
     expect(stored.session?.agent).toBe('pi');
     expect(stored.session?.worktree).toBe(WT());
     expect(fs.readFileSync(path.join(home, '.config', 'intec', 'todos.yaml'), 'utf-8')).toContain('sessionFile');
-    // A reviewer session is the newest file, so recording it would have been the easy mistake.
-    expect(piSessionHasText(worker, sessionMarkerOf(item(1)))).toBe(true);
+    // Another session is the newest file, so recording it would have been the easy mistake.
+    expect(sessionHasUserText(worker, sessionMarkerOf(item(1)))).toBe(true);
     expect(piSessionFirstUserText(worker)).toContain(sessionMarkerOf(item(1)));
   });
 
@@ -397,35 +407,6 @@ describe('stopping a finished worker', () => {
     expect(journal()).toContain('agent vẫn đang làm việc');
   });
 
-  it('keeps the agent while the review is queued or running, and says why', () => {
-    registry({ stopAfterDone: true, idleGraceSec: 0, reviewEnabled: true });
-    const startedAt = '2026-12-02T00:00:00.000Z';
-    for (const state of ['queued', 'running'] as const) {
-      logs = [];
-      seed(
-        [item(1, {
-          review: {
-            state,
-            round: 1,
-            attempt: 1,
-            messages: [],
-            reviewerTerminals: ['term_review'],
-            startedAt,
-            lastSeenAt: startedAt,
-          },
-        })],
-        { agent: 'pi', model: 'litellm/default', effort: 'high', review: { enabled: true } },
-      );
-      const proc = fakeProc();
-      const { orca } = setupWorker(proc);
-      // The reviewer is alive in the same worktree, which is what keeps a claim un-concluded.
-      orca.state.terminals.push({ handle: 'term_review', agentIdentity: 'pi', connected: true, writable: true });
-      pass(orca, proc);
-      expect(orca.state.closes).toEqual([]);
-      expect(journal()).toContain(`review đang ${state}`);
-    }
-  });
-
   it('keeps the agent while the agent waits for a person', () => {
     registry({ stopAfterDone: true, idleGraceSec: 0 });
     seed([item(1, { needsInput: true, question: 'Postgres hay SQLite?' })]);
@@ -468,7 +449,7 @@ describe('stopping a finished worker', () => {
 
   it('keeps everything as before when stopAfterDone is absent (snapshot behaviour)', () => {
     registry({});
-    seed([item(1, { review: { state: 'agreed', round: 1, attempt: 1, messages: [] } })]);
+    seed([item(1)]);
     const proc = fakeProc();
     const { handle, orca } = setupWorker(proc);
     void handle;
@@ -558,7 +539,7 @@ describe('resuming the recorded session on send', () => {
     fs.appendFileSync(worker as string, `${JSON.stringify({
       type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'Yêu cầu tiếp theo: sửa validate' }] },
     })}\n`);
-    expect(piSessionHasText(worker as string, 'sửa validate')).toBe(true);
+    expect(sessionHasUserText(worker as string, 'sửa validate')).toBe(true);
     expect(loadTodos(home).items[0].session?.sessionFile).toBe(worker);
   });
 
@@ -715,23 +696,6 @@ describe('memory admission', () => {
     expect(journal()).toContain('chờ RAM cho lần resume');
   });
 
-  it('does not claim a review that would push the memory budget over the ceiling', () => {
-    registry({ stopAfterDone: true, memoryBudgetGb: 1, reviewEnabled: true });
-    seed([
-      item(2, { state: 'running', worktreePath: path.join(home, 'wt', 'run-2') }),
-      item(1, { review: undefined }),
-    ], {
-      agent: 'pi', model: 'litellm/default', effort: 'high', review: { enabled: true },
-    }, 3);
-    fs.mkdirSync(path.join(home, 'wt', 'run-2'), { recursive: true });
-    const proc = fakeProc();
-    const orca = fakeOrca(proc, { agents: [{ worktreeId: `repo-be::${path.join(home, 'wt', 'run-2')}`, state: 'working' }] });
-
-    pass(orca, proc);
-
-    expect(journal()).toContain('review chờ bộ nhớ');
-    expect(loadTodos(home).items.find((entry) => entry.id === 1)!.review).toBeUndefined();
-  });
 });
 
 describe('output format', () => {
