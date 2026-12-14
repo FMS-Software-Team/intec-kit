@@ -820,6 +820,21 @@ describe('http surface', () => {
     expect(missing.status).toBe(404);
   });
 
+  it('tells the web which skill a worker gets when nothing more specific is set', async () => {
+    seedProjects();
+    fs.mkdirSync(path.join(home, 'repos', 'alpha'), { recursive: true });
+    const handle = await start({ skillRun: fakeSkillRun().run });
+    type Defaults = { defaultSkill: string; builtinSkill: string };
+    // No queue yet: the built-in default.
+    expect(await (await get(handle, '/api/skills')).json()).toMatchObject({ defaultSkill: 'ak-vibe --beta', builtinSkill: 'ak-vibe --beta' });
+    seedQueue();
+    expect(await (await get(handle, '/api/skills')).json()).toMatchObject({ defaultSkill: 'ak-vibe --beta' });
+    const queue = loadTodos(home);
+    saveTodos(home, { ...queue, defaults: { ...queue.defaults, skill: 'ak-cook --fast' } });
+    const body = await (await get(handle, '/api/skills?project=alpha')).json() as Defaults;
+    expect(body).toMatchObject({ defaultSkill: 'ak-cook --fast', builtinSkill: 'ak-vibe --beta' });
+  });
+
   it('refuses a settings save that still names the removed review block', async () => {
     seedProjects();
     seedQueue();

@@ -280,6 +280,8 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     hint: entry.description,
   }));
   const skillProjects = snapshot.projects.filter((p) => Boolean(p.runner?.skill));
+  // The built-in default is the server's; a blank field here falls back to it.
+  const builtinSkill = skillCatalogue?.builtinSkill ?? null;
 
   const pinnedProjects = snapshot.projects.filter((p) => Boolean(p.runner?.model));
   const singleAllowedRunner = snapshot.settings.allowedRunners.length <= 1;
@@ -416,7 +418,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                   ariaDescribedBy="skill-help"
                   placeholder={loadingSkills ? 'Đang đọc danh sách skill…' : 'Chọn skill (tuỳ chọn)'}
                   emptyLabel="Không có skill nào khớp"
-                  clearLabel="Không đặt (dùng ak-vibe --beta)"
+                  clearLabel={`Không đặt (dùng ${builtinSkill ?? 'skill mặc định'})`}
                 />
               </div>
               <Input
@@ -431,9 +433,9 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
             </div>
             {skillCatalogue?.error ? <p className="mt-1.5 text-xs text-attention">{skillCatalogue.error}</p> : null}
             <p id="skill-help" className="mt-1.5 text-xs text-ink-faint">
-              Worker mở đầu bằng <code className="font-mono">/skill:{skill || 'ak-vibe --beta'}</code>. Thứ tự ưu tiên:{' '}
+              Worker mở đầu bằng <code className="font-mono">/skill:{skill || builtinSkill || '<skill mặc định>'}</code>. Thứ tự ưu tiên:{' '}
               <code className="font-mono">--skill</code> của todo → <code className="font-mono">runner.skill</code> của dự án → giá trị ở đây →{' '}
-              <code className="font-mono">ak-vibe --beta</code>. Đối số dạng <code className="font-mono">--cờ</code> hoặc{' '}
+              <code className="font-mono">{builtinSkill ?? 'skill mặc định'}</code>. Đối số dạng <code className="font-mono">--cờ</code> hoặc{' '}
               <code className="font-mono">--cờ=giá-trị</code>. Danh sách đọc từ pi (<code className="font-mono">get_commands</code>) trong dự án đầu tiên.
               Skill riêng của từng dự án sửa ở trang Dự án → Cấu hình runner.
             </p>

@@ -291,6 +291,28 @@ Preserves all existing agent RAM fields (`schemaVersion`, `generatedAt`, `host`,
 
 ---
 
+### `GET /api/skills`
+
+The skills pi would load for a worker, read with `pi --mode rpc` (`get_commands`) in a project directory and cached per directory ([src/dashboard/skills.ts](../src/dashboard/skills.ts)):
+
+- Query params: optional `project=<alias>` (defaults to the first registry entry; an unknown alias returns `404`), optional `refresh=1` to bypass the cache.
+- `error` is non-null when pi could not be asked; `skills` is then empty or the last cached list.
+- `defaultSkill` is what a worker runs when neither the todo (`--skill`) nor the project (`runner.skill`) names a skill: `defaults.skill` from `todos.yaml`, else `builtinSkill` (the built-in default, `DEFAULT_SKILL` in [src/todos/types.ts](../src/todos/types.ts)). The web shows these instead of hard-coding them.
+
+```json
+{
+  "cwd": "/home/me/work/be",
+  "fetchedAt": "2026-12-15T02:00:00.000Z",
+  "error": null,
+  "skills": [{ "name": "ak-cook", "description": "…", "scope": "user", "path": "/home/me/.pi/agent/skills/ak-cook/SKILL.md" }],
+  "cached": true,
+  "defaultSkill": "ak-vibe --beta",
+  "builtinSkill": "ak-vibe --beta"
+}
+```
+
+---
+
 ### `GET /api/todos/:id/preview-log`
 
 Returns the secret-redacted build/lint log tail (max 2 MB) for a todo:

@@ -5,6 +5,7 @@ import { approveTodo, cancelTodo, closeTodo, retryTodo, setQueuePaused, setTodoP
 import type { CapacityMonitor } from "../capacity.js";
 import { loadBasicAuthCredentials } from "../preview-config.js";
 import { loadTodosTolerant } from "../preview-lifecycle.js";
+import { DEFAULT_SKILL } from "../todos/types.js";
 import { PREVIEW_LOG_MAX_BYTES, previewLogPath, readTailLog } from "../preview-redact.js";
 import type { PreviewStatsCollector } from "../preview-stats.js";
 import {
@@ -809,7 +810,15 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
         home: ctx.home, cwd, command: ctx.piCommand, run: ctx.skillRun, agentDir: explicitPiAgentDir(ctx.home),
         refresh: url.searchParams.get("refresh") === "1",
       });
-      sendJson(res, 200, catalogue);
+      // The web shows what a blank skill field falls back to; the server owns both values.
+      let configured: unknown;
+      try {
+        configured = loadTodosTolerant(ctx.home).defaults?.skill;
+      } catch {
+        configured = undefined;
+      }
+      const defaultSkill = typeof configured === "string" && configured.trim() ? configured.trim() : DEFAULT_SKILL;
+      sendJson(res, 200, { ...catalogue, defaultSkill, builtinSkill: DEFAULT_SKILL });
       return;
     }
 

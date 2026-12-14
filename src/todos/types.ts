@@ -161,6 +161,11 @@ export interface TodoItem {
 export interface LegacyReviewer {
   pid?: number;
   terminals: string[];
+  /**
+   * When intec first recorded the reviewer (ISO time). The reviewer started before it, so a
+   * process holding `pid` that started later got the pid from the OS after the reviewer ended.
+   */
+  since?: string;
 }
 
 /** How many failed sends one event may cost before the queue stops retrying it. */

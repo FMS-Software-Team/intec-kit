@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
-import { migrateLegacyReview, parseLegacyReviewer } from './todos/legacy-review.js';
+import { parseDefaults, parseItemTolerant, parsePaused, parseTimer } from './todos/store.js';
 import {
-  DEFAULT_DEFAULTS, DEFAULT_MAX_PARALLEL, type TodoItem, type TodoQueue, type TodoState,
+  DEFAULT_DEFAULTS, DEFAULT_MAX_PARALLEL, type TodoItem, type TodoQueue, type TodoTimer,
 } from './todos/types.js';
 
 export const PREVIEW_STATES = [
@@ -351,7 +351,11 @@ export function serializePreviewData(preview: PreviewData): Record<string, unkno
   };
 }
 
-/** Tolerant reader for todos.yaml used by Dashboard/Preview/CLI show without dropping unknown states (AC-23b). */
+/**
+ * Tolerant reader for todos.yaml used by Dashboard/Preview/CLI show: it never drops a todo for an
+ * unknown state or one bad field (AC-23b), yet reads every field the store reads, because callers
+ * save the queue they got from here.
+ */
 export function loadTodosTolerant(
   home: string,
   opts: { onWarn?: (msg: string) => void } = {},
@@ -371,69 +375,36 @@ export function loadTodosTolerant(
     : DEFAULT_MAX_PARALLEL;
   const rawItems = Array.isArray(raw.items) ? raw.items : [];
   const items: TodoItemWithPreview[] = [];
-
   for (let i = 0; i < rawItems.length; i++) {
-    const o = asObj(rawItems[i]);
-    if (!o || typeof o.id !== 'number' || !Number.isInteger(o.id) || o.id <= 0) {
-      opts.onWarn?.(`${file}: items[${i}] missing valid numeric id`);
-      continue;
-    }
-    const rawState = typeof o.state === 'string' ? o.state : 'ready';
-    const knownStates: readonly string[] = [
-      'ready', 'dispatching', 'running', 'done', 'approved', 'failed', 'blocked', 'cancelled', 'work-done', 'verify-queued',
-    ];
-    if (!knownStates.includes(rawState)) {
-      opts.onWarn?.(`${file}: items[${i}] (#${o.id}) has unknown state "${rawState}"`);
-    }
-    const preview = parsePreviewData(o.preview, `${file}: items[${i}].preview`, opts.onWarn);
-    const priority = typeof o.priority === 'number' && Number.isFinite(o.priority) ? o.priority : undefined;
-    const item: TodoItemWithPreview = {
-      id: o.id,
-      projects: Array.isArray(o.projects) ? o.projects.filter((p): p is string => typeof p === 'string') : [],
-      agent: typeof o.agent === 'string' && o.agent ? o.agent : 'pi',
-      model: typeof o.model === 'string' ? o.model : null,
-      effort: typeof o.effort === 'string' ? o.effort : null,
-      name: typeof o.name === 'string' && o.name ? o.name : `todo-${o.id}`,
-      brief: typeof o.brief === 'string' ? o.brief : '',
-      after: Array.isArray(o.after) ? o.after.filter((n): n is number => typeof n === 'number') : [],
-      state: rawState as TodoState,
-      createdAt: typeof o.createdAt === 'string' ? o.createdAt : new Date(0).toISOString(),
-      worktreePath: typeof o.worktreePath === 'string' ? o.worktreePath : null,
-      ...(Array.isArray(o.worktrees) ? { worktrees: o.worktrees.filter((w): w is string => typeof w === 'string') } : {}),
-      orcaSessionId: typeof o.orcaSessionId === 'string' ? o.orcaSessionId : null,
-      operationId: typeof o.operationId === 'string' ? o.operationId : null,
-      branch: typeof o.branch === 'string' ? o.branch : null,
-      error: typeof o.error === 'string' ? o.error : null,
-      ...(o.needsInput === true ? { needsInput: true, question: typeof o.question === 'string' ? o.question : null } : {}),
-      ...(o.verify && typeof o.verify === 'object' ? { verify: o.verify as TodoItem['verify'] } : {}),
-      ...(typeof o.verifySlot === 'number' ? { verifySlot: o.verifySlot } : {}),
-      ...(typeof o.verifyOut === 'string' ? { verifyOut: o.verifyOut } : {}),
-      ...(priority !== undefined ? { priority } : {}),
-      ...(preview ? { preview } : {}),
-      ...(typeof o.warning === 'string' && o.warning ? { warning: o.warning } : {}),
-    };
-    const legacyReviewer = parseLegacyReviewer(o.legacyReviewer);
-    if (legacyReviewer) item.legacyReviewer = legacyReviewer;
-    migrateLegacyReview(o, item);
-    items.push(item);
+    const item = parseItemTolerant(rawItems[i], `${file}: items[${i}]`, opts.onWarn);
+    if (item) items.push(item);
   }
   items.sort((a, b) => a.id - b.id);
-  const defaults = asObj(raw.defaults) ? (raw.defaults as unknown as TodoQueue['defaults']) : { ...DEFAULT_DEFAULTS };
-  const pausedObj = asObj(raw.paused);
-  const paused: QueuePausedState | undefined = pausedObj
-    ? {
-      ...(pausedObj.global === true ? { global: true } : {}),
-      ...(Array.isArray(pausedObj.projects)
-        ? { projects: pausedObj.projects.filter((p): p is string => typeof p === 'string') }
-        : {}),
+  // A block the strict parser refuses is kept as written, so a save never discards the person's settings.
+  let defaults: TodoQueue['defaults'];
+  try {
+    defaults = parseDefaults(raw.defaults, `${file}: defaults`);
+  } catch (e) {
+    opts.onWarn?.(`${e instanceof Error ? e.message : String(e)}; kept as written`);
+    defaults = raw.defaults as TodoQueue['defaults'];
+  }
+  let timer: TodoTimer | undefined;
+  if (raw.timer !== undefined && raw.timer !== null) {
+    try {
+      timer = parseTimer(raw.timer, `${file}: timer`);
+    } catch (e) {
+      opts.onWarn?.(`${e instanceof Error ? e.message : String(e)}; kept as written`);
+      timer = raw.timer as TodoTimer;
     }
-    : undefined;
+  }
+  const paused = parsePaused(raw.paused);
   return {
     version: 1,
     maxParallel,
     defaults,
     items,
-    ...(paused && (paused.global || paused.projects?.length) ? { paused } : {}),
+    ...(timer && Object.keys(timer).length ? { timer } : {}),
+    ...(paused ? { paused } : {}),
   };
 }
 

@@ -18,7 +18,7 @@ Chốt yêu cầu với người dùng tới khi rõ ràng, rồi bàn giao tr�
 | `<yêu cầu \| URL>` | bắt buộc | Ý tưởng, mô tả lỗi, ticket Jira/GitLab hoặc URL |
 | `--project` | suy từ yêu cầu | Alias dự án trong registry, nhiều alias cách bằng dấu phẩy; alias đầu là repo chính |
 | `--agent` | `defaults.agent` trong `~/.config/intec/todos.yaml` (chỉ `pi`) | Runner; không truyền thì lấy mặc định đã đặt ở `intec web` → Cài đặt |
-| `--model` / `--effort` | — | **Không còn dùng được ở `intec todo add`** (lệnh từ chối và exit ≠ 0). Model/effort của worker khai trong `runner:` của dự án ở `~/.config/intec/projects.yaml`, hoặc `defaults` cấp máy; reviewer khai trong `review:` |
+| `--model` / `--effort` | — | **Không còn dùng được ở `intec todo add`** (lệnh từ chối và exit ≠ 0). Model/effort của worker khai trong `runner:` của dự án ở `~/.config/intec/projects.yaml`, hoặc `defaults` cấp máy. intec không còn review hai phiên: worker tự review bằng skill rồi mở PR |
 | `--name` | slug kebab-case suy từ yêu cầu | Tên worktree và nhánh |
 | `--now` | tắt | Giao ngay mục vừa thêm, bỏ qua giới hạn slot (`intec todo add --now`) |
 

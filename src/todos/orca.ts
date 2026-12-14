@@ -311,7 +311,8 @@ export function sessionMarkerOf(item: Pick<TodoItem, 'id' | 'createdAt'>): strin
 }
 
 /** The skill catalogue of one project directory, already in memory. */
-export type SkillLookup = (cwd: string) => SkillCatalogue;
+/** The catalogue read for `cwd` before the lock, or null when this pass did not read that directory. */
+export type SkillLookup = (cwd: string) => SkillCatalogue | null;
 
 export interface DispatchContext {
   home: string;

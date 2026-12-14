@@ -43,7 +43,8 @@ export function parseLegacyReviewer(raw: unknown): LegacyReviewer | undefined {
     ? [...new Set(o.terminals.filter((handle): handle is string => typeof handle === 'string' && handle.length > 0))]
     : [];
   if (pid === undefined && terminals.length === 0) return undefined;
-  return { ...(pid === undefined ? {} : { pid }), terminals };
+  const since = typeof o.since === 'string' && Number.isFinite(Date.parse(o.since)) ? o.since : undefined;
+  return { ...(pid === undefined ? {} : { pid }), terminals, ...(pid !== undefined && since ? { since } : {}) };
 }
 
 /**
@@ -126,7 +127,9 @@ export function migrateLegacyReview(raw: Record<string, unknown>, item: TodoItem
   if (typeof review.reviewerTerminal === 'string' && review.reviewerTerminal) terminals.add(review.reviewerTerminal);
   const pid = positivePid(review.pid) ?? item.legacyReviewer?.pid;
   if (pid === undefined && terminals.size === 0) return;
-  item.legacyReviewer = { ...(pid === undefined ? {} : { pid }), terminals: [...terminals] };
+  // The reviewer was already running when this read saw it, so now bounds when it started.
+  const since = item.legacyReviewer?.since ?? new Date().toISOString();
+  item.legacyReviewer = { ...(pid === undefined ? {} : { pid, since }), terminals: [...terminals] };
 }
 
 /** How the cleanup stops an old review child, injectable so a test never signals a real process. */
@@ -136,6 +139,8 @@ export interface LegacyReviewControl {
   /** Whether a pid still exists at all; a pid that is gone needs no proof and no signal. */
   alive?: (pid: number) => boolean;
   kill?: (pid: number) => void;
+  /** When a pid's current process started (epoch ms), or null when that cannot be told. */
+  startedAt?: (pid: number) => number | null;
 }
 
 const NODE_BINARY = /^node(js)?(\d+)?(\.exe)?$/;
@@ -166,6 +171,44 @@ export function oldReviewChildMatches(id: number, pid: number): boolean {
     return false;
   }
 }
+
+/** Linux reports process start times in USER_HZ ticks, which is 100 on every supported architecture. */
+const CLOCK_TICKS_PER_SECOND = 100;
+/** Boot time has one-second resolution, so a start this close to the reference proves nothing. */
+const START_TIME_SLACK_MS = 2_000;
+
+/**
+ * When the process now holding `pid` started (epoch ms): field 22 of `/proc/<pid>/stat` (ticks
+ * since boot, counted after the last `)` because the command name may hold spaces) plus `btime`
+ * of `/proc/stat`. Null without `/proc` or for a pid that is gone.
+ */
+export function processStartedAt(
+  pid: number,
+  read: (file: string) => string = (file) => fs.readFileSync(file, 'utf-8'),
+): number | null {
+  try {
+    const stat = read(`/proc/${pid}/stat`);
+    const fields = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/);
+    const ticks = Number(fields[19]);
+    const boot = /^btime\s+(\d+)\s*$/m.exec(read('/proc/stat'));
+    if (!Number.isFinite(ticks) || !boot) return null;
+    return Number(boot[1]) * 1000 + (ticks * 1000) / CLOCK_TICKS_PER_SECOND;
+  } catch {
+    return null;
+  }
+}
+
+/** When a lock file was written: its child had already started then. */
+function writtenAt(file: string): number | undefined {
+  try {
+    return fs.statSync(file).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Undecidable pids already reported by this process, so a pass every 90 s does not repeat them. */
+const reportedUnproven = new Set<string>();
 
 function pidAlive(pid: number): boolean {
   try {
@@ -211,14 +254,21 @@ export function stopLegacyReviewers(
   const matches = control.matches ?? oldReviewChildMatches;
   const alive = control.alive ?? pidAlive;
   const kill = control.kill ?? ((pid: number) => process.kill(pid, 'SIGTERM'));
-  const targets = new Map<number, { pids: Set<number>; lock: string | null; item?: TodoItem }>();
+  const startedAt = control.startedAt ?? ((pid: number) => processStartedAt(pid));
+  // Per pid, the earliest moment the reviewer is known to have been running already.
+  const targets = new Map<number, { pids: Map<number, number | undefined>; lock: string | null; item?: TodoItem }>();
   const target = (id: number) => {
     let entry = targets.get(id);
     if (!entry) {
-      entry = { pids: new Set(), lock: null };
+      entry = { pids: new Map(), lock: null };
       targets.set(id, entry);
     }
     return entry;
+  };
+  const addPid = (entry: { pids: Map<number, number | undefined> }, pid: number, seen: number | undefined) => {
+    const known = entry.pids.get(pid);
+    const bounds = [known, seen].filter((value): value is number => value !== undefined && Number.isFinite(value));
+    entry.pids.set(pid, bounds.length ? Math.min(...bounds) : undefined);
   };
   let names: string[] = [];
   try {
@@ -232,24 +282,39 @@ export function stopLegacyReviewers(
     const entry = target(Number(match[1]));
     entry.lock = path.join(configDir(home), name);
     const holder = lockHolder(entry.lock);
-    if (holder !== null) entry.pids.add(holder);
+    if (holder !== null) addPid(entry, holder, writtenAt(entry.lock));
   }
   for (const item of queue.items) {
     if (!item.legacyReviewer) continue;
     const entry = target(item.id);
     entry.item = item;
-    if (item.legacyReviewer.pid !== undefined) entry.pids.add(item.legacyReviewer.pid);
+    const { pid, since } = item.legacyReviewer;
+    if (pid === undefined) continue;
+    // Without a recorded time, the lock the reviewer wrote (if still there) bounds its start.
+    addPid(entry, pid, since ? Date.parse(since) : entry.lock ? writtenAt(entry.lock) : undefined);
   }
 
   const cleaned: number[] = [];
   for (const [id, entry] of [...targets].sort(([a], [b]) => a - b)) {
     const unsettled = new Set<number>();
-    for (const pid of entry.pids) {
+    for (const [pid, seen] of entry.pids) {
       if (pid === process.pid || !alive(pid)) continue;
       if (!matches(id, pid)) {
+        const started = startedAt(pid);
+        if (started !== null && seen !== undefined && started > seen + START_TIME_SLACK_MS) {
+          log(`todo #${id}: pid ${pid} đã được cấp lại cho tiến trình khác (khởi động sau review cũ); `
+            + 'review cũ đã kết thúc, dọn bản ghi');
+          continue;
+        }
         unsettled.add(pid);
-        log(`todo #${id}: pid ${pid} còn chạy nhưng không chứng minh được là review cũ (intec todo review ${id}); `
-          + 'giữ lock, không dừng — tự kiểm rồi xoá review-<id>.lock nếu đúng là tiến trình khác');
+        const key = `${home}\0${id}\0${pid}`;
+        if (!reportedUnproven.has(key)) {
+          reportedUnproven.add(key);
+          log(`todo #${id}: pid ${pid} còn chạy nhưng không chứng minh được là review cũ (intec todo review ${id}) `
+            + 'và không biết nó khởi động trước hay sau review đó; giữ lại, không dừng, không báo lại. '
+            + `Kiểm bằng \`ps -o pid,lstart,args -p ${pid}\`: nếu đúng là review cũ thì \`kill ${pid}\`; `
+            + `intec tự dọn ở lượt đầu tiên sau khi pid ${pid} không còn chạy (bản ghi này không chặn todo nào)`);
+        }
         continue;
       }
       try {
@@ -278,8 +343,13 @@ export function stopLegacyReviewers(
     if (entry.item) {
       const own = entry.item.legacyReviewer?.pid;
       const pid = own !== undefined && unsettled.has(own) ? own : undefined;
+      const since = entry.item.legacyReviewer?.since;
       if (pid === undefined && openTerminals.length === 0) delete entry.item.legacyReviewer;
-      else entry.item.legacyReviewer = { ...(pid === undefined ? {} : { pid }), terminals: openTerminals };
+      else {
+        entry.item.legacyReviewer = {
+          ...(pid === undefined ? {} : { pid, ...(since ? { since } : {}) }), terminals: openTerminals,
+        };
+      }
     }
     if (unsettled.size === 0 && openTerminals.length === 0) {
       cleaned.push(id);

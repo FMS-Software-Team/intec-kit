@@ -74,6 +74,7 @@ const SKILL_SOURCE_LABEL: Record<ResolvedSkill['source'], string> = {
  * falls back to {@link FALLBACK_SKILL}. A catalogue that cannot be read never blocks: the worker
  * still starts, with a warning. The catalogue was read (and refreshed when a cached list missed
  * the skill) before the queue lock, by {@link prefetchSkillCatalogues}; this only looks it up.
+ * A directory that was not read this pass has no answer at all: the caller defers the todo.
  */
 export function chooseWorkerSkill(
   resolved: ResolvedSkill,
@@ -83,6 +84,10 @@ export function chooseWorkerSkill(
 ): WorkerSkillChoice {
   const name = skillNameOf(resolved.spec);
   const catalogue = lookup(cwd);
+  if (!catalogue) {
+    // dispatchItem defers such a todo before getting here; reaching it is a bug, never a silent pass.
+    throw new Error(`catalogue skill của ${cwd} chưa được đọc trước khi giao todo #${todoId}`);
+  }
   const found = catalogue.skills.find((skill) => skill.name === name);
   if (!found && catalogue.error) {
     return {
@@ -110,15 +115,10 @@ export function chooseWorkerSkill(
   return { spec: resolved.spec, warnings };
 }
 
-/** What a lookup answers for a directory nobody read before the lock: unchecked, so a warning. */
-function unreadCatalogue(cwd: string): SkillCatalogue {
-  return {
-    cwd,
-    fetchedAt: new Date(0).toISOString(),
-    error: 'catalogue chưa được đọc trước khi giao (todo đổi trong lúc lượt này chạy); lượt sau sẽ kiểm',
-    skills: [],
-    cached: false,
-  };
+/** The directory pi lists skills in for a todo: its main project's, or null when it is not registered. */
+function skillCwdOf(registry: ProjectRegistry, item: TodoItem, home: string): string | null {
+  const entry = registry.sessions.find((session) => session.name === item.projects[0]);
+  return entry ? path.resolve(expandHome(entry.cwd, home)) : null;
 }
 
 /**
@@ -136,7 +136,7 @@ export function prefetchSkillCatalogues(
   log: (line: string) => void = () => {},
 ): SkillLookup {
   const byCwd = new Map<string, SkillCatalogue>();
-  const lookup: SkillLookup = (cwd) => byCwd.get(path.resolve(cwd)) ?? unreadCatalogue(path.resolve(cwd));
+  const lookup: SkillLookup = (cwd) => byCwd.get(path.resolve(cwd)) ?? null;
   let queue: TodoQueue;
   let registry: ProjectRegistry | null;
   try {
@@ -149,9 +149,8 @@ export function prefetchSkillCatalogues(
   if (!registry) return lookup;
   const wanted = new Map<string, Set<string>>();
   for (const item of pick(queue)) {
-    const entry = registry.sessions.find((session) => session.name === item.projects[0]);
-    if (!entry) continue;
-    const cwd = path.resolve(expandHome(entry.cwd, home));
+    const cwd = skillCwdOf(registry, item, home);
+    if (!cwd) continue;
     const names = wanted.get(cwd) ?? new Set<string>();
     const resolved = resolveSkill(registry, item, queue);
     names.add(skillNameOf(resolved.spec));
@@ -168,8 +167,18 @@ export function prefetchSkillCatalogues(
   return lookup;
 }
 
-/** One dispatch path for both `run` and `--now`. Throws after recording a failure. */
-function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): void {
+/**
+ * One dispatch path for both `run` and `--now`. Throws after recording a failure. Returns why the
+ * todo was left untouched for the next pass, or null once it is dispatched: a todo added or edited
+ * after the skill catalogues were read has no checked catalogue, and starting it unchecked would
+ * break "a skill pi does not have never spawns a worker".
+ */
+function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): string | null {
+  const skillCwd = skillCwdOf(ctx.registry, item, ctx.home);
+  if (skillCwd && !ctx.skills(skillCwd)) {
+    return `todo #${item.id}: catalogue skill của ${skillCwd} chưa được đọc ở lượt này (todo vừa thêm hoặc sửa); `
+      + 'giữ ready, giao ở lượt sau';
+  }
   const effective = resolveRunner(ctx.registry, item, queue);
   // The configured model is only the default the agent starts on: none configured means the
   // agent's own default, and the person may switch models inside the agent at any time.
@@ -238,6 +247,7 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
     saveTodos(ctx.home, queue);
     throw new Error(`todo #${item.id}: ${item.error}`);
   }
+  return null;
 }
 
 export interface RunReport {
@@ -585,7 +595,11 @@ function fillSlots(
       continue;
     }
     try {
-      dispatchItem(queue, item, ctx);
+      const deferred = dispatchItem(queue, item, ctx);
+      if (deferred) {
+        log(deferred);
+        continue;
+      }
       report.dispatched.push(item.id);
       free--;
     } catch (e) {
@@ -940,7 +954,11 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
       return item;
     }
     warnLegacyModelFields(home, item, log);
-    dispatchItem(queue, item, makeContext(home, options, skills));
+    const deferred = dispatchItem(queue, item, makeContext(home, options, skills));
+    if (deferred) {
+      log(deferred);
+      return item;
+    }
     log(`dispatched #${id} via --now`);
     return item;
   } finally {

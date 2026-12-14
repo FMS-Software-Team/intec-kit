@@ -226,12 +226,12 @@ describe('prefetchSkillCatalogues', () => {
     expect(pi.calls).toHaveLength(2);
   });
 
-  it('answers a directory it did not read with an unchecked catalogue instead of starting pi', () => {
+  it('answers a directory it did not read with null instead of starting pi', () => {
     const pi = fakeSkillRun();
     saveTodos(home, { version: 1, maxParallel: 2, items: [todo(1)] });
     const lookup = prefetchSkillCatalogues(home, { skillRun: pi.run }, () => []);
     expect(pi.calls).toHaveLength(0);
-    expect(lookup(project).error).toMatch(/chưa được đọc trước khi giao/);
+    expect(lookup(project)).toBeNull();
   });
 });
 

@@ -219,7 +219,7 @@ export function notifyPromptTemplate(value: unknown): string {
   return normalizeNotifyPrompt(value) || DEFAULT_NOTIFY_PROMPT;
 }
 
-function parseDefaults(raw: unknown, where: string): TodoDefaults {
+export function parseDefaults(raw: unknown, where: string): TodoDefaults {
   if (raw === undefined || raw === null) return { ...DEFAULT_DEFAULTS };
   const o = asRecord(raw, where);
   const agent = o.agent === undefined ? DEFAULT_AGENT : requiredString(o.agent, `${where}.agent`);
@@ -295,7 +295,7 @@ function parseItem(raw: unknown, where: string): TodoItem {
   return item;
 }
 
-function parseItemFields(o: Record<string, unknown>, where: string): TodoItem {
+function parseItemFields(o: Record<string, unknown>, where: string, onWarn?: (msg: string) => void): TodoItem {
   const id = o.id;
   if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) throw new Error(`${where}.id must be a positive integer`);
   const state = requiredString(o.state, `${where}.state`) as TodoState;
@@ -315,7 +315,7 @@ function parseItemFields(o: Record<string, unknown>, where: string): TodoItem {
   const stopEligibleAt = optionalString(o.stopEligibleAt);
   const stoppedAt = optionalString(o.stoppedAt);
   const priority = typeof o.priority === 'number' && Number.isFinite(o.priority) ? o.priority : undefined;
-  const preview = parsePreviewData(o.preview, `${where}.preview`);
+  const preview = parsePreviewData(o.preview, `${where}.preview`, onWarn);
   const closedAt = optionalString(o.closedAt);
   const closed = parseClosed(o.closed, `${where}.closed`);
   const skill = parseOptionalSkillSpec(o.skill, `${where}.skill`);
@@ -367,6 +367,63 @@ function parseItemFields(o: Record<string, unknown>, where: string): TodoItem {
   };
 }
 
+/**
+ * {@link parseItem} for readers that must never lose a todo the strict parser refuses: an unknown
+ * state (written by a newer intec) is kept as it is, missing required text gets a placeholder, and
+ * a field that does not parse is dropped with a warning. Every other field is read exactly as the
+ * store reads it, so a reader that saves the queue back writes no less than `loadTodos` would.
+ * Returns null, with a warning, for an entry without a usable id.
+ */
+export function parseItemTolerant(raw: unknown, where: string, onWarn: (msg: string) => void = () => {}): TodoItem | null {
+  const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+  if (!o || typeof o.id !== 'number' || !Number.isInteger(o.id) || o.id <= 0) {
+    onWarn(`${where} missing valid numeric id`);
+    return null;
+  }
+  const rawState = typeof o.state === 'string' ? o.state : 'ready';
+  const knownState = TODO_STATES.includes(rawState as TodoState);
+  if (!knownState) onWarn(`${where} (#${o.id}) has unknown state "${rawState}"`);
+  const nonEmpty = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
+  // Values the strict parser always accepts; everything else is read from the entry itself.
+  const core: Record<string, unknown> = {
+    id: o.id,
+    state: knownState ? rawState : 'ready',
+    agent: nonEmpty(o.agent) ? o.agent : DEFAULT_AGENT,
+    name: nonEmpty(o.name) ? o.name : `todo-${o.id}`,
+    brief: nonEmpty(o.brief) ? o.brief : '-',
+    projects: Array.isArray(o.projects) ? o.projects.filter((p): p is string => typeof p === 'string') : [],
+    after: Array.isArray(o.after) ? o.after.filter((n): n is number => Number.isInteger(n) && (n as number) > 0) : [],
+  };
+  let item: TodoItem;
+  const warnings: string[] = [];
+  try {
+    item = parseItemFields({ ...o, ...core }, where, (msg) => warnings.push(msg));
+    for (const msg of warnings) onWarn(msg);
+  } catch {
+    // Find the fields that fail on their own; only those are dropped.
+    const fields: Record<string, unknown> = { ...core };
+    for (const [key, value] of Object.entries(o)) {
+      if (key in core) continue;
+      try {
+        parseItemFields({ ...core, [key]: value }, where);
+        fields[key] = value;
+      } catch (e) {
+        onWarn(`${errorText(e)}; field ignored`);
+      }
+    }
+    try {
+      item = parseItemFields(fields, where, onWarn);
+    } catch (e) {
+      onWarn(`${errorText(e)}; keeping only the core fields`);
+      item = parseItemFields(core, where);
+    }
+  }
+  item.state = rawState as TodoState;
+  item.brief = typeof o.brief === 'string' ? o.brief : '';
+  migrateLegacyReview(o, item);
+  return item;
+}
+
 /** `HH:MM-HH:MM` on a 24-hour clock; the same shape the Settings field and `--window` accept. */
 const TIMER_WINDOW_RE = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -392,7 +449,7 @@ export function parseTimerWindow(value: unknown, where: string): string | undefi
 }
 
 /** Only the fields the YAML actually carries, so an untouched queue gains no empty block. */
-function parseTimer(raw: unknown, where: string): TodoTimer {
+export function parseTimer(raw: unknown, where: string): TodoTimer {
   const o = asRecord(raw, where);
   const out: TodoTimer = {};
   if (o.intervalSeconds !== undefined && o.intervalSeconds !== null) {
@@ -436,7 +493,7 @@ export function isWithinWindow(window: string, date: Date): boolean {
   return now >= start || now < end;
 }
 
-function parsePaused(raw: unknown): QueuePausedState | undefined {
+export function parsePaused(raw: unknown): QueuePausedState | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const o = raw as Record<string, unknown>;
   const global = o.global === true;

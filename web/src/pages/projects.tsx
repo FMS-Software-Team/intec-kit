@@ -19,14 +19,10 @@ interface ProjectModelFields {
   effort: string | null;
 }
 
-/** The worker skill when neither the project nor Settings names one (server DEFAULT_SKILL). */
-const DEFAULT_WORKER_SKILL = 'ak-vibe --beta';
-
 function projectModelSummary(project: ProjectView, defaults: Snapshot['settings']['defaults']): {
   overridden: boolean;
   workerModel: string | null;
   workerInherited: ProjectModelFields;
-  skillInherited: string;
 } {
   const workerInherited: ProjectModelFields = {
     agent: defaults.agent?.trim() || null,
@@ -40,7 +36,6 @@ function projectModelSummary(project: ProjectView, defaults: Snapshot['settings'
     ),
     workerModel: workerModel ?? workerInherited.model,
     workerInherited,
-    skillInherited: defaults.skill?.trim() || DEFAULT_WORKER_SKILL,
   };
 }
 
@@ -239,6 +234,8 @@ function ProjectModelDialog({ project, defaults, onClose, onSaved }: ProjectMode
   }, [project.name]);
 
   const skill = composeSkillSpec(skillName, skillArgs);
+  // What a blank field falls back to (Settings, then the built-in default) is resolved by the server.
+  const skillInherited = skillCatalogue?.defaultSkill ?? (defaults.skill?.trim() || null);
   const skillOptions = (skillCatalogue?.skills ?? []).map((entry) => ({
     value: entry.name,
     label: entry.name,
@@ -325,7 +322,7 @@ function ProjectModelDialog({ project, defaults, onClose, onSaved }: ProjectMode
               onChange={setSkillName}
               loading={loadingSkills}
               ariaDescribedBy="project-runner-skill-help"
-              placeholder={loadingSkills ? 'Đang đọc danh sách skill…' : `Kế thừa: ${summary.skillInherited}`}
+              placeholder={loadingSkills ? 'Đang đọc danh sách skill…' : `Kế thừa: ${skillInherited ?? 'skill mặc định'}`}
               emptyLabel="Không có skill nào khớp"
               clearLabel="Dùng mặc định (xoá skill)"
             />
@@ -341,7 +338,7 @@ function ProjectModelDialog({ project, defaults, onClose, onSaved }: ProjectMode
           </div>
           {skillCatalogue?.error ? <p className="text-xs text-attention">{skillCatalogue.error}</p> : null}
           <p id="project-runner-skill-help" className="text-xs text-ink-faint">
-            Worker mở đầu bằng <code className="font-mono">/skill:{skill || summary.skillInherited}</code>. Để trống thì kế thừa
+            Worker mở đầu bằng <code className="font-mono">/skill:{skill || skillInherited || '<skill mặc định>'}</code>. Để trống thì kế thừa
             skill mặc định ở Cài đặt; <code className="font-mono">--skill</code> của todo vẫn ghi đè.
           </p>
         </section>

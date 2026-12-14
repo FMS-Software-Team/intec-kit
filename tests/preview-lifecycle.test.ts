@@ -25,6 +25,7 @@ import {
   type TodoItemWithPreview,
   type TodoQueueWithPreview,
 } from '../src/preview-lifecycle.js';
+import { loadTodos, saveTodos } from '../src/todos/store.js';
 
 let home: string;
 
@@ -356,5 +357,95 @@ describe('preview-lifecycle (AC-23, AC-24, AC-25, GAP-10)', () => {
     expect(resetCountersOnTransition(dirtyCounters, 'testing', 'fixing', { manualRetry: true })).toEqual({
       test: 0, lint: 0, ci: 0,
     });
+  });
+});
+
+describe('loadTodosTolerant keeps what the store keeps', () => {
+  const todosFile = () => path.join(home, '.config', 'intec', 'todos.yaml');
+  const fullItem = (id: number, extra: Record<string, unknown> = {}) => ({
+    id,
+    projects: ['tms-web'],
+    agent: 'pi',
+    model: null,
+    effort: null,
+    name: `job-${id}`,
+    brief: 'Objective: x',
+    after: [],
+    state: 'done',
+    createdAt: '2026-12-10T00:00:00.000Z',
+    worktreePath: `/w/${id}`,
+    worktrees: [`/w/${id}`],
+    orcaSessionId: null,
+    operationId: null,
+    branch: `feat/${id}`,
+    error: null,
+    skill: 'ak-vibe --beta',
+    ranSkill: 'ak-cook',
+    notified: ['done#0'],
+    notifyThread: 'thread-9',
+    notifyError: 'chat down',
+    notifyAttempts: 2,
+    lastNotifyAt: '2026-12-10T01:00:00.000Z',
+    warning: 'catalogue chậm',
+    legacyReviewer: { pid: 4242, terminals: ['term-rev'], since: '2026-12-10T02:00:00.000Z' },
+    followUps: [{ at: '2026-12-10T03:00:00.000Z', text: 'sửa thêm', via: 'terminal' }],
+    pendingSend: { at: '2026-12-10T04:00:00.000Z', text: 'chờ slot', reason: 'over-slot' },
+    session: { agent: 'pi', worktree: `/w/${id}`, recordedAt: '2026-12-10T00:10:00.000Z', sessionId: 'sess-1' },
+    stopEligibleAt: '2026-12-10T05:00:00.000Z',
+    priority: 3,
+    preview: { ...blankPreviewData(), phase: 'testing' },
+    ...extra,
+  });
+
+  it('round-trips every field the store parses through a tolerant read and a save', () => {
+    fs.writeFileSync(todosFile(), YAML.stringify({
+      version: 1,
+      maxParallel: 3,
+      defaults: { agent: 'pi', model: null, effort: null, skill: 'ak-cook', notifyThread: 'chat-1' },
+      timer: { intervalSeconds: 120, window: '08:00-18:00' },
+      paused: { projects: ['tms-web'] },
+      items: [fullItem(1), fullItem(2, { state: 'running', skill: 'ak-cook --fast' })],
+    }));
+    const strict = loadTodos(home);
+    expect(strict.items[0].skill).toBe('ak-vibe --beta');
+    expect(strict.items[0].legacyReviewer).toEqual({ pid: 4242, terminals: ['term-rev'], since: '2026-12-10T02:00:00.000Z' });
+
+    const warnings: string[] = [];
+    saveTodos(home, loadTodosTolerant(home, { onWarn: (m) => warnings.push(m) }));
+    expect(warnings).toEqual([]);
+    expect(loadTodos(home)).toEqual(strict);
+  });
+
+  it('keeps the readable fields of an item it can only read tolerantly', () => {
+    fs.writeFileSync(todosFile(), YAML.stringify({
+      version: 1,
+      maxParallel: 2,
+      items: [
+        fullItem(5, { state: 'future-alien-state' }),
+        fullItem(6, { followUps: [{ at: '2026-12-10T03:00:00.000Z', text: 'x', via: 'carrier-pigeon' }] }),
+      ],
+    }));
+    const warnings: string[] = [];
+    const queue = loadTodosTolerant(home, { onWarn: (m) => warnings.push(m) });
+    const [alien, broken] = queue.items;
+    expect(alien.state).toBe('future-alien-state');
+    for (const item of [alien, broken]) {
+      expect(item.skill).toBe('ak-vibe --beta');
+      expect(item.ranSkill).toBe('ak-cook');
+      expect(item.notified).toEqual(['done#0']);
+      expect(item.notifyThread).toBe('thread-9');
+      expect(item.warning).toBe('catalogue chậm');
+      expect(item.legacyReviewer).toEqual({ pid: 4242, terminals: ['term-rev'], since: '2026-12-10T02:00:00.000Z' });
+      expect(item.session?.sessionId).toBe('sess-1');
+    }
+    expect(alien.followUps).toHaveLength(1);
+    // Only the field that does not parse is dropped, with a warning naming it.
+    expect(broken.followUps).toBeUndefined();
+    expect(warnings.join('\n')).toMatch(/items\[1\]\.followUps/);
+    expect(warnings.join('\n')).toMatch(/future-alien-state/);
+
+    saveTodos(home, queue);
+    const saved = YAML.parse(fs.readFileSync(todosFile(), 'utf-8')) as { items: Record<string, unknown>[] };
+    expect(saved.items[1]).toMatchObject({ skill: 'ak-vibe --beta', ranSkill: 'ak-cook', notifyThread: 'thread-9', notified: ['done#0'] });
   });
 });

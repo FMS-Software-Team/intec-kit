@@ -20,7 +20,7 @@ export {
   parseSkillSpec, parseOptionalSkillSpec, skillNameOf, skillCommandLine, type SkillSpec,
 } from "./todos/skill-spec.js";
 export {
-  legacyReviewerOf, migrateLegacyReview, oldReviewChildMatches, isOldReviewCommandLine, parseLegacyReviewer, stopLegacyReviewers, type LegacyReviewControl, type LegacyReviewer,
+  legacyReviewerOf, migrateLegacyReview, oldReviewChildMatches, isOldReviewCommandLine, parseLegacyReviewer, processStartedAt, stopLegacyReviewers, type LegacyReviewControl, type LegacyReviewer,
 } from "./todos/legacy-review.js";
 export {
   replyTodo, buildContinuePrompt, sendTodo, type ReplyResult, type SendResult, type SendOptions, type SendContext,

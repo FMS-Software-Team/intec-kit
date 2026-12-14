@@ -137,6 +137,39 @@ function makeStore(id: number): PreviewStore {
 }
 
 describe('preview-flow end-to-end orchestration', () => {
+  it('a preview pass that rewrites the queue keeps the skill, notify and legacy reviewer fields of every todo', () => {
+    const t0 = Date.parse('2026-12-10T00:00:00.000Z');
+    const cfg = makePreviewConfig();
+    seedQueue([makeItem(1, {
+      preview: { ...blankPreviewData(), phase: 'building', buildQueuedAt: new Date(t0).toISOString() },
+      skill: 'ak-vibe --beta',
+      ranSkill: 'ak-cook',
+      notified: ['work-done#0'],
+      notifyThread: 'thread-1',
+      warning: 'skill lấy từ .pi/skills',
+      legacyReviewer: { pid: 4242, terminals: ['term-rev-1'], since: '2026-12-09T00:00:00.000Z' },
+    })]);
+    const pass = runPreviewPass(home, {
+      now: () => t0 + 60_000,
+      configOf: () => cfg,
+      docker: { exec: () => ({ ok: true, code: 0, stdout: '', stderr: '' }) },
+      // The spawned worker's pid is written back through a second locked read-modify-write.
+      spawnPreviewWorker: () => ({ pid: 9001 }),
+      pidAlive: () => true,
+    });
+    expect(pass.spawned).toEqual([1]);
+    const saved = loadTodos(home).items[0];
+    expect(saved.preview?.workerPid).toBe(9001);
+    expect(saved).toMatchObject({
+      skill: 'ak-vibe --beta',
+      ranSkill: 'ak-cook',
+      notified: ['work-done#0'],
+      notifyThread: 'thread-1',
+      warning: 'skill lấy từ .pi/skills',
+      legacyReviewer: { pid: 4242, terminals: ['term-rev-1'], since: '2026-12-09T00:00:00.000Z' },
+    });
+  });
+
   it('AC-04, AC-06, AC-28, AC-34: enforces FIFO build slot=1, excludes slot/tester wait from previewTimeoutMin, and enforces cpu_budget', () => {
     const t0 = Date.parse('2026-12-10T00:00:00.000Z');
     const cfg = makePreviewConfig({ previewTimeoutMin: 40, previewBuildQueueTimeoutMin: 180 });

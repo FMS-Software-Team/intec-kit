@@ -279,6 +279,10 @@ export interface SkillCatalogue {
   fetchedAt: string;
   error: string | null;
   skills: SkillInfo[];
+  /** What a worker runs when neither the todo nor its project names a skill: `defaults.skill`, else the built-in default. */
+  defaultSkill?: string;
+  /** The built-in default skill, used when `defaults.skill` is not set. */
+  builtinSkill?: string;
 }
 
 export type KanbanColumn =

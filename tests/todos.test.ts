@@ -19,7 +19,7 @@ import {
   findAgentTerminal, replyTodo, sendTodo, todosNeedingInput, UNATTENDED_NOTE, workerContextLines,
   resolveSkill, buildContinuePrompt,
   updateQueueSettings, waitForTodos, SEND_GRACE_MS, todoShowLines,
-  stopLegacyReviewers, legacyReviewerOf, isOldReviewCommandLine,
+  stopLegacyReviewers, legacyReviewerOf, isOldReviewCommandLine, processStartedAt,
   type AgentRow, type TodoDefaults, type TodoItem, type TodoQueue,
 } from '../src/todos.js';
 import { todo as todoCommand } from '../src/commands.js';
@@ -2561,8 +2561,10 @@ describe('legacy review data', () => {
     expect(raw.items[0]).not.toHaveProperty('legacyReviewer');
     expect(raw.items[1]).not.toHaveProperty('legacyReviewer');
     // The running reviewer survives the save, so a later pass can still stop it.
-    expect(raw.items[2].legacyReviewer).toEqual({ pid: 4242, terminals: ['term-rev-3'] });
-    expect(legacyReviewerOf(loadTodos(home).items[2])).toEqual({ pid: 4242, terminals: ['term-rev-3'] });
+    // It also records when it was seen, so a pid the OS hands to another process later is told apart.
+    expect(raw.items[2].legacyReviewer).toEqual({ pid: 4242, terminals: ['term-rev-3'], since: expect.any(String) });
+    expect(Date.parse((raw.items[2].legacyReviewer as { since: string }).since)).not.toBeNaN();
+    expect(legacyReviewerOf(loadTodos(home).items[2])).toEqual(raw.items[2].legacyReviewer);
   });
 
   it('reports the done of a follow-up that finished after an old review-agreed', () => {
@@ -2665,6 +2667,8 @@ describe('legacy review data', () => {
       matches: (id: number, pid: number) => (id === 3 && (pid === 4242 || pid === 5151)),
       alive: (pid: number) => pid !== 7171,
       kill: (pid: number) => { killed.push(pid); },
+      // When 6161 started cannot be told, so whether it is the reviewer or a stranger stays open.
+      startedAt: () => null,
     };
 
     let queue = loadTodos(home);
@@ -2676,6 +2680,9 @@ describe('legacy review data', () => {
     // A live pid that cannot be proven keeps its lock for the next pass or a person.
     expect(fs.existsSync(path.join(dir, 'review-7.lock'))).toBe(true);
     expect(logs.join('\n')).toMatch(/pid 6161 .*không chứng minh được/);
+    // The way out it names is one that works: deleting the lock alone would not settle a live pid.
+    expect(logs.join('\n')).toMatch(/ps -o pid,lstart,args -p 6161.*kill 6161/);
+    expect(logs.join('\n')).not.toMatch(/xoá review-<id>\.lock/);
     expect(fs.existsSync(path.join(dir, 'review-9.lock'))).toBe(false);
     // The child is stopped, but the terminal Orca could not close stays recorded.
     expect(queue.items[2].legacyReviewer).toEqual({ terminals: ['term-rev-3'] });
@@ -2693,16 +2700,78 @@ describe('legacy review data', () => {
     expect(fs.readFileSync(todosPath(home), 'utf-8')).not.toContain('legacyReviewer');
 
     closes.length = 0;
-    expect(stopLegacyReviewers(home, loadTodos(home), 'orca-ide', run, () => {}, control)).toEqual([]);
+    logs.length = 0;
+    expect(stopLegacyReviewers(home, loadTodos(home), 'orca-ide', run, (line) => logs.push(line), control)).toEqual([]);
     expect(closes).toEqual([]);
     expect(fs.existsSync(path.join(dir, 'review-7.lock'))).toBe(true);
+    // Every pass keeps the lock, but the same undecidable pid is reported once, not every 90 s.
+    expect(logs.filter((line) => line.includes('6161'))).toEqual([]);
+  });
+
+  it('settles a recorded pid the OS has since given to a process that started after the reviewer', () => {
+    writeLegacyReviewQueue();
+    saveTodos(home, loadTodos(home));
+    const dir = path.dirname(todosPath(home));
+    fs.writeFileSync(path.join(dir, 'review-7.lock'), '6161\n');
+    const lockTime = new Date('2026-12-01T00:00:00.000Z');
+    fs.utimesSync(path.join(dir, 'review-7.lock'), lockTime, lockTime);
+    const since = Date.parse(legacyReviewerOf(loadTodos(home).items[2])?.since ?? '');
+    const killed: number[] = [];
+    const run: OrcaRun = () => JSON.stringify({ ok: true, result: {} });
+    const logs: string[] = [];
+    const queue = loadTodos(home);
+    const cleaned = stopLegacyReviewers(home, queue, 'orca-ide', run, (line) => logs.push(line), {
+      matches: () => false,
+      alive: () => true,
+      kill: (pid) => { killed.push(pid); },
+      // Both pids now run something that started after the reviewer was recorded.
+      startedAt: (pid) => (pid === 6161 ? lockTime.getTime() + 60_000 : since + 60_000),
+    });
+    expect(cleaned).toEqual([3, 7]);
+    expect(killed).toEqual([]);
+    expect(fs.existsSync(path.join(dir, 'review-7.lock'))).toBe(false);
+    expect(queue.items[2].legacyReviewer).toBeUndefined();
+    expect(logs.join('\n')).toMatch(/pid 6161 .*cấp lại/);
+  });
+
+  it('keeps a recorded pid that was already running before the reviewer was recorded', () => {
+    writeLegacyReviewQueue();
+    saveTodos(home, loadTodos(home));
+    const since = Date.parse(legacyReviewerOf(loadTodos(home).items[2])?.since ?? '');
+    const queue = loadTodos(home);
+    const cleaned = stopLegacyReviewers(home, queue, 'orca-ide', () => JSON.stringify({ ok: true, result: {} }), () => {}, {
+      matches: () => false,
+      alive: () => true,
+      kill: () => { throw new Error('must not signal an unproven pid'); },
+      startedAt: () => since - 60_000,
+    });
+    expect(cleaned).toEqual([]);
+    expect(queue.items[2].legacyReviewer).toMatchObject({ pid: 4242, terminals: [] });
+  });
+
+  it('reads when a process started from /proc/<pid>/stat and the boot time', () => {
+    const files: Record<string, string> = {
+      // comm may hold spaces and parentheses; field 22 (starttime) is counted after the last ')'.
+      '/proc/77/stat': '77 (node (x) y) S 1 77 77 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 7 0 12345 1000 50',
+      '/proc/stat': 'cpu  1 2 3\nbtime 1765000000\nprocesses 9\n',
+    };
+    const read = (file: string): string => {
+      const text = files[file];
+      if (text === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return text;
+    };
+    expect(processStartedAt(77, read)).toBe(1765000000 * 1000 + 123450);
+    expect(processStartedAt(78, read)).toBeNull();
+    expect(processStartedAt(77, (file) => (file === '/proc/stat' ? 'cpu 1\n' : read(file)))).toBeNull();
   });
 
   it('keeps the old reviewer through every other write until the cleanup has stopped it', () => {
     writeLegacyReviewQueue();
     saveTodos(home, loadTodos(home));
+    const recorded = legacyReviewerOf(loadTodos(home).items[2]);
     updateQueueSettings(home, { maxParallel: 3 });
-    expect(legacyReviewerOf(loadTodos(home).items[2])).toEqual({ pid: 4242, terminals: ['term-rev-3'] });
+    expect(recorded).toEqual({ pid: 4242, terminals: ['term-rev-3'], since: expect.any(String) });
+    expect(legacyReviewerOf(loadTodos(home).items[2])).toEqual(recorded);
   });
 
   it.skipIf(!fs.existsSync('/proc/self/cmdline'))('signals a real old review child and leaves a stranger that holds a reused pid alone', async () => {
@@ -2983,6 +3052,49 @@ describe('worker skill', () => {
     expect(stored.error).toBeNull();
     expect(stored.warning).toMatch(/skill mặc định "ak-vibe" chưa cài/);
     expect(stored.warning).not.toMatch(/cả "ak-cook"/);
+  });
+
+  it('defers a todo added after the catalogues were read to the next pass instead of starting it unchecked', () => {
+    const feDir = path.join(home, 'work', 'fe');
+    fs.mkdirSync(feDir, { recursive: true });
+    fs.writeFileSync(registryPath(home), [
+      'version: 1',
+      'sessions:',
+      `  - { name: be, cwd: ${JSON.stringify(repoDir)}, role: dev }`,
+      `  - { name: fe, cwd: ${JSON.stringify(feDir)}, role: dev }`,
+      '',
+    ].join('\n'));
+    const orca = fakeOrca();
+    const run: OrcaRun = (cmd, args) => (args[0] === 'repo' && args[1] === 'list'
+      ? JSON.stringify({ ok: true, result: { repos: [{ id: 'repo-be', path: repoDir }, { id: 'repo-fe', path: feDir }] } })
+      : orca.run(cmd, args));
+    const pi = fakeSkillRun();
+    let added = false;
+    // The todo arrives while pi is still listing skills, after the unlocked read picked what to prefetch.
+    const skillRun: typeof pi.run = (cmd, args, options) => {
+      if (!added) {
+        added = true;
+        const queue = loadTodos(home);
+        saveTodos(home, { ...queue, items: [...queue.items, baseItem(2, { projects: ['fe'] })] });
+      }
+      return pi.run(cmd, args, options);
+    };
+    seed([baseItem(1)]);
+    const report = runQueue(home, { skillRun, run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    expect(report.dispatched).toEqual([1]);
+    expect(orca.creates()).toHaveLength(1);
+    const deferred = loadTodos(home).items[1];
+    expect(deferred).toMatchObject({ id: 2, state: 'ready', error: null, worktreePath: null });
+    expect(deferred.warning).toBeUndefined();
+    expect(deferred.ranSkill).toBeUndefined();
+    expect(logs.join('\n')).toMatch(/todo #2: .*lượt sau/);
+    expect(pi.calls.map((call) => call.options.cwd)).toEqual([repoDir]);
+
+    const next = runQueue(home, { skillRun, run, cmd: 'orca-ide' });
+    expect(pi.calls.map((call) => call.options.cwd)).toContain(feDir);
+    expect(next.dispatched).toEqual([2]);
+    expect(stateOf(2)).toBe('running');
+    expect(loadTodos(home).items[1].warning).toBeUndefined();
   });
 
   it('says so when not even ak-cook is in a catalogue pi could read', () => {
