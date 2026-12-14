@@ -1442,6 +1442,71 @@ describe('project registry behind the web UI', () => {
       home, run: fakeOrca([], list), git: () => `${repoDir}\n`,
     })).toThrow(/already registered/);
   });
+
+  it('patches one project runner config through the API and returns 400 for an unknown project', async () => {
+    const file = registryPath(home);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `# keep comment\nversion: 1\nsessions:\n  - name: alpha\n    cwd: ~/repos/alpha\n    role: dev\n    runner: { stopAfterDone: true, idleGraceSec: 120 }\n`);
+    const handle = await start();
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const post = (body: unknown) => get(handle, '/api/projects/config', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    const saved = await post({
+      name: 'alpha',
+      runner: { agent: 'pi', model: 'litellm/m', effort: 'high', skill: 'ak-vibe   --beta' },
+    });
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ ok: true, changed: true });
+    let reg = loadRegistry(home)!;
+    expect(reg.sessions[0].runner).toEqual({
+      stopAfterDone: true, idleGraceSec: 120, agent: 'pi', model: 'litellm/m', effort: 'high', skill: 'ak-vibe --beta',
+    });
+    expect(fs.readFileSync(file, 'utf-8')).toContain('# keep comment');
+
+    const cleared = await post({ name: 'alpha', runner: { model: null, skill: null } });
+    expect(cleared.status).toBe(200);
+    reg = loadRegistry(home)!;
+    expect(reg.sessions[0].runner).toEqual({ stopAfterDone: true, idleGraceSec: 120, agent: 'pi', effort: 'high' });
+
+    const unknown = await post({ name: 'missing', runner: { model: 'x' } });
+    expect(unknown.status).toBe(400);
+    expect(await unknown.json()).toMatchObject({ ok: false });
+    const badType = await post({ name: 'alpha', runner: { model: 42 } });
+    expect(badType.status).toBe(400);
+  });
+
+  it('refuses review and an invalid skill on the project config API without writing', async () => {
+    const file = registryPath(home);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'version: 1\nsessions:\n  - name: alpha\n    cwd: ~/repos/alpha\n    role: dev\n    runner: { skill: ak-cook }\n');
+    const before = fs.readFileSync(file, 'utf-8');
+    const handle = await start();
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const post = (body: unknown) => get(handle, '/api/projects/config', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    for (const body of [
+      { name: 'alpha', review: { model: 'devin/swe-2.1' } },
+      { name: 'alpha', review: null },
+      { name: 'alpha', runner: { model: 'litellm/m' }, review: null },
+    ]) {
+      const res = await post(body);
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toMatch(/review đã bỏ/);
+    }
+    for (const runner of [{ skill: 'ak-cook\nrm -rf /' }, { skill: 'ak-cook beta' }, { skill: 7 }, { stopAfterDone: false }]) {
+      const res = await post({ name: 'alpha', runner });
+      expect(res.status).toBe(400);
+    }
+    expect(fs.readFileSync(file, 'utf-8')).toBe(before);
+  });
 });
 const PUBLIC_HOST = 'intec.example.com';
 

@@ -10,7 +10,11 @@ import type { PreviewStatsCollector } from "../preview-stats.js";
 import {
   buildExtendedCapacityPayload, buildQueuePayload, buildTodosPayload, serializeTodoDetail, stripUrlCredentials,
 } from "../preview-view.js";
-import { listOrcaRepos, loadRegistry, type OrcaRun, type ProjectRegistry } from "../projects.js";
+import {
+  listOrcaRepos, loadRegistry, REVIEW_REMOVED_MESSAGE, setProjectModelConfig,
+  type OrcaRun, type ProjectAgentModelPatch, type ProjectModelField, type ProjectModelPatch,
+  type ProjectRegistry,
+} from "../projects.js";
 import { SESSION_COOKIE, loadAuth, parseCookies, type LoginLimiter } from "./auth.js";
 import { publicHostAllowedIn } from "./authority.js";
 import { parseFields, pickStateFields, readTodoQuery, renderTodoMarkdown, selectTodos, slimTodo, STATE_FIELDS } from "./ax.js";
@@ -39,6 +43,41 @@ import {
 import type { SseClient } from "./sse.js";
 
 const MAX_BODY_BYTES = 1024 * 1024;
+const PROJECT_MODEL_FIELDS: readonly ProjectModelField[] = ['agent', 'model', 'effort', 'skill'];
+
+/**
+ * Parses the browser's partial `runner:` patch; absent keys stay absent and null/blank clears a
+ * field. A `review` key is refused, as `/api/settings` refuses `defaults.review`.
+ */
+function projectModelConfigBody(body: JsonBody): { name: string; patch: ProjectModelPatch } {
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  if (!name) throw new Error('name is required');
+  if (Object.hasOwn(body, 'review')) throw new Error(`review: ${REVIEW_REMOVED_MESSAGE}`);
+  const patch: ProjectModelPatch = {};
+  if (!('runner' in body) || body.runner === undefined) return { name, patch };
+  const raw = body.runner;
+  if (raw === null) return { name, patch: { runner: null } };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('runner must be an object or null');
+  }
+  const source = raw as Record<string, unknown>;
+  for (const key of Object.keys(source)) {
+    if (!PROJECT_MODEL_FIELDS.includes(key as ProjectModelField)) {
+      throw new Error(`runner.${key} is not supported (expected ${PROJECT_MODEL_FIELDS.join(', ')})`);
+    }
+  }
+  const runner: ProjectAgentModelPatch = {};
+  for (const field of PROJECT_MODEL_FIELDS) {
+    if (!(field in source) || source[field] === undefined) continue;
+    const value = source[field];
+    if (value !== null && typeof value !== 'string') {
+      throw new Error(`runner.${field} must be a string or null`);
+    }
+    runner[field] = value;
+  }
+  patch.runner = runner;
+  return { name, patch };
+}
 
 const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -352,6 +391,16 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
         } else {
           sendJson(res, 400, { ok: false, error: "mode must be \"orca\" or \"path\"" });
         }
+        ctx.broadcast(true);
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+    "/api/projects/config": async ({ res, body }) => {
+      try {
+        const { name, patch } = projectModelConfigBody(body);
+        const result = setProjectModelConfig(ctx.home, name, patch);
+        sendJson(res, 200, { ok: true, changed: result.changed });
         ctx.broadcast(true);
       } catch (e) {
         sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });

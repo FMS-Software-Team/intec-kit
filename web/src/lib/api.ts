@@ -159,6 +159,7 @@ export const api = {
   retry: (id: number) => request<{ ok: true; item: unknown }>(`/api/todos/${id}/retry`, { method: 'POST', body: '{}' }),
   send: (id: number, text: string) => request<{ ok: true }>(`/api/todos/${id}/send`, { method: 'POST', body: JSON.stringify({ text }) }),
   addProject: (body: Record<string, unknown>) => request<{ ok: true; entry: { name: string } }>('/api/projects', { method: 'POST', body: JSON.stringify(body) }),
+  saveProjectConfig: (body: Record<string, unknown>) => request<{ ok: true; changed?: boolean }>('/api/projects/config', { method: 'POST', body: JSON.stringify(body) }),
   removeProject: (name: string) => request<{ ok: true }>('/api/projects/remove', { method: 'POST', body: JSON.stringify({ name }) }),
   saveSettings: (body: Record<string, unknown>) => request<{ ok: true }>('/api/settings', { method: 'POST', body: JSON.stringify(body) }),
   refreshModels: () => request<ModelCache>('/api/models/refresh', { method: 'POST', body: '{}' }),

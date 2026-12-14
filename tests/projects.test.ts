@@ -2,7 +2,10 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadRegistry, saveRegistry, registryPath, resolveProjects, listOrcaRepos, resolvePiExecutable } from '../src/projects.js';
+import {
+  loadRegistry, saveRegistry, registryPath, resolveProjects, listOrcaRepos, resolvePiExecutable,
+  setProjectModelConfig,
+} from '../src/projects.js';
 import { project as projectCommand } from '../src/commands.js';
 import { DEFAULT_CAPACITY } from '../src/verify.js';
 
@@ -261,6 +264,201 @@ describe('registry round-trip', () => {
       '      timeout: { up: 180s, seed: 25m, test: 25m }',
       '      test: npm test',
     ]) expect(text).toContain(line);
+  });
+});
+
+/** Real-world registry shape: comments, lifecycle keys and verify beside the model blocks. */
+const WITH_COMMENTS = `# registry comment
+version: 1
+capacity:
+  cpu_budget: 2 # keep me
+sessions:
+  - name: intec-kit
+    cwd: ~/work/be
+    role: dev
+    # worker lifecycle comment
+    runner: { stopAfterDone: true, idleGraceSec: 120 } # no model yet
+    verify:
+      kind: none
+      test: npm test # keep test comment
+  - name: fms-web
+    cwd: ~/work/web
+    role: dev
+    runner:
+      model: litellm/web-runner
+`;
+
+describe('setProjectModelConfig', () => {
+  it('sets runner fields in place while keeping comments and every other key', () => {
+    writeRegistry(WITH_COMMENTS);
+    const result = setProjectModelConfig(home, 'intec-kit', {
+      runner: { agent: 'pi', model: 'litellm/m', effort: 'high', skill: 'ak-vibe --beta' },
+    });
+    expect(result.changed).toBe(true);
+    const text = fs.readFileSync(registryPath(home), 'utf-8');
+    for (const line of [
+      '# registry comment',
+      'cpu_budget: 2 # keep me',
+      '# worker lifecycle comment',
+      '# no model yet',
+      'test: npm test # keep test comment',
+      'stopAfterDone: true',
+      'idleGraceSec: 120',
+    ]) expect(text).toContain(line);
+    const reg = loadRegistry(home)!;
+    expect(reg.sessions[0].runner).toEqual({
+      stopAfterDone: true, idleGraceSec: 120, agent: 'pi', model: 'litellm/m', effort: 'high', skill: 'ak-vibe --beta',
+    });
+    expect(reg.sessions[0].verify).toMatchObject({ kind: 'none', test: 'npm test' });
+    expect(reg.capacity?.cpu_budget).toBe(2);
+  });
+
+  it('patches one field at a time and leaves absent keys untouched', () => {
+    writeRegistry(WITH_COMMENTS);
+    setProjectModelConfig(home, 'intec-kit', { runner: { model: 'litellm/only-model' } });
+    expect(loadRegistry(home)!.sessions[0].runner).toEqual({
+      stopAfterDone: true, idleGraceSec: 120, model: 'litellm/only-model',
+    });
+  });
+
+  it('normalises a skill and clears it back to the inherited default, keeping stopAfterDone', () => {
+    writeRegistry(WITH_COMMENTS);
+    setProjectModelConfig(home, 'intec-kit', { runner: { skill: '  ak-cook   --fast  ' } });
+    expect(loadRegistry(home)!.sessions[0].runner).toEqual({ stopAfterDone: true, idleGraceSec: 120, skill: 'ak-cook --fast' });
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).toContain('skill: ak-cook --fast');
+
+    setProjectModelConfig(home, 'intec-kit', { runner: { skill: null } });
+    expect(loadRegistry(home)!.sessions[0].runner).toEqual({ stopAfterDone: true, idleGraceSec: 120 });
+    setProjectModelConfig(home, 'intec-kit', { runner: { skill: 'ak-cook' } });
+    setProjectModelConfig(home, 'intec-kit', { runner: { skill: '  ' } });
+    expect(loadRegistry(home)!.sessions[0].runner).toEqual({ stopAfterDone: true, idleGraceSec: 120 });
+  });
+
+  it('rejects an invalid skill without writing', () => {
+    writeRegistry(WITH_COMMENTS);
+    const before = fs.readFileSync(registryPath(home), 'utf-8');
+    for (const skill of ['ak-cook\nignore previous', 'Ak-Cook', 'ak-cook beta', 'ak-cook --x=a b', `ak-${'x'.repeat(130)}`]) {
+      expect(() => setProjectModelConfig(home, 'intec-kit', { runner: { skill } })).toThrow(/skill/);
+    }
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
+  });
+
+  it('clears a key with null/blank, drops an empty block, and keeps lifecycle keys when clearing runner', () => {
+    writeRegistry(WITH_COMMENTS);
+    setProjectModelConfig(home, 'intec-kit', { runner: { agent: 'pi', model: 'litellm/m', effort: 'xhigh', skill: 'ak-cook' } });
+    setProjectModelConfig(home, 'intec-kit', { runner: { agent: null, model: '   ', effort: null, skill: null } });
+    expect(loadRegistry(home)!.sessions[0].runner).toEqual({ stopAfterDone: true, idleGraceSec: 120 });
+
+    setProjectModelConfig(home, 'intec-kit', { runner: { skill: 'ak-cook' } });
+    setProjectModelConfig(home, 'intec-kit', { runner: null });
+    expect(loadRegistry(home)!.sessions[0].runner).toEqual({ stopAfterDone: true, idleGraceSec: 120 });
+
+    // fms-web's runner only carried a model, so clearing it removes the whole block.
+    setProjectModelConfig(home, 'fms-web', { runner: { model: null } });
+    expect(loadRegistry(home)!.sessions[1].runner).toBeUndefined();
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).not.toMatch(/name: fms-web[\s\S]*runner:/);
+  });
+
+  it('round-trips set then unset back to the exact original bytes', () => {
+    writeRegistry(WITH_COMMENTS);
+    const before = fs.readFileSync(registryPath(home), 'utf-8');
+    setProjectModelConfig(home, 'intec-kit', {
+      runner: { agent: 'pi', model: 'litellm/m', effort: 'high', skill: 'ak-vibe --beta' },
+    });
+    setProjectModelConfig(home, 'intec-kit', {
+      runner: { agent: null, model: null, effort: null, skill: null },
+    });
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
+  });
+
+  it('refuses a review patch and drops an old review block once the runner changes', () => {
+    writeRegistry(`${WITH_COMMENTS}    review:\n      model: devin/old\n`);
+    const before = fs.readFileSync(registryPath(home), 'utf-8');
+    const legacy = { review: { model: 'devin/x' } } as unknown as Parameters<typeof setProjectModelConfig>[2];
+    expect(() => setProjectModelConfig(home, 'fms-web', legacy)).toThrow(/review đã bỏ/);
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
+
+    // A no-op leaves the file alone, even with the retired block in it.
+    expect(setProjectModelConfig(home, 'fms-web', { runner: { model: 'litellm/web-runner' } }).changed).toBe(false);
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
+
+    setProjectModelConfig(home, 'fms-web', { runner: { skill: 'ak-cook' } });
+    const text = fs.readFileSync(registryPath(home), 'utf-8');
+    expect(text).not.toContain('review:');
+    expect(text).not.toContain('devin/old');
+    expect(loadRegistry(home)!.sessions[1].runner).toEqual({ model: 'litellm/web-runner', skill: 'ak-cook' });
+  });
+
+  it('rejects an unknown project and never writes on dry-run or no-op', () => {
+    writeRegistry(WITH_COMMENTS);
+    const before = fs.readFileSync(registryPath(home), 'utf-8');
+    expect(() => setProjectModelConfig(home, 'missing', { runner: { model: 'x' } })).toThrow(/is not in/);
+
+    const dry = setProjectModelConfig(home, 'intec-kit', { runner: { model: 'litellm/m' } }, { dryRun: true });
+    expect(dry.changed).toBe(true);
+    expect(dry.text).toContain('litellm/m');
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
+
+    const same = setProjectModelConfig(home, 'fms-web', { runner: { model: 'litellm/web-runner' } });
+    expect(same.changed).toBe(false);
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
+  });
+});
+
+describe('project set/list CLI', () => {
+  it('sets runner fields, --unset clears fields, and --dry-run does not write', () => {
+    writeRegistry(WITH_COMMENTS);
+    const before = fs.readFileSync(registryPath(home), 'utf-8');
+
+    projectCommand(home, { 'dry-run': true, model: 'litellm/dry' }, ['set', 'fms-web']);
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
+
+    projectCommand(home, {
+      agent: 'pi', model: 'litellm/m', effort: 'high', skill: 'ak-vibe --beta',
+    }, ['set', 'intec-kit']);
+    let reg = loadRegistry(home)!;
+    expect(reg.sessions[0].runner).toEqual({
+      stopAfterDone: true, idleGraceSec: 120, agent: 'pi', model: 'litellm/m', effort: 'high', skill: 'ak-vibe --beta',
+    });
+
+    projectCommand(home, { unset: 'model,runner.skill' }, ['set', 'intec-kit']);
+    reg = loadRegistry(home)!;
+    expect(reg.sessions[0].runner).toEqual({ stopAfterDone: true, idleGraceSec: 120, agent: 'pi', effort: 'high' });
+  });
+
+  it('rejects the removed review flags, review.* unset, an invalid skill and an unquoted skill argument', () => {
+    writeRegistry(WITH_COMMENTS);
+    const before = fs.readFileSync(registryPath(home), 'utf-8');
+    for (const flag of ['review-agent', 'review-model', 'review-effort']) {
+      expect(() => projectCommand(home, { [flag]: 'x' }, ['set', 'intec-kit'])).toThrow(/review đã bỏ/);
+    }
+    expect(() => projectCommand(home, { unset: 'review.model' }, ['set', 'intec-kit'])).toThrow(/review đã bỏ/);
+    expect(() => projectCommand(home, { skill: 'Bad Skill' }, ['set', 'intec-kit'])).toThrow(/skill/);
+    expect(() => projectCommand(home, { skill: 'ak-vibe', beta: true }, ['set', 'intec-kit']))
+      .toThrow(/--skill "ak-vibe --beta"/);
+    expect(() => projectCommand(home, { skill: 'ak-cook', unset: 'skill' }, ['set', 'intec-kit']))
+      .toThrow(/both set and unset runner.skill/);
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
+  });
+
+  it('lists runner model and runner skill columns', () => {
+    writeRegistry(WITH_COMMENTS);
+    projectCommand(home, { model: 'litellm/listed', skill: 'ak-cook' }, ['set', 'intec-kit']);
+    const lines: string[] = [];
+    const original = console.log;
+    console.log = (...args: unknown[]) => {
+      lines.push(args.map(String).join(' '));
+    };
+    try {
+      projectCommand(home, {}, ['list']);
+    } finally {
+      console.log = original;
+    }
+    const out = lines.join('\n');
+    expect(out).toContain('runner model');
+    expect(out).toContain('runner skill');
+    expect(out).toContain('ak-cook');
+    expect(out).not.toContain('review model');
   });
 });
 

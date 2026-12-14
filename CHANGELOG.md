@@ -11,6 +11,7 @@ All notable changes to `intec-kit` are documented in this file.
 
 ### Added
 - **Chọn skill cho worker:** `todo add --skill`, MCP `skill`, `runner.skill` trong `projects.yaml`, `defaults.skill` (mặc định `ak-vibe --beta`), `GET /api/skills` lấy catalogue từ pi. Prompt dùng `/skill:<tên>` (dạng `/ak-cook` không nạp skill trong pi).
+- **Cấu hình runner theo dự án trên Web + CLI:** `intec project set <name> [--agent] [--model] [--effort] [--skill "<tên> [--đối-số]"] [--unset model,skill] [--dry-run]`, `POST /api/projects/config` và dialog **Cấu hình runner** trên trang Dự án (combobox skill đọc `GET /api/skills?project=<name>`) cùng ghi `runner:` trong `projects.yaml`, giữ comment và các khoá khác. Không cấu hình được `review:` (cờ `--review-*`, `--unset review.*` và field `review` của API bị từ chối).
 
 ### Changed
 - **Preview system (`IK-25a`):** replaced Coolify provider with local Docker preview (`git archive <head-sha>` builds via `docker buildx`, Caddy HTTPS reverse proxy with shared `0600` basic auth, `intec-preview.slice` 4-tier capacity model, 13-state lifecycle projection + `preview-journal.jsonl`, target-repo pre-build lint gate, `` ```yaml verify `` contract + `verdict.md` evidence enforcement, `schemaVersion: "1"` HTTP API, CLI `intec preview plan|rotate-auth`, `intec todo show <id> --json`, and `ik-preview-onboarding` skill).

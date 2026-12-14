@@ -330,6 +330,29 @@ Returns `401` if unauthenticated, `404` if the todo or preview URL does not exis
 
 ---
 
+### `POST /api/projects/config`
+
+Partial update of one project's `runner:` config in `projects.yaml` (`agent`, `model`, `effort`, `skill`). Absent keys are untouched; `null` (or a blank string) clears that key, and a block left empty after clearing is removed. `skill` is `<name> [--flag | --flag=value …]` and goes through the same validator as `todo add --skill` ([src/todos/skill-spec.ts](../src/todos/skill-spec.ts)); clearing it falls back to `defaults.skill`. A write that changes the project also drops its retired `review:` block. Other keys (`stopAfterDone`, `idleGraceSec`, `verify`, `preview`, `capacity`) and YAML comments are preserved. The server broadcasts a fresh snapshot after a successful write.
+
+Request body:
+
+```json
+{
+  "name": "intec-kit",
+  "runner": { "agent": "pi", "model": "litellm/opencode_go/deepseek-v4.1-flash", "effort": "high", "skill": "ak-cook" }
+}
+```
+
+Response (`200`):
+
+```json
+{ "ok": true, "changed": true }
+```
+
+Returns `400` when the project is not in the registry, `name` is missing, a field has the wrong type/non-mapping block, `runner` carries an unknown key, `skill` is invalid, or the body carries `review` (the two-session review was removed, as `defaults.review` on `/api/settings`).
+
+---
+
 ### `POST /api/queue/pause` & `POST /api/queue/resume`
 
 Pauses or resumes queue dispatch globally or for a specific project, persisting `paused` in `todos.yaml` and appending to `preview-journal.jsonl` with `actor: "dashboard"` (or provided `actor` audit string). Active builds continue to completion when paused.

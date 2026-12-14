@@ -6,6 +6,7 @@ import { api, ApiError, createMcpToken, fetchMcpTokens, revokeMcpToken, type Mcp
 import { usePwaInstall } from '../lib/pwa';
 import type { ModelCache, SkillCatalogue, Snapshot } from '../lib/types';
 import { relative } from '../lib/format';
+import { EFFORTS, type Effort } from '../lib/efforts';
 import {
   composeSkillSpec, isSettingsDirty, saveBarLabel, saveBarState, splitSkillSpec, type SettingsDraft,
 } from '../lib/settings-draft';
@@ -16,15 +17,6 @@ import { Input } from '../components/ui/input';
 import { Segmented } from '../components/ui/segmented';
 import { useToast } from '../components/ui/toast';
 import { SectionHead } from './overview';
-
-const EFFORTS = [
-  { value: '', label: 'Mặc định' },
-  { value: 'low', label: 'low' },
-  { value: 'medium', label: 'medium' },
-  { value: 'high', label: 'high' },
-] as const;
-
-type Effort = (typeof EFFORTS)[number]['value'];
 
 /** In-page shortcuts, so a long form never hides where a setting lives. */
 const SECTIONS = [
@@ -443,6 +435,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
               <code className="font-mono">--skill</code> của todo → <code className="font-mono">runner.skill</code> của dự án → giá trị ở đây →{' '}
               <code className="font-mono">ak-vibe --beta</code>. Đối số dạng <code className="font-mono">--cờ</code> hoặc{' '}
               <code className="font-mono">--cờ=giá-trị</code>. Danh sách đọc từ pi (<code className="font-mono">get_commands</code>) trong dự án đầu tiên.
+              Skill riêng của từng dự án sửa ở trang Dự án → Cấu hình runner.
             </p>
             {skillProjects.length > 0 ? (
               <ul className="mt-2 space-y-0.5 rounded-md border border-line bg-sunken px-3 py-2 font-mono text-xs text-ink-dim">

@@ -81,6 +81,9 @@ export interface ResolvedProject {
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
 
+/** Why a per-project `review:` setting is refused: intec no longer runs a second review session. */
+export const REVIEW_REMOVED_MESSAGE = 'review đã bỏ — worker tự review bằng skill của nó rồi mở PR; chỉ cấu hình được runner';
+
 /** Only the fields the YAML actually carries; a blank string is a typo, not "unset". */
 function parseAgentModelConfig(raw: unknown, where: string): AgentModelConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${where} must be a mapping`);
@@ -108,6 +111,32 @@ function parseAgentModelConfig(raw: unknown, where: string): AgentModelConfig {
   }
   return out;
 }
+
+/** Fields a project can pin for its worker; lifecycle keys (`stopAfterDone`, …) live beside them. */
+export type ProjectModelField = 'agent' | 'model' | 'effort' | 'skill';
+
+export interface ProjectAgentModelPatch {
+  agent?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  /** `<name> [--arg …]`, validated by `parseSkillSpec`; null/blank falls back to `defaults.skill`. */
+  skill?: string | null;
+}
+
+export interface ProjectModelPatch {
+  /** Absent leaves `runner:` alone; null clears the pinned fields (and drops an empty block). */
+  runner?: ProjectAgentModelPatch | null;
+}
+
+export interface ProjectModelConfigResult {
+  file: string;
+  /** False when the YAML text did not change (nothing written, even in dry-run). */
+  changed: boolean;
+  /** The YAML the file would hold after the patch. */
+  text: string;
+}
+
+const MODEL_FIELDS: readonly ProjectModelField[] = ['agent', 'model', 'effort', 'skill'];
 
 /** Per-machine registry; it holds personal paths, so it never lives in the kit repo. */
 export function registryPath(home: string): string {
@@ -212,6 +241,110 @@ export function saveRegistry(home: string, reg: ProjectRegistry): string {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, doc.toString());
   return file;
+}
+
+/** Edits the `runner:` mapping in place so comments, flow style and every other key survive. */
+function applyRunnerPatch(
+  doc: YAML.Document,
+  session: YAML.YAMLMap,
+  patch: ProjectAgentModelPatch | null | undefined,
+  where: string,
+): void {
+  if (patch === undefined) return;
+  if (patch !== null && (typeof patch !== 'object' || Array.isArray(patch))) {
+    throw new Error(`${where} must be a mapping or null`);
+  }
+  if (patch !== null) {
+    for (const key of Object.keys(patch)) {
+      if (!MODEL_FIELDS.includes(key as ProjectModelField)) {
+        throw new Error(`${where}.${key} is not supported (expected agent, model, effort or skill)`);
+      }
+    }
+  }
+  const existing = session.get('runner', true);
+  if (existing !== undefined && existing !== null && !YAML.isMap(existing)) {
+    throw new Error(`${where} must be a mapping`);
+  }
+  const map = YAML.isMap(existing) ? existing : null;
+  const changes = new Map<ProjectModelField, string | null>();
+  if (patch === null) {
+    for (const field of MODEL_FIELDS) if (map?.has(field)) changes.set(field, null);
+  } else {
+    for (const field of MODEL_FIELDS) {
+      if (!Object.hasOwn(patch, field)) continue;
+      const raw = patch[field];
+      let value: string | null;
+      if (raw === null || (typeof raw === 'string' && raw.trim() === '')) {
+        value = null;
+      } else if (typeof raw === 'string') {
+        // The skill becomes the first prompt line, so it is normalised by the one validator.
+        value = field === 'skill' ? parseSkillSpec(raw, `${where}.skill`).text : raw.trim();
+      } else {
+        throw new Error(`${where}.${field} must be a non-empty string or null`);
+      }
+      const same = value === null ? !map?.has(field) : map?.get(field) === value;
+      if (!same) changes.set(field, value);
+    }
+  }
+  if (changes.size === 0) {
+    if (map) parseAgentModelConfig(map.toJSON(doc), where);
+    return;
+  }
+  const hasSet = [...changes.values()].some((value) => value !== null);
+  if (!hasSet && !map) return;
+  const node = map ?? (doc.createNode({}) as YAML.YAMLMap);
+  if (!map) session.set('runner', node);
+  for (const [field, value] of changes) {
+    if (value === null) node.delete(field);
+    else node.set(field, value);
+  }
+  if (node.items.length === 0) {
+    session.delete('runner');
+    return;
+  }
+  // Validate the edited block through the same reader that loads projects.yaml.
+  parseAgentModelConfig(node.toJSON(doc), where);
+}
+
+/**
+ * The single writer for per-project `runner:` settings (agent, model, effort, skill), shared by the
+ * dashboard route and `intec project set`. It edits the YAML document directly, keeps comments and
+ * every key it does not own (`stopAfterDone`, `idleGraceSec`, `verify`, `preview`, `capacity`), and
+ * leaves the file byte-for-byte unchanged when the patch changes nothing. A write that does change
+ * the session also drops its retired `review:` block, as `saveRegistry` does.
+ */
+export function setProjectModelConfig(
+  home: string,
+  name: string,
+  patch: ProjectModelPatch,
+  options: { dryRun?: boolean } = {},
+): ProjectModelConfigResult {
+  const file = registryPath(home);
+  if (!fs.existsSync(file)) throw new Error(`"${name}" is not in ${file}`);
+  const original = fs.readFileSync(file, 'utf-8');
+  const doc = YAML.parseDocument(original);
+  if (doc.errors.length) throw new Error(`${file}: ${doc.errors[0].message}`);
+  const sessions = doc.get('sessions');
+  if (!YAML.isSeq(sessions)) throw new Error(`"${name}" is not in ${file}`);
+  let session: YAML.YAMLMap | null = null;
+  for (const item of sessions.items) {
+    if (!YAML.isMap(item)) continue;
+    const itemName = item.get('name');
+    if (typeof itemName === 'string' && itemName === name) {
+      session = item;
+      break;
+    }
+  }
+  if (!session) throw new Error(`"${name}" is not in ${file}`);
+  if (Object.hasOwn(patch, 'review')) {
+    throw new Error(REVIEW_REMOVED_MESSAGE);
+  }
+  applyRunnerPatch(doc, session, patch.runner, `${file}: ${name}.runner`);
+  if (doc.toString({ lineWidth: 0 }) !== original) session.delete('review');
+  const text = doc.toString({ lineWidth: 0 });
+  const changed = text !== original;
+  if (changed && options.dryRun !== true) fs.writeFileSync(file, text);
+  return { file, changed, text };
 }
 
 export function validateName(name: string | undefined): string {

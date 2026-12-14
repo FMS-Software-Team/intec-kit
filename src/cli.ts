@@ -22,6 +22,8 @@ commands:
   new <name>            scaffold a new skill and register it in the manifest
   project list          list projects in ~/.config/intec/projects.yaml (works from any dir)
   project add <name>    register a project: --cwd <path> [--role dev]
+  project set <name>    set per-project runner config: [--agent <id>] [--model <id>] [--effort <level>]
+                        [--skill "<tên> [--đối-số]"] [--unset <field,...>] [--dry-run]
   project remove <name> drop a project from the registry
   project resolve <a,b> map projects to absolute cwd + Orca repo id (--json)
   todo add              queue a settled brief (--brief-file <f>|- --project a[,b] [--after 1,2]
@@ -61,7 +63,7 @@ commands:
   web service install|uninstall|status cài service tự khởi động (systemd/Task Scheduler)
 
 options:
-  --agent pi,omp,...    limit to these agents
+  --agent pi,omp,...    limit to these agents (project set: runner.agent)
   --skill a,b           limit to these resources (dest names)
   --type skill|agent|rule   resource type for 'new' (default skill)
   --dry-run             show what would change without writing
@@ -76,9 +78,11 @@ options:
   --effort <level>      setup: default agent reasoning effort (todo add không nhận cờ này)
   --name <name>         todo add: worktree name (default: slug from the brief objective)
   --after 1,2           todo add: wait until these todos are approved
-  --skill "<tên> [--đối-số]"  todo add: skill pi cho worker (mặc định: runner.skill → defaults.skill → ak-vibe --beta)
+  --skill "<tên> [--đối-số]"  todo add: skill pi cho worker (mặc định: runner.skill → defaults.skill → ak-vibe --beta);
+                        project set: runner.skill
   --notify-thread <id>  todo add: report done/failed/questions to this openmausbot chat thread
   --review, --review-*  todo add: bị từ chối — intec không còn chạy review hai phiên
+  --unset <field,...>   project set: clear runner fields, e.g. model,skill (về kế thừa defaults)
   --label <tên>         mcp token create: nhãn để nhận ra token
   --thread <id>         todo notify-test: chat thread id to dry-run against
   --now                 todo add: xét trước hàng đợi (vẫn tôn trọng maxParallel và capacity)
