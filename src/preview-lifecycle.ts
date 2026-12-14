@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
-import { migrateLegacyReview } from './todos/legacy-review.js';
+import { migrateLegacyReview, parseLegacyReviewer } from './todos/legacy-review.js';
 import {
   DEFAULT_DEFAULTS, DEFAULT_MAX_PARALLEL, type TodoItem, type TodoQueue, type TodoState,
 } from './todos/types.js';
@@ -410,7 +410,10 @@ export function loadTodosTolerant(
       ...(typeof o.verifyOut === 'string' ? { verifyOut: o.verifyOut } : {}),
       ...(priority !== undefined ? { priority } : {}),
       ...(preview ? { preview } : {}),
+      ...(typeof o.warning === 'string' && o.warning ? { warning: o.warning } : {}),
     };
+    const legacyReviewer = parseLegacyReviewer(o.legacyReviewer);
+    if (legacyReviewer) item.legacyReviewer = legacyReviewer;
     migrateLegacyReview(o, item);
     items.push(item);
   }

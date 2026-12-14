@@ -1,63 +1,101 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { OrcaRun } from "../projects.js";
-import type { TodoItem, TodoQueue } from "./types.js";
+import type { LegacyReviewer, TodoItem, TodoQueue } from "./types.js";
 import { asRecord, errorMessageOf, errorText } from "./store.js";
 
 /**
  * intec used to review a finished todo in a second agent session. That review is gone; a queue
  * written before the upgrade is folded once, while it is read, so the upgrade neither reports a
  * todo twice nor lets work an old reviewer stopped pass as finished. The old keys are never
- * written back, so the next save drops them.
+ * written back, so the next save drops them. The one thing that outlives the fold is
+ * `legacyReviewer`: a reviewer still running at the upgrade, kept until `todo run` has stopped it.
  */
 
 const OLD_REVIEW_NOTICE = /^review-(agreed|blocked)#\d+$/;
 const OLD_REVIEW_LOCK = /^review-(\d+)\.lock$/;
 const BLOCKED_PREFIX = 'review cũ đã chặn';
 
-/** A reviewer an older intec left open for one todo: its child pid and its Orca terminals. */
-export interface LegacyReviewer {
-  pid?: number;
-  terminals: string[];
-}
-
-/**
- * Kept beside the parsed todo rather than on it, so it is never serialized, sent to the web or
- * printed by `--json`; it lives only as long as the todo object read from the old file.
- */
-const LEGACY_REVIEWERS = new WeakMap<TodoItem, LegacyReviewer>();
+export type { LegacyReviewer } from "./types.js";
 
 /** The reviewer an older intec left open for this todo, until `todo run` stops it. */
 export function legacyReviewerOf(item: TodoItem): LegacyReviewer | null {
-  return LEGACY_REVIEWERS.get(item) ?? null;
+  return item.legacyReviewer ?? null;
 }
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
-function markReported(item: TodoItem, kind: 'done' | 'failed'): void {
-  const key = `${kind}#${item.followUps?.length ?? 0}`;
+function positivePid(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * Reads the `legacyReviewer` intec itself wrote; anything malformed reads as "nothing left to stop"
+ * rather than blocking the queue on a field no person edits.
+ */
+export function parseLegacyReviewer(raw: unknown): LegacyReviewer | undefined {
+  const o = record(raw);
+  if (!o) return undefined;
+  const pid = positivePid(o.pid);
+  const terminals = Array.isArray(o.terminals)
+    ? [...new Set(o.terminals.filter((handle): handle is string => typeof handle === 'string' && handle.length > 0))]
+    : [];
+  if (pid === undefined && terminals.length === 0) return undefined;
+  return { ...(pid === undefined ? {} : { pid }), terminals };
+}
+
+/**
+ * The follow-up round an old review reported in: the follow-ups that already existed when its
+ * last message was written. Without a dated message, the round the todo is in now.
+ */
+function reviewRound(item: TodoItem, review: Record<string, unknown> | null): number {
+  const followUps = item.followUps ?? [];
+  const messages = Array.isArray(review?.messages) ? review.messages : [];
+  let last = Number.NaN;
+  for (const message of messages) {
+    const at = Date.parse(typeof record(message)?.at === 'string' ? (record(message)?.at as string) : '');
+    if (Number.isFinite(at) && (!Number.isFinite(last) || at > last)) last = at;
+  }
+  if (!Number.isFinite(last)) return followUps.length;
+  return followUps.filter((entry) => Date.parse(entry.at) <= last).length;
+}
+
+function markReported(item: TodoItem, key: string): void {
   const notified = item.notified ?? [];
   if (!notified.includes(key)) item.notified = [...notified, key];
 }
 
+/**
+ * Where a person goes from a todo the old review stopped. A preview todo is requeued on its own
+ * worktree by `unblock`; any other todo is `failed`, the one state `todo send` continues on the
+ * same worktree and branch (`unblock` would dispatch it again from scratch).
+ */
 function blockedHint(item: TodoItem, why: string): string {
-  return `${BLOCKED_PREFIX}: ${why}; sửa rồi \`intec todo unblock ${item.id}\``;
+  return item.preview
+    ? `${BLOCKED_PREFIX}: ${why}; sửa trên branch hiện tại rồi \`intec todo unblock ${item.id}\``
+    : `${BLOCKED_PREFIX}: ${why}; sửa tiếp trên branch hiện tại: \`intec todo send ${item.id} "<yêu cầu sửa>"\``;
 }
 
 /**
  * Applies what an old `review` block concluded to the todo that carried it:
- * - a review that already reported (`review-agreed#n` / `review-blocked#n`) marks the matching
- *   `done`/`failed` news as sent, so the plain event does not go out a second time;
- * - a `blocked` review on a `done` todo blocks the todo, so its work never reaches a PR unseen;
- * - a `queued`/`running` review leaves its child and terminals for the next `todo run` to stop,
- *   and the todo counts as reviewed: `done`, with its news marked as sent.
+ * - a review that already reported (`review-agreed#n` / `review-blocked#n`) becomes the matching
+ *   `done#<round>` / `failed#<round>` key, so that news is not sent twice, and the old key is
+ *   dropped, so it can never hide the news of a later round;
+ * - a `blocked` review on a `done` todo stops the todo, so its work never reaches a PR unseen;
+ * - a `queued`/`running` review leaves its child and terminals on `legacyReviewer` for `todo run`
+ *   to stop. Its verdict never reached anyone, so the plain `done` news still goes out.
  */
 export function migrateLegacyReview(raw: Record<string, unknown>, item: TodoItem): void {
-  const notified = item.notified ?? [];
-  if (notified.some((key) => OLD_REVIEW_NOTICE.test(key))) markReported(item, 'done');
-  if (notified.some((key) => key.startsWith('review-blocked#'))) markReported(item, 'failed');
+  const review = record(raw.review);
+  const oldKeys = (item.notified ?? []).filter((key) => OLD_REVIEW_NOTICE.test(key));
+  if (oldKeys.length > 0) {
+    const round = reviewRound(item, review);
+    item.notified = (item.notified ?? []).filter((key) => !OLD_REVIEW_NOTICE.test(key));
+    if (oldKeys.some((key) => key.startsWith('review-agreed#'))) markReported(item, `done#${round}`);
+    if (oldKeys.some((key) => key.startsWith('review-blocked#'))) markReported(item, `failed#${round}`);
+  }
 
   // A preview todo the old review loop blocked keeps its state, with the same way out.
   if (item.state === 'blocked' && item.preview?.blockedReason === 'review'
@@ -66,51 +104,75 @@ export function migrateLegacyReview(raw: Record<string, unknown>, item: TodoItem
     item.preview.blockedMessage = item.error;
   }
 
-  const review = record(raw.review);
   if (!review) return;
   const state = typeof review.state === 'string' ? review.state : '';
   if (state === 'blocked' && item.state === 'done') {
     const why = typeof review.error === 'string' && review.error.trim() ? review.error.trim() : 'không rõ lý do';
-    item.state = 'blocked';
     item.error = blockedHint(item, why);
     if (item.preview) {
+      item.state = 'blocked';
       item.preview.blockedReason = 'review';
       item.preview.blockedMessage = item.error;
+    } else {
+      item.state = 'failed';
     }
     return;
   }
   if (state !== 'queued' && state !== 'running') return;
-  const pid = typeof review.pid === 'number' && Number.isInteger(review.pid) && review.pid > 0 ? review.pid : undefined;
-  const terminals = new Set<string>();
+  const terminals = new Set<string>(item.legacyReviewer?.terminals ?? []);
   if (Array.isArray(review.reviewerTerminals)) {
     for (const handle of review.reviewerTerminals) if (typeof handle === 'string' && handle) terminals.add(handle);
   }
   if (typeof review.reviewerTerminal === 'string' && review.reviewerTerminal) terminals.add(review.reviewerTerminal);
-  LEGACY_REVIEWERS.set(item, { ...(pid === undefined ? {} : { pid }), terminals: [...terminals] });
-  if (item.state === 'done') markReported(item, 'done');
+  const pid = positivePid(review.pid) ?? item.legacyReviewer?.pid;
+  if (pid === undefined && terminals.size === 0) return;
+  item.legacyReviewer = { ...(pid === undefined ? {} : { pid }), terminals: [...terminals] };
 }
 
 /** How the cleanup stops an old review child, injectable so a test never signals a real process. */
 export interface LegacyReviewControl {
   /** Whether a pid still runs this todo's old `intec todo review <id>` child. */
   matches?: (id: number, pid: number) => boolean;
+  /** Whether a pid still exists at all; a pid that is gone needs no proof and no signal. */
+  alive?: (pid: number) => boolean;
   kill?: (pid: number) => void;
+}
+
+const NODE_BINARY = /^node(js)?(\d+)?(\.exe)?$/;
+const INTEC_SCRIPT = /^(cli\.js|intec)$/;
+
+/**
+ * Whether an argv is this todo's old review child: node running intec's `cli.js` (or the `intec`
+ * bin link that points at it) with `todo review <id>`, which is how the old runner started it.
+ */
+export function isOldReviewCommandLine(argv: readonly string[], id: number): boolean {
+  if (argv.length < 4 || !NODE_BINARY.test(path.basename(argv[0]))) return false;
+  for (let index = 1; index + 2 < argv.length; index++) {
+    if (argv[index] !== 'todo' || argv[index + 1] !== 'review' || argv[index + 2] !== String(id)) continue;
+    const script = argv[index - 1];
+    return index >= 2 && INTEC_SCRIPT.test(path.basename(script));
+  }
+  return false;
 }
 
 /**
  * Pids are reused, so a recorded pid alone never proves that a stranger's process is the old review
- * child: `/proc/<pid>/cmdline` has to name `todo review <id>`. Without `/proc` nothing is killed.
+ * child: `/proc/<pid>/cmdline` has to name it. Without `/proc` nothing is proven.
  */
 export function oldReviewChildMatches(id: number, pid: number): boolean {
   try {
-    const parts = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf-8').split('\0').filter(Boolean);
-    const index = parts.indexOf('review');
-    return index > 0
-      && parts[index - 1] === 'todo'
-      && parts[index + 1] === String(id)
-      && parts.some((part) => part.endsWith('cli.js'));
+    return isOldReviewCommandLine(fs.readFileSync(`/proc/${pid}/cmdline`, 'utf-8').split('\0').filter(Boolean), id);
   } catch {
     return false;
+  }
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== 'ESRCH';
   }
 }
 
@@ -127,11 +189,16 @@ function lockHolder(file: string): number | null {
   }
 }
 
+/** Orca's answer for a handle it no longer knows: the terminal is already closed. */
+const TERMINAL_GONE = /not found|no such|unknown terminal|does not exist/i;
+
 /**
  * Stops what an older intec left reviewing: every `review-<id>.lock` names the child that holds it,
- * and a todo read from an old `running` review names its pid and reviewer terminals. A child is
- * only signalled when its command line proves it is that review; the lock goes either way, since
- * nothing takes it any more. Returns the todo ids it cleaned up.
+ * and a todo's `legacyReviewer` names its child and reviewer terminals. A live child is only
+ * signalled when its command line proves it is that review; one that cannot be proven keeps its
+ * lock and its record, so the next pass (or a person) decides. A terminal Orca fails to close
+ * stays recorded and is tried again next pass. What was settled is removed from the todo, so the
+ * caller's next save drops it. Returns the todo ids cleaned up completely.
  */
 export function stopLegacyReviewers(
   home: string,
@@ -142,8 +209,9 @@ export function stopLegacyReviewers(
   control: LegacyReviewControl = {},
 ): number[] {
   const matches = control.matches ?? oldReviewChildMatches;
+  const alive = control.alive ?? pidAlive;
   const kill = control.kill ?? ((pid: number) => process.kill(pid, 'SIGTERM'));
-  const targets = new Map<number, { pids: Set<number>; lock: string | null; reviewer?: LegacyReviewer }>();
+  const targets = new Map<number, { pids: Set<number>; lock: string | null; item?: TodoItem }>();
   const target = (id: number) => {
     let entry = targets.get(id);
     if (!entry) {
@@ -167,35 +235,56 @@ export function stopLegacyReviewers(
     if (holder !== null) entry.pids.add(holder);
   }
   for (const item of queue.items) {
-    const reviewer = LEGACY_REVIEWERS.get(item);
-    if (!reviewer) continue;
+    if (!item.legacyReviewer) continue;
     const entry = target(item.id);
-    entry.reviewer = reviewer;
-    if (reviewer.pid !== undefined) entry.pids.add(reviewer.pid);
-    LEGACY_REVIEWERS.delete(item);
+    entry.item = item;
+    if (item.legacyReviewer.pid !== undefined) entry.pids.add(item.legacyReviewer.pid);
   }
-  for (const [id, entry] of targets) {
+
+  const cleaned: number[] = [];
+  for (const [id, entry] of [...targets].sort(([a], [b]) => a - b)) {
+    const unsettled = new Set<number>();
     for (const pid of entry.pids) {
-      if (pid === process.pid || !matches(id, pid)) continue;
+      if (pid === process.pid || !alive(pid)) continue;
+      if (!matches(id, pid)) {
+        unsettled.add(pid);
+        log(`todo #${id}: pid ${pid} còn chạy nhưng không chứng minh được là review cũ (intec todo review ${id}); `
+          + 'giữ lock, không dừng — tự kiểm rồi xoá review-<id>.lock nếu đúng là tiến trình khác');
+        continue;
+      }
       try {
         kill(pid);
         log(`todo #${id}: đã dừng review cũ pid ${pid} (intec không còn tự review)`);
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'ESRCH') log(`todo #${id}: không dừng được review cũ pid ${pid}: ${errorText(e)}`);
+        if ((e as NodeJS.ErrnoException).code === 'ESRCH') continue;
+        unsettled.add(pid);
+        log(`todo #${id}: không dừng được review cũ pid ${pid}: ${errorText(e)}`);
       }
     }
-    for (const handle of entry.reviewer?.terminals ?? []) {
+    const openTerminals: string[] = [];
+    for (const handle of entry.item?.legacyReviewer?.terminals ?? []) {
       try {
         const out = run(cmd, ['terminal', 'close', '--terminal', handle, '--json']);
         const parsed = out.trim() ? asRecord(JSON.parse(out), 'orca terminal close output') : {};
         if (parsed.ok === false) throw new Error(errorMessageOf(parsed));
       } catch (e) {
-        // A terminal that is already gone is the outcome wanted here.
-        log(`todo #${id}: không đóng được terminal reviewer cũ ${handle}: ${errorText(e)}`);
+        const why = errorText(e);
+        if (TERMINAL_GONE.test(why)) continue;
+        openTerminals.push(handle);
+        log(`todo #${id}: không đóng được terminal reviewer cũ ${handle}, thử lại lượt sau: ${why}`);
       }
     }
-    if (entry.lock) fs.rmSync(entry.lock, { force: true });
-    log(`todo #${id}: đã dọn review cũ (lock, tiến trình, terminal reviewer)`);
+    if (entry.lock && unsettled.size === 0) fs.rmSync(entry.lock, { force: true });
+    if (entry.item) {
+      const own = entry.item.legacyReviewer?.pid;
+      const pid = own !== undefined && unsettled.has(own) ? own : undefined;
+      if (pid === undefined && openTerminals.length === 0) delete entry.item.legacyReviewer;
+      else entry.item.legacyReviewer = { ...(pid === undefined ? {} : { pid }), terminals: openTerminals };
+    }
+    if (unsettled.size === 0 && openTerminals.length === 0) {
+      cleaned.push(id);
+      log(`todo #${id}: đã dọn review cũ (lock, tiến trình, terminal reviewer)`);
+    }
   }
-  return [...targets.keys()].sort((a, b) => a - b);
+  return cleaned;
 }

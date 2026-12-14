@@ -106,7 +106,30 @@ function rejectRunModelFlags(flags: Record<string, string | boolean>): void {
     + 'và defaults — khai ở đó hoặc ở intec web → Cài đặt');
 }
 
+/** Every flag `todo add` reads, plus the global `--home`; the refused ones are named separately. */
+const TODO_ADD_FLAGS: readonly string[] = [
+  'brief-file', 'project', 'agent', 'name', 'after', 'notify-thread', 'skill', 'now', 'verify', 'home', 'help',
+  ...RUN_MODEL_FLAGS, ...REMOVED_REVIEW_FLAGS,
+];
+
+/**
+ * A flag `todo add` does not know is refused instead of ignored. The usual cause is an unquoted
+ * skill: `--skill ak-vibe --beta` leaves `--beta` as a flag of its own, and the todo would run
+ * the skill without it.
+ */
+function rejectUnknownAddFlags(flags: Record<string, string | boolean>): void {
+  const unknown = Object.keys(flags).filter((key) => !TODO_ADD_FLAGS.includes(key));
+  if (unknown.length === 0) return;
+  const named = unknown.map((key) => `--${key}`).join(', ');
+  const skill = typeof flags.skill === 'string' ? flags.skill : null;
+  const hint = skill
+    ? `; nếu đó là đối số của skill, đặt cả skill trong ngoặc kép: --skill "${[skill, ...unknown.map((key) => `--${key}`)].join(' ')}"`
+    : '';
+  throw new Error(`intec todo add không nhận ${named}${hint}`);
+}
+
 function todoAdd(home: string, flags: Record<string, string | boolean>): void {
+  rejectUnknownAddFlags(flags);
   const file = optionalFlag(flags, 'brief-file');
   if (!file) throw new Error(`intec todo add requires --brief-file <f>|-\n\n${TODO_USAGE}`);
   rejectRunModelFlags(flags);
@@ -142,8 +165,11 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
 
 /** Every notify field is explicit, so a script sees them even before the first report. */
 function withNotifyState(item: TodoItem, queue: TodoQueue, registry: ProjectRegistry | null): Record<string, unknown> {
+  // `legacyReviewer` is internal cleanup state of the upgrade, never part of the output.
+  const { legacyReviewer: _legacyReviewer, ...shown } = item;
   return {
-    ...item,
+    ...shown,
+    warning: item.warning ?? null,
     verify: item.verify ?? null,
     verifySlot: item.verifySlot ?? null,
     verifyOut: item.verifyOut ?? null,

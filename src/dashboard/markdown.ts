@@ -51,6 +51,12 @@ export function renderStateMarkdown(snap: Snapshot, options: MarkdownOptions = {
       lines.push('', 'Lỗi:');
       for (const todo of withError) lines.push(`- #${todo.id}: ${todo.error}`);
     }
+    // A warning did not stop the worker, so it is never listed as an error.
+    const withWarning = rows.filter((todo) => todo.warning);
+    if (withWarning.length > 0) {
+      lines.push('', 'Cảnh báo:');
+      for (const todo of withWarning) lines.push(`- #${todo.id}: ${todo.warning}`);
+    }
   } else {
     for (const todo of rows) {
       const model = todo.run?.model ?? todo.runner?.model ?? todo.model ?? 'unconfigured';
@@ -58,6 +64,7 @@ export function renderStateMarkdown(snap: Snapshot, options: MarkdownOptions = {
       const previewNote = todo.preview?.phase ? ` | preview: ${todo.preview.phase}` : '';
       lines.push(`- #${todo.id} [${todo.state}${phase}] ${todo.name} | projects: ${todo.projects.join(', ')} | model: ${model}${previewNote}`);
       if (todo.error) lines.push(`  - error: ${todo.error}`);
+      if (todo.warning) lines.push(`  - warning: ${todo.warning}`);
     }
   }
   lines.push('', '## Projects', '');

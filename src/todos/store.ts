@@ -6,7 +6,7 @@ import { expandHome } from "../paths.js";
 import { acquireFileLock } from "../flock.js";
 import { parsePreviewData, serializePreviewData, type QueuePausedState } from "../preview-lifecycle.js";
 import type { ProjectEntry, ProjectRegistry } from "../projects.js";
-import { migrateLegacyReview } from "./legacy-review.js";
+import { migrateLegacyReview, parseLegacyReviewer } from "./legacy-review.js";
 import { parseOptionalSkillSpec } from "./skill-spec.js";
 import {
   ALLOWED_RUNNERS, DEFAULT_AGENT, DEFAULT_DEFAULTS, DEFAULT_MAX_PARALLEL, DEFAULT_SKILL,
@@ -321,6 +321,8 @@ function parseItemFields(o: Record<string, unknown>, where: string): TodoItem {
   const skill = parseOptionalSkillSpec(o.skill, `${where}.skill`);
   // Written by intec itself at dispatch; read loosely so a hand edit never blocks the queue.
   const ranSkill = optionalString(o.ranSkill);
+  const warning = optionalString(o.warning);
+  const legacyReviewer = parseLegacyReviewer(o.legacyReviewer);
   return {
     id,
     projects: stringList(o.projects, `${where}.projects`),
@@ -360,6 +362,8 @@ function parseItemFields(o: Record<string, unknown>, where: string): TodoItem {
     ...(preview ? { preview } : {}),
     ...(skill ? { skill } : {}),
     ...(ranSkill ? { ranSkill } : {}),
+    ...(warning ? { warning } : {}),
+    ...(legacyReviewer ? { legacyReviewer } : {}),
   };
 }
 
@@ -517,6 +521,8 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.preview ? { preview: serializePreviewData(item.preview) } : {}),
     ...(item.skill ? { skill: item.skill } : {}),
     ...(item.ranSkill ? { ranSkill: item.ranSkill } : {}),
+    ...(item.warning ? { warning: item.warning } : {}),
+    ...(item.legacyReviewer ? { legacyReviewer: item.legacyReviewer } : {}),
   };
 }
 

@@ -3,10 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  SKILL_RPC_ARGS, SKILL_RPC_REQUEST, explicitPiAgentDir, loadSkills, parseGetCommands, readSkillCache, skillsCachePath,
+  SKILL_ERROR_TTL_MS, SKILL_RPC_ARGS, SKILL_RPC_REQUEST, defaultSkillRunAsync, explicitPiAgentDir, loadSkills,
+  loadSkillsAsync, parseGetCommands, readSkillCache, skillsCachePath,
   type SkillCatalogue,
 } from '../src/dashboard/skills.js';
-import { chooseWorkerSkill, parseSkillSpec } from '../src/todos.js';
+import { chooseWorkerSkill, parseSkillSpec, prefetchSkillCatalogues, saveTodos, type TodoItem } from '../src/todos.js';
+import { registryPath } from '../src/projects.js';
 import { fakeSkillRun, getCommandsStdout, type FakeSkill } from './fixtures/pi-skills.js';
 
 let home: string;
@@ -171,14 +173,13 @@ describe('chooseWorkerSkill', () => {
     }
   });
 
-  it('refreshes a cached list that misses the skill before deciding', () => {
-    const asked: boolean[] = [];
-    const choice = chooseWorkerSkill({ spec: 'ak-new', source: 'todo' }, '/repo', (_cwd, refresh) => {
-      asked.push(refresh);
-      return refresh ? catalogue([{ name: 'ak-new' }]) : catalogue([{ name: 'ak-cook' }], { cached: true });
-    }, 1);
-    expect(asked).toEqual([false, true]);
-    expect(choice.spec).toBe('ak-new');
+  it('only looks the catalogue up, never asking pi again itself', () => {
+    const asked: string[] = [];
+    expect(() => chooseWorkerSkill({ spec: 'ak-new', source: 'todo' }, '/repo', (cwd) => {
+      asked.push(cwd);
+      return catalogue([{ name: 'ak-cook' }], { cached: true });
+    }, 1)).toThrow(/skill "ak-new"/);
+    expect(asked).toEqual(['/repo']);
   });
 
   it('starts the worker with a warning when the catalogue cannot be read', () => {
@@ -193,5 +194,114 @@ describe('chooseWorkerSkill', () => {
       () => catalogue([{ name: 'ak-cook', scope: 'project', path: '/repo/.pi/skills/ak-cook/SKILL.md' }]), 1);
     expect(choice.spec).toBe('ak-cook');
     expect(choice.warnings.join()).toMatch(/\/repo\/.pi\/skills\/ak-cook\/SKILL.md \(scope project\)/);
+  });
+});
+
+describe('prefetchSkillCatalogues', () => {
+  const todo = (id: number, skill?: string): TodoItem => ({
+    id, projects: ['be'], agent: 'pi', model: null, effort: null, name: `job-${id}`, brief: 'Objective: x', after: [],
+    state: 'ready', createdAt: '2026-12-15T00:00:00.000Z', worktreePath: null, orcaSessionId: null, operationId: null,
+    branch: null, error: null, ...(skill ? { skill } : {}),
+  });
+  beforeEach(() => {
+    fs.mkdirSync(path.dirname(registryPath(home)), { recursive: true });
+    fs.writeFileSync(registryPath(home), `version: 1\nsessions:\n  - { name: be, cwd: ${JSON.stringify(project)}, role: dev }\n`);
+  });
+
+  it('reads each project directory once and refreshes a cached list that misses a wanted skill', () => {
+    let installed: FakeSkill[] = [{ name: 'ak-cook' }];
+    const pi = fakeSkillRun(() => installed);
+    saveTodos(home, { version: 1, maxParallel: 2, items: [todo(1, 'ak-cook'), todo(2, 'ak-cook')] });
+    const all = (queue: { items: TodoItem[] }) => queue.items;
+    prefetchSkillCatalogues(home, { skillRun: pi.run }, all);
+    expect(pi.calls).toHaveLength(1);
+
+    installed = [{ name: 'ak-cook' }, { name: 'ak-new' }];
+    saveTodos(home, { version: 1, maxParallel: 2, items: [todo(1, 'ak-cook'), todo(2, 'ak-new')] });
+    const lookup = prefetchSkillCatalogues(home, { skillRun: pi.run }, all);
+    expect(pi.calls).toHaveLength(2);
+    expect(lookup(project).skills.map((s) => s.name)).toEqual(['ak-cook', 'ak-new']);
+    // A lookup after the prefetch never starts pi.
+    lookup(project);
+    expect(pi.calls).toHaveLength(2);
+  });
+
+  it('answers a directory it did not read with an unchecked catalogue instead of starting pi', () => {
+    const pi = fakeSkillRun();
+    saveTodos(home, { version: 1, maxParallel: 2, items: [todo(1)] });
+    const lookup = prefetchSkillCatalogues(home, { skillRun: pi.run }, () => []);
+    expect(pi.calls).toHaveLength(0);
+    expect(lookup(project).error).toMatch(/chưa được đọc trước khi giao/);
+  });
+});
+
+describe('loadSkillsAsync', () => {
+  it('shares one pi call between concurrent requests for the same directory', async () => {
+    const calls: string[] = [];
+    let answer: (stdout: string) => void = () => {};
+    const run = (_cmd: string, _args: string[], options: { cwd: string }) => {
+      calls.push(options.cwd);
+      return new Promise<string>((resolve) => { answer = resolve; });
+    };
+    const first = loadSkillsAsync({ home, cwd: project, run, env: {} });
+    const second = loadSkillsAsync({ home, cwd: project, run, env: {} });
+    await Promise.resolve();
+    answer(getCommandsStdout([{ name: 'ak-cook' }]));
+    const [a, b] = await Promise.all([first, second]);
+    expect(calls).toEqual([project]);
+    expect(a.skills.map((s) => s.name)).toEqual(['ak-cook']);
+    expect(b).toEqual(a);
+    expect((await loadSkillsAsync({ home, cwd: project, run, env: {} })).cached).toBe(true);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('remembers a failed pi call for a short while, unless asked to refresh', async () => {
+    let now = Date.parse('2026-12-15T00:00:00Z');
+    let calls = 0;
+    const run = async () => {
+      calls++;
+      throw new Error('pi: command not found');
+    };
+    const first = await loadSkillsAsync({ home, cwd: project, run, env: {}, now: () => now });
+    expect(first.error).toMatch(/pi: command not found/);
+    expect((await loadSkillsAsync({ home, cwd: project, run, env: {}, now: () => now })).error).toMatch(/command not found/);
+    // The sync loader of the same process shares the memory of the failure.
+    expect(loadSkills({ home, cwd: project, env: {}, now: () => now, run: () => { throw new Error('unexpected'); } }).error)
+      .toMatch(/command not found/);
+    expect(calls).toBe(1);
+    await loadSkillsAsync({ home, cwd: project, run, env: {}, now: () => now, refresh: true });
+    expect(calls).toBe(2);
+    now += SKILL_ERROR_TTL_MS + 1;
+    await loadSkillsAsync({ home, cwd: project, run, env: {}, now: () => now });
+    expect(calls).toBe(3);
+    expect(readSkillCache(home, project)).toBeNull();
+  });
+});
+
+describe('defaultSkillRunAsync', () => {
+  const node = process.execPath;
+  const options = (timeoutMs: number) => ({ cwd: project, input: SKILL_RPC_REQUEST, env: process.env, timeoutMs });
+
+  it('takes the reply as soon as it is printed and stops a pi that keeps running', async () => {
+    const reply = getCommandsStdout([{ name: 'ak-cook' }]);
+    const script = `process.stdout.write(${JSON.stringify(reply)}); setInterval(() => {}, 1000);`;
+    const started = Date.now();
+    const stdout = await defaultSkillRunAsync(node, ['-e', script], options(30_000));
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(parseGetCommands(stdout).map((s) => s.name)).toEqual(['ak-cook']);
+  });
+
+  it('kills a child that never answers once the timeout passes', async () => {
+    const pidFile = path.join(home, 'child.pid');
+    const script = `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+    await expect(defaultSkillRunAsync(node, ['-e', script], options(500))).rejects.toThrow(/timed out after 500 ms/);
+    const pid = Number(fs.readFileSync(pidFile, 'utf-8'));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it('reports a pi that exits without output', async () => {
+    await expect(defaultSkillRunAsync(node, ['-e', 'process.stderr.write("no pi here"); process.exit(3)'], options(10_000)))
+      .rejects.toThrow(/no pi here/);
   });
 });

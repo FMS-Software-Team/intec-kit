@@ -281,7 +281,7 @@ lập runner: `runner: "pi"` là một field, không phải hình dạng riêng 
 
 | lệnh | tác dụng |
 |---|---|
-| `intec todo add --brief-file <f>\|- --project a[,b]` | xếp một brief đã chốt; alias đầu là repo chính, các alias sau là repo phụ. Thêm `--agent`, `--name`, `--after 1,2`, `--notify-thread <id>`, `--skill "<tên> [--đối-số]"` (ghi đè `runner.skill`/`defaults.skill`), `--now`. **Từ chối** `--model`, `--effort` (exit ≠ 0): model/effort đọc lúc chạy từ `projects.yaml` + `defaults`. Cũng từ chối các cờ của review hai phiên đã bỏ (`--review`, `--review-rounds`, `--review-agent`, `--review-model`, `--review-effort`, `--review-timeout`) để script cũ không tưởng review vẫn chạy |
+| `intec todo add --brief-file <f>\|- --project a[,b]` | xếp một brief đã chốt; alias đầu là repo chính, các alias sau là repo phụ. Thêm `--agent`, `--name`, `--after 1,2`, `--notify-thread <id>`, `--skill "<tên> [--đối-số]"` (ghi đè `runner.skill`/`defaults.skill`), `--now`. **Từ chối** `--model`, `--effort` (exit ≠ 0): model/effort đọc lúc chạy từ `projects.yaml` + `defaults`. Cũng từ chối các cờ của review hai phiên đã bỏ (`--review`, `--review-rounds`, `--review-agent`, `--review-model`, `--review-effort`, `--review-timeout`) để script cũ không tưởng review vẫn chạy, và mọi cờ lạ (vd `--skill ak-vibe --beta` không ngoặc kép để `--beta` lọt ra ngoài) |
 | `intec todo list [--json] [--all]` | xem queue; mặc định ẩn `approved`/`cancelled`. Todo có agent đang chờ người hiện `running (chờ bạn)` theo lượt đồng bộ gần nhất |
 | `intec todo ask [--json]` | đồng bộ với Orca rồi liệt kê các agent đang chờ bạn (`blocked`/`waiting` trong `orca agent list`), kèm tin nhắn cuối của agent (thường là câu hỏi) và lệnh trả lời |
 | `intec todo reply <id> <câu trả lời>` / `--text-file <f>\|-` | gõ câu trả lời vào terminal của agent trong worktree todo (`orca terminal send --enter`) như người ngồi trước bàn phím; báo lỗi nếu không có hoặc có nhiều hơn một terminal agent đang mở |
@@ -431,9 +431,14 @@ Trước khi tạo worktree, intec tra tên skill trong catalogue mà pi trả c
 
 - skill do người đặt (todo, dự án, `defaults`) mà pi không có ⇒ todo `failed` với lỗi nêu nguồn cấu hình,
   không spawn worker;
-- máy chưa cài skill mặc định `ak-vibe` ⇒ chạy `ak-cook` kèm cảnh báo trên `error` của todo;
+- máy chưa cài skill mặc định `ak-vibe` ⇒ chạy `ak-cook` kèm cảnh báo (nêu rõ nếu cả `ak-cook` cũng không có);
 - không đọc được catalogue ⇒ vẫn chạy, kèm cảnh báo;
 - skill nằm trong `<repo>/.pi/skills` che bản cài chung cùng tên ⇒ chạy, kèm cảnh báo.
+
+Cảnh báo nằm ở trường `warning` của todo (không phải `error`, vì worker vẫn chạy), hiện trong
+`todo list --json`, `/api/state`, `GET /api/todos/:id` và ô cảnh báo màu attention trong drawer.
+pi mất vài giây để trả catalogue nên mỗi lượt `todo run` đọc sẵn catalogue trước khi giữ khoá queue;
+`GET /api/skills` gọi pi bất đồng bộ, gộp các request cùng thư mục và nhớ lần gọi lỗi trong 5 phút.
 
 Skill thật của lần giao được ghi vào `ranSkill`, để sửa cấu hình sau đó không viết lại lịch sử và notify
 biết todo nào đã tự mở PR. Lượt `intec todo send` luôn dùng `/skill:ak-cook` (làm tiếp trên cùng branch)
@@ -441,8 +446,12 @@ dù todo bắt đầu bằng skill nào. Prompt còn dặn worker dùng đúng w
 có `preview:` thì mở PR dạng draft để intec chuyển sang ready sau khi preview pass.
 
 Queue do bản còn review hai phiên ghi vẫn đọc được: khối review cũ của từng todo chỉ được đọc một lần để
-chuyển đổi (không báo trùng `done`, review đã chặn thì todo thành `blocked` kèm gợi ý `unblock`, tiến trình
-review nền cũ bị dừng ở lượt `todo run` kế), rồi rơi ở lần ghi sau; chi tiết ở
+chuyển đổi (tin `review-agreed`/`review-blocked` đã gửi thành `done`/`failed` của đúng vòng nên không báo trùng
+mà cũng không che tin của vòng sau; review đã chặn thì todo thành `failed` kèm gợi ý
+`intec todo send <id> "<yêu cầu sửa>"` để sửa tiếp trên branch cũ, todo có preview thì `blocked` kèm gợi ý
+`unblock`; review đang chạy dở không được tính là đã báo, tiến trình và terminal reviewer của nó được giữ
+trong `legacyReviewer` tới khi lượt `todo run` dừng xong — pid không chứng minh được là `intec todo review <id>`
+thì giữ nguyên lock và ghi log, không kill), rồi rơi ở lần ghi sau; chi tiết ở
 [src/todos/legacy-review.ts](src/todos/legacy-review.ts).
 
 Cách giao dùng đúng lệnh Orca của skill: `worktree create --repo id:<id> --name <name> --no-parent` cho từng repo phụ (`--setup skip`, không agent), rồi repo chính kèm `--agent/--model/--effort/--prompt "/skill:<skill>\n\n<ghi chú chạy không người trông>\n\n<ngữ cảnh worker>\n\n<brief + worktree repo phụ>"` ([buildStartPrompt](src/todos/orca.ts)). Ghi chú đó dặn agent tự quyết, ghi giả định vào báo cáo, và chỉ dừng hỏi khi thật sự bị chặn; câu hỏi khi đó hiện ở `intec todo ask`. Giao xong khi `result.launch.prompt.outcome` là `handed-to-terminal` hoặc `journaled`; mất phản hồi thì replay đúng lệnh cũ với `--retry-launch <operationId>`; lỗi khác thì đánh `failed` kèm nguyên văn lỗi và không tự retry.

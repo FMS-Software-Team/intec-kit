@@ -256,6 +256,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
       ...(todo.branch ? [`- Branch: ${todo.branch}`] : []),
       ...(todo.worktreePath ? [`- Worktree: ${todo.worktreePath}`] : []),
       ...(todo.error ? [`- Error: ${todo.error}`] : []),
+      ...(todo.warning ? [`- Warning: ${todo.warning}`] : []),
       '',
       '## Brief',
       todo.brief,
@@ -330,6 +331,19 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
               {todo.error ? <div className="mt-1 text-xs text-danger">{todo.error}</div> : null}
             </div>
           </section>
+
+          {todo.warning ? (
+            <section
+              className="rounded-lg border border-attention/40 bg-attention/10 px-3 py-2.5 text-xs"
+              data-testid="todo-warning"
+            >
+              <div className="flex items-center gap-1.5 font-semibold text-attention">
+                <AlertTriangle size={13} className="shrink-0" />
+                Cảnh báo khi giao
+              </div>
+              <p className="mt-1 break-words text-ink-dim">{todo.warning}</p>
+            </section>
+          ) : null}
 
           {todo.notifyError ? (
             <section className="rounded-lg border border-attention/40 bg-attention/10 px-3 py-2.5 text-xs">

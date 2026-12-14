@@ -11,7 +11,7 @@ import type { HostMemory } from "../memory.js";
 import type { LoginLimiter } from "./auth.js";
 import type { WebMode, WebState } from "./daemon.js";
 import type { ModelRun } from "./models.js";
-import type { SkillRun } from "./skills.js";
+import type { SkillRunAsync } from "./skills.js";
 import { orcaSuggestions, projectViews, type GitRun, type ProjectSuggestion, type ProjectView } from "./projects-api.js";
 import { isStale, listRuns, minutesSince, type RunState } from "./runs.js";
 import type { TodoRunnerSettings, TodoSendSettings } from "./runner.js";
@@ -198,7 +198,7 @@ export interface ServerOptions {
   piCommand?: string;
   modelRun?: ModelRun;
   /** Test seam: the `pi --mode rpc` call behind `/api/skills`. */
-  skillRun?: SkillRun;
+  skillRun?: SkillRunAsync;
   git?: GitRun;
   pollMs?: number;
   now?: () => number;
@@ -310,8 +310,10 @@ export function buildSnapshot(deps: SnapshotDeps): Snapshot {
     const r = runById.get(item.id) ?? null;
     const agent = item.worktreePath ? findAgent(agents, item.worktreePath) : undefined;
     const last = r?.lastActivity?.at ?? null;
+    // `legacyReviewer` is internal cleanup state of the upgrade, never part of the view.
+    const { legacyReviewer: _legacyReviewer, ...view } = item;
     return {
-      ...item,
+      ...view,
       run: r,
       runner: resolveRunner(reg, item, queue ?? { defaults: undefined }),
       stale: r ? isStale(r, now()) : false,

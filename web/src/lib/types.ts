@@ -192,6 +192,8 @@ export interface TodoView {
   skill?: string | null;
   /** Skill the last dispatch started with. */
   ranSkill?: string | null;
+  /** What the last dispatch looked twice at without stopping the worker; not an error. */
+  warning?: string | null;
   stale: boolean;
   staleMinutes: number | null;
   agentState: string | null;

@@ -244,20 +244,23 @@ export const UNATTENDED_NOTE = [
 export interface StartPromptOptions {
   /** `<name> [--arg …]` the worker starts with; the built-in default when absent. */
   skill?: string;
-  /** The project runs intec's preview, which turns a draft PR ready once the preview passes. */
-  preview?: boolean;
+  /**
+   * Base branch of the project's preview PR; set only when the project runs intec's preview,
+   * which turns a draft PR ready once the preview passes.
+   */
+  previewBase?: string;
 }
 
 /**
  * Where the worker works and how it may go faster, whatever skill it runs. The worktree line
  * exists because a skill that sets up its own worktree would leave intec watching an empty one.
  */
-export function workerContextLines(options: { preview?: boolean } = {}): string[] {
+export function workerContextLines(options: { previewBase?: string } = {}): string[] {
   return [
     'Ngữ cảnh worker:',
     '- Dùng worktree và branch hiện tại mà intec đã tạo cho todo này; không tạo worktree hay branch mới.',
-    ...(options.preview
-      ? ['- Nếu mở PR thì mở dạng draft; intec chuyển PR sang ready sau khi preview pass.']
+    ...(options.previewBase
+      ? [`- Nếu mở PR thì mở PR dạng draft nhắm vào \`${options.previewBase}\`; intec chuyển PR sang ready sau khi preview pass.`]
       : []),
     '- pi-subagents: dùng subagent `scout` dò code trước khi sửa; tách việc độc lập cho subagent `worker` khi các file không chồng nhau;',
     '  chạy subagent `reviewer` (ngữ cảnh mới) soát thay đổi trước khi báo xong.',
@@ -276,7 +279,7 @@ export function buildStartPrompt(
 ): string {
   const parts = [
     skillCommandLine(options.skill ?? DEFAULT_SKILL), '', UNATTENDED_NOTE, '',
-    ...workerContextLines({ preview: options.preview }),
+    ...workerContextLines({ previewBase: options.previewBase }),
   ];
   // Only a project that stops finished workers needs a marker: it is how the worker's own session
   // is later told apart from every subagent and fixer that shares the worktree.
@@ -307,29 +310,37 @@ export function sessionMarkerOf(item: Pick<TodoItem, 'id' | 'createdAt'>): strin
   return `[intec todo ${item.id} nonce ${sessionNonceOf(item)}]`;
 }
 
+/** The skill catalogue of one project directory, already in memory. */
+export type SkillLookup = (cwd: string) => SkillCatalogue;
+
 export interface DispatchContext {
   home: string;
   cmd: string;
   run: OrcaRun;
   registry: ProjectRegistry;
   repos: OrcaRepo[];
-  /** The skills pi would load in `cwd`: cached, or read fresh when `refresh` is set. */
-  skills: (cwd: string, refresh: boolean) => SkillCatalogue;
+  /** The skills pi would load in `cwd`, read before the queue lock was taken. */
+  skills: SkillLookup;
 }
 
+/**
+ * Reads the skills pi would load in `cwd`: cached, or asked of pi when `refresh` is set or the
+ * cache is stale. It may start pi for seconds, so it is only called while no queue lock is held.
+ */
+export function skillCatalogueLoader(home: string, options: RunOptions): (cwd: string, refresh: boolean) => SkillCatalogue {
+  return (cwd, refresh) => loadSkills({
+    home, cwd, refresh, run: options.skillRun, agentDir: explicitPiAgentDir(home),
+    command: options.piCommand || process.env.INTEC_PI_COMMAND || resolvePiExecutable() || 'pi',
+  });
+}
 
-
-export function makeContext(home: string, options: RunOptions): DispatchContext {
+export function makeContext(home: string, options: RunOptions, skills: SkillLookup): DispatchContext {
   const registry = loadRegistry(home);
   if (!registry) {
     throw new Error(`no project registry at ${registryPath(home)} — add projects with: intec project add <name> --cwd <path>`);
   }
   const cmd = options.cmd ?? orcaCommand();
   const run = options.run ?? execOrca;
-  const skills = (cwd: string, refresh: boolean): SkillCatalogue => loadSkills({
-    home, cwd, refresh, run: options.skillRun, agentDir: explicitPiAgentDir(home),
-    command: options.piCommand || process.env.INTEC_PI_COMMAND || resolvePiExecutable() || 'pi',
-  });
   return { home, cmd, run, registry, repos: listOrcaRepos(cmd, run), skills };
 }
 

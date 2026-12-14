@@ -25,7 +25,8 @@ import {
 } from "./store.js";
 import {
   NEEDS_INPUT_AGENT_STATES, admissionFor, buildStartPrompt, capacityContext,
-  clearStaleVerifyMarkers, countActive, defaultGitStatus, findAgent, launchWithReplay, listAgents,makeContext, ownAgentTerminals, registryFor, requireDelivered, sessionMarkerOf,
+  clearStaleVerifyMarkers, countActive, defaultGitStatus, findAgent, launchWithReplay, listAgents, makeContext, ownAgentTerminals, registryFor, requireDelivered, sessionMarkerOf,
+  skillCatalogueLoader, type SkillLookup,
   sessionNonceOf, verifyConfigOf, verifyDeps, withinSendGrace,
   type AgentRow, type DispatchContext, type ExtraRepo, type WorktreeChanges, type WorktreeLaunch,
 } from "./orca.js";
@@ -34,6 +35,8 @@ import { stopLegacyReviewers } from "./legacy-review.js";
 import { deliverSend, type SendContext } from "./interact.js";
 import { skillNameOf } from "./skill-spec.js";
 import type { SkillCatalogue } from "../dashboard/skills.js";
+import { expandHome } from "../paths.js";
+import { loadRegistry } from "../projects.js";
 
 /** Untracked `plans/` output is the one thing a worker may leave behind (R8). */
 export function worktreeChanges(worktree: string | null, gitStatus: (path: string) => string = defaultGitStatus): WorktreeChanges {
@@ -54,7 +57,7 @@ export function worktreeChanges(worktree: string | null, gitStatus: (path: strin
 export interface WorkerSkillChoice {
   /** `<name> [--arg …]` the worker is started with. */
   spec: string;
-  /** Reasons to look twice that do not stop the run; recorded on the todo's `error`. */
+  /** Reasons to look twice that do not stop the run; recorded on the todo's `warning`. */
   warnings: string[];
 }
 
@@ -69,22 +72,18 @@ const SKILL_SOURCE_LABEL: Record<ResolvedSkill['source'], string> = {
  * Checks the resolved skill against pi's catalogue for the project directory before anything is
  * spawned. A skill a person configured and pi does not have fails the todo; the built-in default
  * falls back to {@link FALLBACK_SKILL}. A catalogue that cannot be read never blocks: the worker
- * still starts, with a warning. A cached list that misses the skill is refreshed once before the
- * verdict, because the skill may have been installed after the cache was written.
+ * still starts, with a warning. The catalogue was read (and refreshed when a cached list missed
+ * the skill) before the queue lock, by {@link prefetchSkillCatalogues}; this only looks it up.
  */
 export function chooseWorkerSkill(
   resolved: ResolvedSkill,
   cwd: string,
-  lookup: (cwd: string, refresh: boolean) => SkillCatalogue,
+  lookup: SkillLookup,
   todoId: number,
 ): WorkerSkillChoice {
   const name = skillNameOf(resolved.spec);
-  let catalogue = lookup(cwd, false);
-  let found = catalogue.skills.find((skill) => skill.name === name);
-  if (!found && catalogue.cached) {
-    catalogue = lookup(cwd, true);
-    found = catalogue.skills.find((skill) => skill.name === name);
-  }
+  const catalogue = lookup(cwd);
+  const found = catalogue.skills.find((skill) => skill.name === name);
   if (!found && catalogue.error) {
     return {
       spec: resolved.spec,
@@ -93,10 +92,13 @@ export function chooseWorkerSkill(
   }
   if (!found) {
     if (resolved.source === 'builtin') {
-      return {
-        spec: FALLBACK_SKILL,
-        warnings: [`skill mặc định "${name}" chưa cài trong pi ở ${cwd}; chạy /skill:${FALLBACK_SKILL} thay thế`],
-      };
+      const warnings = [`skill mặc định "${name}" chưa cài trong pi ở ${cwd}; chạy /skill:${FALLBACK_SKILL} thay thế`];
+      const fallback = skillNameOf(FALLBACK_SKILL);
+      if (!catalogue.skills.some((skill) => skill.name === fallback)) {
+        warnings.push(`cả "${fallback}" cũng không có trong catalogue pi ở ${cwd}: worker sẽ không nạp được skill nào; `
+          + 'cài intec-kit (hoặc đặt runner.skill/defaults.skill) cho pi');
+      }
+      return { spec: FALLBACK_SKILL, warnings };
     }
     throw new Error(`skill "${name}" (${SKILL_SOURCE_LABEL[resolved.source]}) không có trong catalogue pi ở ${cwd}; `
       + `cài skill hoặc sửa cấu hình rồi chạy lại: intec todo retry ${todoId}`);
@@ -106,6 +108,64 @@ export function chooseWorkerSkill(
     warnings.push(`skill "${name}" lấy từ ${found.path ?? '.pi/skills của dự án'} (scope project), che bản cài chung cùng tên nếu có`);
   }
   return { spec: resolved.spec, warnings };
+}
+
+/** What a lookup answers for a directory nobody read before the lock: unchecked, so a warning. */
+function unreadCatalogue(cwd: string): SkillCatalogue {
+  return {
+    cwd,
+    fetchedAt: new Date(0).toISOString(),
+    error: 'catalogue chưa được đọc trước khi giao (todo đổi trong lúc lượt này chạy); lượt sau sẽ kiểm',
+    skills: [],
+    cached: false,
+  };
+}
+
+/**
+ * Reads, without the queue lock, the skill catalogue of every project directory the todos picked
+ * from an unlocked read of the queue may be dispatched in: once per directory, and once more,
+ * fresh, when a cached list lacks a skill one of them resolves to (it may have been installed
+ * since). pi is never started while the lock is held; the lock-holding dispatch only looks the
+ * answer up. A queue or registry that cannot be read here yields an empty lookup: the locked pass
+ * reports that error itself.
+ */
+export function prefetchSkillCatalogues(
+  home: string,
+  options: RunOptions,
+  pick: (queue: TodoQueue) => TodoItem[],
+  log: (line: string) => void = () => {},
+): SkillLookup {
+  const byCwd = new Map<string, SkillCatalogue>();
+  const lookup: SkillLookup = (cwd) => byCwd.get(path.resolve(cwd)) ?? unreadCatalogue(path.resolve(cwd));
+  let queue: TodoQueue;
+  let registry: ProjectRegistry | null;
+  try {
+    queue = loadTodos(home);
+    registry = loadRegistry(home);
+  } catch (e) {
+    log(`không đọc trước được catalogue skill: ${errorText(e)}`);
+    return lookup;
+  }
+  if (!registry) return lookup;
+  const wanted = new Map<string, Set<string>>();
+  for (const item of pick(queue)) {
+    const entry = registry.sessions.find((session) => session.name === item.projects[0]);
+    if (!entry) continue;
+    const cwd = path.resolve(expandHome(entry.cwd, home));
+    const names = wanted.get(cwd) ?? new Set<string>();
+    const resolved = resolveSkill(registry, item, queue);
+    names.add(skillNameOf(resolved.spec));
+    if (resolved.source === 'builtin') names.add(skillNameOf(FALLBACK_SKILL));
+    wanted.set(cwd, names);
+  }
+  const load = skillCatalogueLoader(home, options);
+  for (const [cwd, names] of wanted) {
+    let catalogue = load(cwd, false);
+    const missing = [...names].some((name) => !catalogue.skills.some((skill) => skill.name === name));
+    if (missing && catalogue.cached && !catalogue.error) catalogue = load(cwd, true);
+    byCwd.set(cwd, catalogue);
+  }
+  return lookup;
 }
 
 /** One dispatch path for both `run` and `--now`. Throws after recording a failure. */
@@ -119,12 +179,14 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
   item.effort = effective.effort;
   item.state = 'dispatching';
   item.error = null;
+  item.warning = null;
   item.ranSkill = null;
   saveTodos(ctx.home, queue);
   try {
     const resolved = resolveProjects(ctx.registry, item.projects, ctx.home, ctx.repos);
     // Before any worktree exists: a skill pi cannot load must fail the todo, not start a worker.
     const skill = chooseWorkerSkill(resolveSkill(ctx.registry, item, queue), resolved[0].cwd, ctx.skills, item.id);
+    item.warning = skill.warnings.length ? skill.warnings.join('; ') : null;
     const extras: ExtraRepo[] = [];
     for (const project of resolved.slice(1)) {
       let created: WorktreeLaunch;
@@ -155,8 +217,8 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
     // A project that stops finished workers gets a marker in the prompt, so the worker's own
     // session can be told apart from every subagent and fixer sharing the worktree.
     const marker = stopPolicyOf(ctx.registry, item.projects[0]).stopAfterDone ? sessionMarkerOf(item) : undefined;
-    const preview = Boolean(projectPreviewConfigOf(ctx.registry, item));
-    args.push('--prompt', buildStartPrompt(item.brief, extras, marker, { skill: skill.spec, preview }), '--json');
+    const previewBase = projectPreviewConfigOf(ctx.registry, item)?.base;
+    args.push('--prompt', buildStartPrompt(item.brief, extras, marker, { skill: skill.spec, previewBase }), '--json');
     // What this run starts with, kept so a later config edit cannot rewrite it.
     item.ranSkill = skill.spec;
 
@@ -169,7 +231,6 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
     if (!launched.worktreePath) throw new Error('Orca returned no worktree path for the main repo');
     requireDelivered(launched, 'Orca created the worktree but the brief');
     item.state = 'running';
-    item.error = skill.warnings.length ? skill.warnings.join('; ') : null;
     saveTodos(ctx.home, queue);
   } catch (e) {
     item.state = 'failed';
@@ -501,6 +562,7 @@ function fillSlots(
   options: RunOptions,
   report: RunReport,
   log: (line: string) => void,
+  skills: SkillLookup,
 ): void {
   if (isQueuePausedFor(queue)) return;
   let free = Math.max(0, queue.maxParallel - countActive(queue.items));
@@ -509,7 +571,7 @@ function fillSlots(
     .filter((item) => isEligible(item, queue.items) && !isQueuePausedFor(queue, item.projects[0]))
     .sort((a, b) => ((b.priority ?? 0) - (a.priority ?? 0)) || (a.id - b.id));
   if (eligible.length === 0) return;
-  const ctx = makeContext(home, options);
+  const ctx = makeContext(home, options, skills);
   const capacity = capacityContext(home, options, log);
   for (const item of eligible) {
     if (free <= 0) break;
@@ -621,6 +683,9 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
       maxParallel: DEFAULT_MAX_PARALLEL, active: 0, completed: [], interrupted: [], blocked: [], dispatched: [],
     };
   }
+  // pi takes seconds to list skills, so every catalogue this pass may need is read before the lock.
+  const skills = prefetchSkillCatalogues(home, options, (queue) => (isQueuePausedFor(queue) ? [] : queue.items
+    .filter((item) => isEligible(item, queue.items) && !isQueuePausedFor(queue, item.projects[0]))), log);
   const pass = withLock(home, () => {
     const queue = loadTodos(home);
     const report: RunReport = {
@@ -655,7 +720,7 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
     });
     saveTodos(home, queue);
     flushPendingSends(home, queue, options, report, log);
-    fillSlots(home, queue, options, report, log);
+    fillSlots(home, queue, options, report, log, skills);
     report.active = countActive(queue.items);
     saveTodos(home, queue);
     persistBundlesForCompleted(home, queue, report.completed, now);
@@ -850,6 +915,7 @@ export function verifyTodo(home: string, id: number, options: RunOptions = {}): 
 /** `--now`: dispatch one item and ignore the slot count. */
 export function dispatchNow(home: string, id: number, options: RunOptions = {}): TodoItem {
   const log = options.log ?? (() => {});
+  const skills = prefetchSkillCatalogues(home, options, (queue) => queue.items.filter((item) => item.id === id), log);
   const release = acquireLock(home);
   try {
     const queue = loadTodos(home);
@@ -874,7 +940,7 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
       return item;
     }
     warnLegacyModelFields(home, item, log);
-    dispatchItem(queue, item, makeContext(home, options));
+    dispatchItem(queue, item, makeContext(home, options, skills));
     log(`dispatched #${id} via --now`);
     return item;
   } finally {

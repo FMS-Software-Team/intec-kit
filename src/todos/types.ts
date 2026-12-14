@@ -145,6 +145,22 @@ export interface TodoItem {
    * cannot rewrite what this run did. Absent on a todo dispatched before skills were chosen.
    */
   ranSkill?: string | null;
+  /**
+   * Why the last dispatch looked twice without stopping (catalogue unreadable, fallback skill, a
+   * project skill shadowing the installed one). Not an error: the worker runs. Cleared per dispatch.
+   */
+  warning?: string | null;
+  /**
+   * A reviewer an intec before the review removal left running for this todo, kept until
+   * `todo run` has stopped it. Internal: never shown on the web, in `--json` or the AX view.
+   */
+  legacyReviewer?: LegacyReviewer;
+}
+
+/** The child pid and Orca terminals of a reviewer an older intec started for one todo. */
+export interface LegacyReviewer {
+  pid?: number;
+  terminals: string[];
 }
 
 /** How many failed sends one event may cost before the queue stops retrying it. */

@@ -937,6 +937,29 @@ describe('http surface', () => {
     expect(await llms.text()).toContain('# intec web');
   });
 
+  it('shows a dispatch warning as a warning, never as an error, and hides the old reviewer', async () => {
+    seedProjects();
+    seedQueue();
+    const queue = loadTodos(home);
+    queue.items[0].warning = 'skill mặc định "ak-vibe" chưa cài trong pi; chạy /skill:ak-cook thay thế';
+    queue.items[0].legacyReviewer = { pid: 4242, terminals: ['term-rev-1'] };
+    saveTodos(home, queue);
+    const handle = await start();
+    const snapshotMd = await (await get(handle, '/api/state.md')).text();
+    expect(snapshotMd).toContain('  - warning: skill mặc định "ak-vibe" chưa cài');
+    expect(snapshotMd).not.toContain('error: skill mặc định');
+    expect(snapshotMd).not.toContain('Lỗi:');
+    const state = await (await get(handle, '/api/state')).json() as { todos: Record<string, unknown>[] };
+    expect(state.todos[0].warning).toContain('ak-vibe');
+    expect(state.todos[0].error).toBeNull();
+    expect(state.todos[0]).not.toHaveProperty('legacyReviewer');
+    const detail = await (await get(handle, '/api/todos/1')).json() as Record<string, unknown>;
+    expect(detail.warning).toContain('ak-vibe');
+    expect(detail).not.toHaveProperty('legacyReviewer');
+    // schema "1" only adds: the removed review counter is still sent, always 0.
+    expect(detail.counters).toEqual({ test: 0, lint: 0, ci: 0, review: 0 });
+  });
+
   it('renders the resolved runner model and effort on a todo without a snapshot', async () => {
     seedProjects();
     seedQueue();

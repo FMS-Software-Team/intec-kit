@@ -24,7 +24,7 @@ import {
   renderStateMarkdown,
 } from "./markdown.js";
 import { loadModels, type ModelCache, type ModelRun } from "./models.js";
-import { explicitPiAgentDir, loadSkills, type SkillRun } from "./skills.js";
+import { explicitPiAgentDir, loadSkillsAsync, type SkillRunAsync } from "./skills.js";
 import { expandHome } from "../paths.js";
 import { authorize, hostAllowedFor, hostAllowedIn, isLoopbackAddress, isProxyForwarded, originAllowedIn } from "./origin.js";
 import { bearerOf, createToken, listTokens, revokeToken, verifyToken } from "../mcp-tokens.js";
@@ -190,7 +190,7 @@ export interface RouterContext {
   piCommand: string;
   run?: OrcaRun;
   modelRun?: ModelRun;
-  skillRun?: SkillRun;
+  skillRun?: SkillRunAsync;
   git?: GitRun;
   todoSend?: TodoSendSettings;
   now: () => number;
@@ -755,7 +755,8 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
           return;
         }
       }
-      const catalogue = loadSkills({
+      // pi takes seconds to answer; the request waits on a child, never on the event loop.
+      const catalogue = await loadSkillsAsync({
         home: ctx.home, cwd, command: ctx.piCommand, run: ctx.skillRun, agentDir: explicitPiAgentDir(ctx.home),
         refresh: url.searchParams.get("refresh") === "1",
       });

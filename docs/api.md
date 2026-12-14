@@ -10,7 +10,7 @@ This document defines the HTTP API exposed by `intec web` (default `http://127.0
 
 - All JSON snapshots and preview/queue/capacity responses include `schemaVersion` at the root of a **flat JSON object** (no wrapping `data` envelope so existing clients reading `/api/state` and `/api/events` SSE frames remain unbroken).
 - **Additive-only compatibility:** Within one `schemaVersion`, endpoints only **add** new fields. Existing field names, JSON types, and semantics are never renamed, retyped, or removed; a removal bumps the version.
-- **Current versions:** the dashboard snapshot (`GET /api/state`, SSE `message` frames, `?view=todos`, `GET /?format=json`) is `"2"` because the two-session review was removed: todos no longer carry `review`, `reviewRun` or `reviewer`, and settings no longer carry `defaults.review` (see `SNAPSHOT_SCHEMA_VERSION` in [src/dashboard/snapshot.ts](../src/dashboard/snapshot.ts)). Preview, queue and capacity responses stay at `"1"`.
+- **Current versions:** the dashboard snapshot (`GET /api/state`, SSE `message` frames, `?view=todos`, `GET /?format=json`) is `"2"` because the two-session review was removed: todos no longer carry `review`, `reviewRun` or `reviewer`, and settings no longer carry `defaults.review` (see `SNAPSHOT_SCHEMA_VERSION` in [src/dashboard/snapshot.ts](../src/dashboard/snapshot.ts)). Preview, queue and capacity responses stay at `"1"`; the todo detail (`GET /api/todos/:id`, `intec todo show <id> --json`) stays at `"1"` too, so it keeps `counters.review` as a **deprecated** field that is always `0` and never stored.
 
 ### Authentication & Authorization
 
@@ -199,6 +199,7 @@ Returns full detail for a single todo using the **exact same serializer** (`seri
   "resources": null,
   "blockedReason": null,
   "blockedMessage": null,
+  "warning": null,
   "preview": {
     "image_digest": "sha256:...",
     "context_digest": "sha256:...",
@@ -214,7 +215,8 @@ Returns full detail for a single todo using the **exact same serializer** (`seri
   "counters": {
     "test": 0,
     "lint": 0,
-    "ci": 0
+    "ci": 0,
+    "review": 0
   },
   "phases": {
     "build": { "startedAt": "2026-12-10T06:30:00.000Z", "endedAt": "2026-12-10T06:42:25.000Z" }
@@ -228,6 +230,8 @@ Returns full detail for a single todo using the **exact same serializer** (`seri
   "journalTail": []
 }
 ```
+
+`warning` is what the last dispatch looked twice at without stopping the worker (skill catalogue unreadable, fallback skill, a project skill shadowing the installed one); `null` when nothing. It is also on every todo of `GET /api/state`. `counters.review` is deprecated and always `0`: intec no longer runs its own review.
 
 Returns `404` with the standard GAP-13 error JSON when `:id` does not exist.
 

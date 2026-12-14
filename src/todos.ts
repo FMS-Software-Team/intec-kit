@@ -20,11 +20,11 @@ export {
   parseSkillSpec, parseOptionalSkillSpec, skillNameOf, skillCommandLine, type SkillSpec,
 } from "./todos/skill-spec.js";
 export {
-  legacyReviewerOf, migrateLegacyReview, oldReviewChildMatches, stopLegacyReviewers, type LegacyReviewControl, type LegacyReviewer,
+  legacyReviewerOf, migrateLegacyReview, oldReviewChildMatches, isOldReviewCommandLine, parseLegacyReviewer, stopLegacyReviewers, type LegacyReviewControl, type LegacyReviewer,
 } from "./todos/legacy-review.js";
 export {
   replyTodo, buildContinuePrompt, sendTodo, type ReplyResult, type SendResult, type SendOptions, type SendContext,
 } from "./todos/interact.js";
 export {
-  worktreeChanges, chooseWorkerSkill, type WorkerSkillChoice, recordWorkerSession, runQueue, verifiableIds, verifyTodo, dispatchNow, WAIT_SUCCESS_STATES, WAIT_FAILURE_STATES, DEFAULT_WAIT_INTERVAL_MS, reconcileQueue, waitForTodos, todosNeedingInput, type RunReport, type StopContext, type FinishContext, type VerifyOutcome, type WaitOutcome, type WaitOptions, type WaitResult,
+  worktreeChanges, chooseWorkerSkill, prefetchSkillCatalogues, type WorkerSkillChoice, recordWorkerSession, runQueue, verifiableIds, verifyTodo, dispatchNow, WAIT_SUCCESS_STATES, WAIT_FAILURE_STATES, DEFAULT_WAIT_INTERVAL_MS, reconcileQueue, waitForTodos, todosNeedingInput, type RunReport, type StopContext, type FinishContext, type VerifyOutcome, type WaitOutcome, type WaitOptions, type WaitResult,
 } from "./todos/dispatch.js";

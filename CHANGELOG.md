@@ -6,7 +6,8 @@ All notable changes to `intec-kit` are documented in this file.
 
 ### Breaking
 - **Bỏ review hai phiên:** gỡ `intec todo review`, các cờ `--review*` (giờ bị từ chối), tham số MCP `review`, `defaults.review` qua `/api/settings` (400) và notify `review-agreed`/`review-blocked`. Worker tự review bằng skill rồi mở PR. Dữ liệu review cũ được chuyển đổi khi đọc; trước khi cài nên `intec todo queue pause` và chờ các review đang chạy xong.
-- Snapshot `/api/state`, `?view=todos` và `/?format=json` lên `schemaVersion: "2"` và không còn field `review`.
+- Snapshot `/api/state`, `?view=todos` và `/?format=json` lên `schemaVersion: "2"` và không còn field `review`. `GET /api/todos/:id` / `todo show --json` giữ `schemaVersion: "1"` nên vẫn trả `counters.review` (deprecated, luôn 0).
+- `intec todo add` từ chối cờ lạ (vd `--skill ak-vibe --beta` thiếu ngoặc kép).
 
 ### Added
 - **Chọn skill cho worker:** `todo add --skill`, MCP `skill`, `runner.skill` trong `projects.yaml`, `defaults.skill` (mặc định `ak-vibe --beta`), `GET /api/skills` lấy catalogue từ pi. Prompt dùng `/skill:<tên>` (dạng `/ak-cook` không nạp skill trong pi).
