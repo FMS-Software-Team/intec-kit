@@ -19,7 +19,7 @@ import { createToken } from '../src/mcp-tokens.js';
 import { SESSION_COOKIE, issueSession, setPassword } from '../src/dashboard/auth.js';
 import { CONTROL_HEADER, CONTROL_SHUTDOWN_PATH, readWebState } from '../src/dashboard/daemon.js';
 import { sameControlKey } from '../src/dashboard/server.js';
-import { loadModels, parseModelList, modelsCachePath } from '../src/dashboard/models.js';
+import { loadModels, parseModelList, modelsCachePath, piConfigChangedSince } from '../src/dashboard/models.js';
 import { addProjectFromPath, aliasFromPath, orcaSuggestions, uniqueAlias } from '../src/dashboard/projects-api.js';
 import type { OrcaRepo, OrcaRun } from '../src/projects.js';
 import { registryPath, loadRegistry } from '../src/projects.js';
@@ -1254,6 +1254,45 @@ describe('models catalogue', () => {
     });
     expect(failing.models).toHaveLength(1);
     expect(failing.error).toMatch(/pi not found/);
+  });
+
+  it('refetches a cache that is older than a change to the pi config', () => {
+    const agentDir = path.join(home, 'pi-agent');
+    fs.mkdirSync(agentDir, { recursive: true });
+    let calls = 0;
+    const run = () => {
+      calls++;
+      return 'provider  model  context  max-out  thinking  images\nfake  m  1M  64K  yes  no\n';
+    };
+    const fetchedAt = Date.parse('2026-01-01T00:00:00Z');
+    loadModels({ home, agentDir, run, now: () => fetchedAt });
+    loadModels({ home, agentDir, run, now: () => fetchedAt + 1000 });
+    expect(calls).toBe(1);
+    const config = path.join(agentDir, 'models.json');
+    fs.writeFileSync(config, '{"providers":{}}');
+    fs.utimesSync(config, new Date(fetchedAt + 500), new Date(fetchedAt + 500));
+    expect(piConfigChangedSince(agentDir, new Date(fetchedAt).toISOString())).toBe(true);
+    loadModels({ home, agentDir, run, now: () => fetchedAt + 1000 });
+    expect(calls).toBe(2);
+  });
+
+  it('names a custom provider that pi dropped because its API key variable is unset', () => {
+    const agentDir = path.join(home, 'pi-agent');
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(path.join(agentDir, 'models.json'), JSON.stringify({
+      providers: {
+        omni: { apiKey: '$OMNI_TEST_KEY', models: [{ id: 'a' }] },
+        fake: { apiKey: '$FAKE_TEST_KEY', models: [{ id: 'm' }] },
+        literal: { apiKey: 'sk-literal', models: [{ id: 'x' }] },
+      },
+    }));
+    const run = () => 'provider  model  context  max-out  thinking  images\nfake  m  1M  64K  yes  no\n';
+    const missing = loadModels({ home, agentDir, env: {}, run, refresh: true });
+    expect(missing.models).toHaveLength(1);
+    expect(missing.error).toMatch(/omni \(cần OMNI_TEST_KEY\)/);
+    expect(missing.error).not.toMatch(/fake|literal/);
+    const present = loadModels({ home, agentDir, env: { OMNI_TEST_KEY: 'set' }, run, refresh: true });
+    expect(present.error).toBeNull();
   });
 
   it('runs pi through INTEC_PI_COMMAND when the server has no explicit command', async () => {
