@@ -8,7 +8,7 @@ export type TodoState =
 
 export type RunPhase = 'starting' | 'working' | 'waiting' | 'done' | 'failed' | 'unreported';
 
-export type RunRole = 'worker' | 'reviewer';
+export type RunRole = 'worker';
 
 export interface ChecklistItem {
   key: string;
@@ -41,8 +41,6 @@ export interface RunState {
   runner: string;
   todoId: number;
   role: RunRole;
-  /** Reviewer attempt; null for the worker. */
-  attempt: number | null;
   phase: RunPhase;
   model: string | null;
   effort: string | null;
@@ -69,8 +67,6 @@ export interface TodoFollowUp {
   via: 'terminal' | 'launch';
 }
 
-export type ReviewState = 'idle' | 'queued' | 'running' | 'agreed' | 'blocked';
-
 export type PreviewState =
   | 'queued' | 'running' | 'linting' | 'fixing'
   | 'building' | 'starting' | 'testing' | 'reviewing'
@@ -83,14 +79,14 @@ export type PreviewPhase =
 export type BlockedReason =
   | 'preview-config' | 'infrastructure' | 'proxy' | 'lint'
   | 'push' | 'rebase' | 'ci' | 'test-fail'
-  | 'review' | 'pr-closed' | 'pr-in-use' | 'capacity'
+  // `review` only labels journals written before intec dropped its own review round.
+  | 'review' | 'pr-closed' | 'pr-in-use' | 'pr-foreign' | 'pr-base-mismatch' | 'capacity'
   | 'disk' | 'verify-spec' | 'reconcile';
 
 export type PreviewActor = 'queue' | 'cli' | 'dashboard' | `bot:${string}`;
 
 export interface PreviewCounters {
   test: number;
-  review: number;
   lint: number;
   ci: number;
 }
@@ -144,38 +140,6 @@ export interface PreviewData {
 /** Alias kept for callers referencing the todo's Docker preview substate. */
 export type TodoPreview = PreviewData;
 
-export type TodoMailKind = 'findings' | 'question' | 'answer' | 'fix' | 'verdict';
-
-export interface TodoMail {
-  at: string;
-  from: 'main' | 'reviewer';
-  kind: TodoMailKind;
-  text: string;
-  blocking?: number;
-}
-
-export interface TodoReview {
-  state: ReviewState;
-  round: number;
-  /** Monotonic attempt; the detached child claims the next one. */
-  attempt: number;
-  messages: TodoMail[];
-  error?: string;
-  mainTerminal?: string;
-  reviewerTerminal?: string;
-  pid?: number;
-  startedAt?: string;
-  logPath?: string;
-}
-
-export interface ReviewConfig {
-  enabled?: boolean;
-  rounds?: number;
-  agent?: string;
-  model?: string | null;
-  effort?: string | null;
-}
-
 export interface TodoView {
   id: number;
   projects: string[];
@@ -220,16 +184,10 @@ export interface TodoView {
   lastNotifyAt?: string | null;
   /** Set once the retry cap was reached; the event stays unsent until a person looks. */
   notifyGaveUp?: string | null;
-  reviewOrcaSessionId?: string | null;
-  reviewConfig?: ReviewConfig;
-  review?: TodoReview;
   /** The worker's run record. */
   run: RunState | null;
-  /** The reviewer's newest attempt, labelled with role and attempt. */
-  reviewRun: RunState | null;
-  /** Effective models of the next dispatch and the next review. */
+  /** Effective models of the next dispatch. */
   runner: { agent: string; model: string | null; effort: string | null };
-  reviewer: { agent: string; model: string | null; effort: string | null };
   stale: boolean;
   staleMinutes: number | null;
   agentState: string | null;
@@ -246,7 +204,6 @@ export interface ProjectView {
   cwd: string;
   role: string;
   runner?: ProjectAgentConfig;
-  review?: ProjectAgentConfig;
   exists: boolean;
   inOrca: boolean;
   repoId: string | null;
@@ -262,11 +219,11 @@ export interface ProjectSuggestion {
 }
 
 export interface Snapshot {
-  schemaVersion?: '1';
+  schemaVersion?: '2';
   generatedAt: string;
   settings: {
     maxParallel: number;
-    defaults: { agent: string; model: string | null; effort: string | null; notifyThread?: string | null; review?: ReviewConfig };
+    defaults: { agent: string; model: string | null; effort: string | null; notifyThread?: string | null };
     /** Dispatch schedule: seconds between passes, and the local window (`null` = 24/7). */
     timer: { intervalSeconds: number; window: string | null };
     runner: string;

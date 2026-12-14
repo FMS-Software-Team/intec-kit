@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  attentionReason, bucketOf, countTodos, emptyAlias, jiraKey, reviewLabelOf, runDuration, shortModel, sortTodos,
+  attentionReason, bucketOf, countTodos, emptyAlias, jiraKey, runDuration, shortModel, sortTodos,
   type TodoBucket,
 } from '../web/src/lib/dashboard.ts';
 import { buildUrlSearch, readUrlState } from '../web/src/lib/url-state.ts';
@@ -14,7 +14,6 @@ function run(overrides: Partial<RunState> = {}): RunState {
     runner: 'pi',
     todoId: 1,
     role: 'worker',
-    attempt: null,
     phase: 'working',
     model: 'litellm/m',
     effort: null,
@@ -49,9 +48,7 @@ function todo(overrides: Partial<TodoView> & { id: number }): TodoView {
     branch: null,
     error: null,
     run: null,
-    reviewRun: null,
     runner: { agent: 'pi', model: null, effort: null },
-    reviewer: { agent: 'pi', model: null, effort: null },
     stale: false,
     staleMinutes: null,
     agentState: null,
@@ -175,16 +172,9 @@ describe('small table helpers', () => {
     expect(runDuration(null)).toBeNull();
   });
 
-  it('finds a Jira key in the name or branch and labels the review verdict', () => {
+  it('finds a Jira key in the name or branch', () => {
     expect(jiraKey({ name: 'sửa UX dashboard IK-3', branch: null })).toBe('IK-3');
     expect(jiraKey({ name: 'x', branch: 'feat/FMS-189' })).toBe('FMS-189');
     expect(jiraKey({ name: 'x', branch: null })).toBeNull();
-    expect(reviewLabelOf(todo({ id: 1 }))).toBeNull();
-    expect(reviewLabelOf(todo({ id: 1, review: { state: 'blocked', round: 4, attempt: 1, messages: [], error: 'stuck' } })))
-      .toMatchObject({ label: 'Chặn', tone: 'danger', title: 'stuck' });
-    expect(reviewLabelOf(todo({ id: 1, review: { state: 'queued', round: 0, attempt: 2, messages: [] } })))
-      .toMatchObject({ label: 'Chờ review', tone: 'progress', title: 'Đã xếp review attempt 2' });
-    expect(reviewLabelOf(todo({ id: 1, review: { state: 'agreed', round: 2, attempt: 1, messages: [] } })))
-      .toMatchObject({ label: 'Đã chốt', tone: 'accent' });
   });
 });

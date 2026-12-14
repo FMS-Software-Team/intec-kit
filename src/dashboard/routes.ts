@@ -31,7 +31,7 @@ import { addProjectFromOrca, addProjectFromPath, removeProject, type GitRun } fr
 import { clearRun } from "./runs.js";
 import { runTodoSend, type TodoSendSettings } from "./runner.js";
 import {
-  attachStream, safeJsonParse, settingsPatch, snapshotFrame,
+  attachStream, safeJsonParse, settingsPatch, snapshotFrame, SNAPSHOT_SCHEMA_VERSION,
   type JsonBody, type Log, type Snapshot,
 } from "./snapshot.js";
 import type { SseClient } from "./sse.js";
@@ -598,7 +598,9 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
         const snap = ctx.snapshot();
         const view = url.searchParams.get("view");
         if (view === "todos") {
-          sendJson(res, 200, { generatedAt: snap.generatedAt, todos: snap.todos.map(slimTodo) });
+          sendJson(res, 200, {
+            schemaVersion: SNAPSHOT_SCHEMA_VERSION, generatedAt: snap.generatedAt, todos: snap.todos.map(slimTodo),
+          });
         } else if (url.searchParams.has("fields")) {
           const fields = parseFields(url.searchParams.get("fields"));
           if (fields.length === 0) {
@@ -852,6 +854,7 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
         const query = readTodoQuery(url.searchParams);
         if (format === "json") {
           sendJson(res, 200, {
+            schemaVersion: SNAPSHOT_SCHEMA_VERSION,
             generatedAt: snap.generatedAt,
             todos: selectTodos(snap.todos, query).map(slimTodo),
           });

@@ -76,6 +76,12 @@ export function attachStream(wiring: StreamWiring): SseClient {
   return opened;
 }
 
+/**
+ * Version of the `/api/state` snapshot and of the slim `?view=todos` / `?format=json` lists.
+ * 2: todos no longer carry `review`, `reviewRun` or `reviewer`; settings have no `defaults.review`.
+ */
+export const SNAPSHOT_SCHEMA_VERSION = '2';
+
 export type DefaultsPatch = Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread' | 'notifyPrompt'>>;
 
 export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?: DefaultsPatch; timer?: TimerPatch | null } {
@@ -87,6 +93,10 @@ export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?
   const raw = body.defaults;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return patch;
   const defaults = raw as Record<string, unknown>;
+  // Saving it silently would tell an older bundle or script that a second review still runs.
+  if (Object.hasOwn(defaults, 'review')) {
+    throw new Error('defaults.review: review đã bỏ — worker tự review bằng skill của nó rồi mở PR');
+  }
   const next: DefaultsPatch = {};
   if (typeof defaults.agent === 'string') next.agent = defaults.agent;
   if (defaults.model === null || typeof defaults.model === 'string') {
@@ -160,7 +170,7 @@ export interface TodoView extends TodoItem {
 }
 
 export interface Snapshot {
-  schemaVersion: '1';
+  schemaVersion: typeof SNAPSHOT_SCHEMA_VERSION;
   generatedAt: string;
   settings: SettingsSnapshot;
   projects: ProjectView[];
@@ -301,7 +311,7 @@ export function buildSnapshot(deps: SnapshotDeps): Snapshot {
   });
   return {
     generatedAt: new Date(now()).toISOString(),
-    schemaVersion: '1',
+    schemaVersion: SNAPSHOT_SCHEMA_VERSION,
     settings,
     projects: projectViews(reg, repos, home),
     suggestions: orcaSuggestions(reg, repos),

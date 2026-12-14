@@ -9,11 +9,6 @@ export interface SettingsDraft {
   model: string | null;
   effort: SettingsEffort;
   notifyThread: string;
-  reviewEnabled: boolean;
-  reviewRounds: string;
-  reviewAgent: string;
-  reviewModel: string | null;
-  reviewEffort: SettingsEffort;
   intervalSeconds: string;
   runWindow: string;
 }
@@ -23,11 +18,6 @@ const FIELDS: (keyof SettingsDraft)[] = [
   'model',
   'effort',
   'notifyThread',
-  'reviewEnabled',
-  'reviewRounds',
-  'reviewAgent',
-  'reviewModel',
-  'reviewEffort',
   'intervalSeconds',
   'runWindow',
 ];

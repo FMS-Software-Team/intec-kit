@@ -6,11 +6,6 @@ const saved: SettingsDraft = {
   model: 'litellm/deepseek-v4.1',
   effort: 'high',
   notifyThread: 'thread-1',
-  reviewEnabled: true,
-  reviewRounds: '4',
-  reviewAgent: 'pi',
-  reviewModel: null,
-  reviewEffort: '',
   intervalSeconds: '90',
   runWindow: '08:00-18:00',
 };
@@ -25,11 +20,6 @@ describe('isSettingsDirty', () => {
     ['model', null],
     ['effort', 'low'],
     ['notifyThread', ''],
-    ['reviewEnabled', false],
-    ['reviewRounds', '6'],
-    ['reviewAgent', ''],
-    ['reviewModel', 'litellm/gpt-5'],
-    ['reviewEffort', 'medium'],
     ['intervalSeconds', '120'],
     ['runWindow', ''],
   ])('notices a changed %s', (field, value) => {

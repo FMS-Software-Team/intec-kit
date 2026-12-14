@@ -768,6 +768,27 @@ describe('http surface', () => {
     expect(badRunner.status).toBe(400);
   });
 
+  it('refuses a settings save that still names the removed review block', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start();
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const before = fs.readFileSync(todosPath(home), 'utf-8');
+    for (const review of [{ enabled: true, rounds: 3 }, null]) {
+      const res = await get(handle, '/api/settings', {
+        method: 'POST',
+        headers: { origin, 'content-type': 'application/json' },
+        body: JSON.stringify({ maxParallel: 7, defaults: { model: 'litellm/x', review } }),
+      });
+      expect(res.status).toBe(400);
+      const body = await res.json() as { ok: boolean; error: string };
+      expect(body.ok).toBe(false);
+      expect(body.error).toContain('review đã bỏ');
+    }
+    // Nothing of the refused save lands, not even the fields beside the review block.
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).toBe(before);
+  });
+
   it('saves and clears the default notify thread', async () => {
     seedProjects();
     seedQueue();
@@ -1026,6 +1047,12 @@ describe('http surface', () => {
     expect(Object.keys(full).sort()).toEqual(
       ['brokenRuns', 'errors', 'generatedAt', 'projects', 'schemaVersion', 'settings', 'suggestions', 'todos'].sort(),
     );
+    // Version 2 dropped the review block, the reviewer model and the reviewer run from every todo.
+    expect(full.schemaVersion).toBe('2');
+    expect(full.todos[0]).not.toHaveProperty('review');
+    expect(full.todos[0]).not.toHaveProperty('reviewRun');
+    expect(full.todos[0]).not.toHaveProperty('reviewer');
+    expect(full.settings.defaults).not.toHaveProperty('review');
 
     const fields = await (await get(handle, '/api/state?fields=generatedAt,todos')).json() as any;
     expect(Object.keys(fields).sort()).toEqual(['generatedAt', 'todos']);
@@ -1047,7 +1074,8 @@ describe('http surface', () => {
     expect(blank.status).toBe(400);
 
     const slim = await (await get(handle, '/api/state?view=todos')).json() as any;
-    expect(Object.keys(slim).sort()).toEqual(['generatedAt', 'todos']);
+    expect(Object.keys(slim).sort()).toEqual(['generatedAt', 'schemaVersion', 'todos']);
+    expect(slim.schemaVersion).toBe('2');
     expect(Object.keys(slim.todos[0]).sort()).toEqual(
       ['attention', 'id', 'name', 'notify', 'projects', 'state', 'updatedAt'].sort(),
     );
@@ -1099,7 +1127,11 @@ describe('http surface', () => {
     expect(otherProject).toContain('Không có todo nào khớp bộ lọc này.');
 
     const json = await (await get(handle, '/?format=json&filter=problem')).json() as any;
-    expect(Object.keys(json).sort()).toEqual(['generatedAt', 'todos']);
+    expect(Object.keys(json).sort()).toEqual(['generatedAt', 'schemaVersion', 'todos']);
+    expect(json.schemaVersion).toBe('2');
+    expect(Object.keys(json.todos[0]).sort()).toEqual(
+      ['attention', 'id', 'name', 'notify', 'projects', 'state', 'updatedAt'].sort(),
+    );
     expect(json.todos.map((todo: any) => todo.id)).toEqual([2]);
     expect(json.todos[0].attention).toBe('failed');
   });

@@ -15,11 +15,13 @@ import {
   formatPhaseDuration,
   KANBAN_COLUMNS,
   kanbanColumnOf,
+  projectTodoPreviewState,
   queueWaitBadge,
   resourceWarningLevel,
   stripUrlCredentials,
 } from '../web/src/lib/kanban.js';
 import { buildUrlSearch, readUrlState } from '../web/src/lib/url-state.js';
+import type { TodoView } from '../web/src/lib/types.js';
 
 const PASSWORD = 'intec-kanban-password';
 let home: string;
@@ -99,6 +101,18 @@ describe('web kanban helpers & URL state', () => {
     expect(kanbanColumnOf('blocked')).toBe('Blocked');
     expect(kanbanColumnOf('merged')).toBe('Archived');
     expect(kanbanColumnOf('cancelled')).toBe('Archived');
+  });
+
+  it('places a todo by queue state and preview phase only, never by a leftover review block', () => {
+    const base = { id: 1, state: 'done', preview: undefined } as unknown as TodoView;
+    expect(projectTodoPreviewState(base)).toBe('ready');
+    // An older queue file may still carry the removed review block; it must not pull the card into Review.
+    const legacy = { ...base, review: { state: 'running', round: 1, attempt: 1, messages: [] } } as unknown as TodoView;
+    expect(projectTodoPreviewState(legacy)).toBe('ready');
+    const running = { ...legacy, state: 'running' } as unknown as TodoView;
+    expect(projectTodoPreviewState(running)).toBe('running');
+    const reviewing = { ...base, state: 'running', preview: { phase: 'reviewing' } } as unknown as TodoView;
+    expect(projectTodoPreviewState(reviewing)).toBe('reviewing');
   });
 
   it('strips embedded credentials from preview URLs and formats badges/thresholds', () => {

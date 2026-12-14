@@ -12,14 +12,11 @@ import { SectionHead } from './overview';
 function projectModelSummary(project: ProjectView, defaultModel: string | null): {
   overridden: boolean;
   workerModel: string | null;
-  reviewModel: string | null;
 } {
   const workerModel = project.runner?.model?.trim() || null;
-  const reviewModel = project.review?.model?.trim() || null;
   return {
-    overridden: Boolean(workerModel || reviewModel),
+    overridden: Boolean(workerModel),
     workerModel: workerModel ?? defaultModel,
-    reviewModel,
   };
 }
 
@@ -118,11 +115,6 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
                               mặc định{modelInfo.workerModel ? ` · ${modelInfo.workerModel}` : ''}
                             </span>
                           )}
-                          {modelInfo.reviewModel ? (
-                            <span className="truncate font-mono text-xs text-ink-dim" title={`Ghim review.model trong projects.yaml: ${modelInfo.reviewModel}`}>
-                              review: {modelInfo.reviewModel}
-                            </span>
-                          ) : null}
                         </div>
                       </td>
                       <td className="px-3 py-2.5 text-xs text-ink-dim">{project.role}</td>
@@ -170,7 +162,6 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
                         {project.runner?.model
                           ? <span className="text-attention">ghim runner: {project.runner.model}</span>
                           : `mặc định${modelInfo.workerModel ? ` · ${modelInfo.workerModel}` : ''}`}
-                        {modelInfo.reviewModel ? ` · review: ${modelInfo.reviewModel}` : ''}
                       </div>
                     </div>
                     <Button

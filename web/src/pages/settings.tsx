@@ -12,7 +12,6 @@ import { Button } from '../components/ui/button';
 import { Combobox } from '../components/ui/combobox';
 import { Input } from '../components/ui/input';
 import { Segmented } from '../components/ui/segmented';
-import { Switch } from '../components/ui/switch';
 import { useToast } from '../components/ui/toast';
 import { SectionHead } from './overview';
 
@@ -28,7 +27,6 @@ type Effort = (typeof EFFORTS)[number]['value'];
 /** In-page shortcuts, so a long form never hides where a setting lives. */
 const SECTIONS = [
   { id: 'settings-model', label: 'Model' },
-  { id: 'settings-review', label: 'Review' },
   { id: 'settings-schedule', label: 'Lịch chạy' },
   { id: 'settings-runner', label: 'Runner' },
   { id: 'settings-mcp', label: 'MCP' },
@@ -54,10 +52,6 @@ function statusLine(dirty: boolean, savedNotice: boolean): React.ReactNode {
   return <span className="text-ink-faint">{saveBarLabel(state)}</span>;
 }
 
-const REVIEW_ROUNDS_MIN = 1;
-const REVIEW_ROUNDS_MAX = 10;
-const REVIEW_ROUNDS_DEFAULT = 4;
-
 /** Mirrors the bounds `src/todos.ts` enforces, so a typo is caught before the POST. */
 const TIMER_INTERVAL_MIN = 30;
 const TIMER_INTERVAL_MAX = 900;
@@ -69,12 +63,6 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
   const savedEffort = ((snapshot.settings.defaults.effort as Effort) ?? '');
   const savedNotifyThread = snapshot.settings.defaults.notifyThread ?? '';
   const savedParallel = String(snapshot.settings.maxParallel);
-  const savedReview = snapshot.settings.defaults.review ?? {};
-  const savedReviewEnabled = savedReview.enabled === true;
-  const savedReviewRounds = String(savedReview.rounds ?? REVIEW_ROUNDS_DEFAULT);
-  const savedReviewAgent = savedReview.agent ?? '';
-  const savedReviewModel = savedReview.model ?? null;
-  const savedReviewEffort = ((savedReview.effort as Effort) ?? '');
   const savedIntervalSeconds = String(snapshot.settings.timer?.intervalSeconds ?? 90);
   const savedRunWindow = snapshot.settings.timer?.window ?? '';
 
@@ -82,11 +70,6 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
   const [model, setModel] = useState<string | null>(savedModel);
   const [effort, setEffort] = useState<Effort>(savedEffort);
   const [notifyThread, setNotifyThread] = useState(savedNotifyThread);
-  const [reviewEnabled, setReviewEnabled] = useState(savedReviewEnabled);
-  const [reviewRounds, setReviewRounds] = useState(savedReviewRounds);
-  const [reviewAgent, setReviewAgent] = useState(savedReviewAgent);
-  const [reviewModel, setReviewModel] = useState<string | null>(savedReviewModel);
-  const [reviewEffort, setReviewEffort] = useState<Effort>(savedReviewEffort);
   const [intervalSeconds, setIntervalSeconds] = useState(savedIntervalSeconds);
   const [runWindow, setRunWindow] = useState(savedRunWindow);
   const [catalogue, setCatalogue] = useState<ModelCache | null>(null);
@@ -104,11 +87,6 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
       model: savedModel,
       effort: savedEffort,
       notifyThread: savedNotifyThread,
-      reviewEnabled: savedReviewEnabled,
-      reviewRounds: savedReviewRounds,
-      reviewAgent: savedReviewAgent,
-      reviewModel: savedReviewModel,
-      reviewEffort: savedReviewEffort,
       intervalSeconds: savedIntervalSeconds,
       runWindow: savedRunWindow,
     };
@@ -119,11 +97,6 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     model,
     effort,
     notifyThread,
-    reviewEnabled,
-    reviewRounds,
-    reviewAgent,
-    reviewModel,
-    reviewEffort,
     intervalSeconds,
     runWindow,
   };
@@ -135,11 +108,6 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     setModel(next.model);
     setEffort(next.effort);
     setNotifyThread(next.notifyThread);
-    setReviewEnabled(next.reviewEnabled);
-    setReviewRounds(next.reviewRounds);
-    setReviewAgent(next.reviewAgent);
-    setReviewModel(next.reviewModel);
-    setReviewEffort(next.reviewEffort);
     setIntervalSeconds(next.intervalSeconds);
     setRunWindow(next.runWindow);
   }
@@ -151,16 +119,10 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     setModel(savedModel);
     setEffort(savedEffort);
     setNotifyThread(savedNotifyThread);
-    setReviewEnabled(savedReviewEnabled);
-    setReviewRounds(savedReviewRounds);
-    setReviewAgent(savedReviewAgent);
-    setReviewModel(savedReviewModel);
-    setReviewEffort(savedReviewEffort);
     setIntervalSeconds(savedIntervalSeconds);
     setRunWindow(savedRunWindow);
   }, [
-    isDirty, savedParallel, savedModel, savedEffort, savedNotifyThread, savedReviewEnabled, savedReviewRounds,
-    savedReviewAgent, savedReviewModel, savedReviewEffort, savedIntervalSeconds, savedRunWindow,
+    isDirty, savedParallel, savedModel, savedEffort, savedNotifyThread, savedIntervalSeconds, savedRunWindow,
   ]);
 
   useEffect(() => {
@@ -207,10 +169,6 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
       if (!Number.isInteger(parallel) || parallel < 1) {
         throw new Error('Số agent chạy song song phải là số nguyên dương');
       }
-      const rounds = Number(reviewRounds);
-      if (!Number.isInteger(rounds) || rounds < REVIEW_ROUNDS_MIN || rounds > REVIEW_ROUNDS_MAX) {
-        throw new Error(`Số vòng review phải là số nguyên ${REVIEW_ROUNDS_MIN}..${REVIEW_ROUNDS_MAX}`);
-      }
       const interval = Number(intervalSeconds);
       if (!Number.isInteger(interval) || interval < TIMER_INTERVAL_MIN || interval > TIMER_INTERVAL_MAX) {
         throw new Error(`Nhịp dispatch phải là số nguyên ${TIMER_INTERVAL_MIN}..${TIMER_INTERVAL_MAX} giây`);
@@ -228,13 +186,6 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
           model: model ?? null,
           effort: effort === '' ? null : effort,
           notifyThread: notifyThread.trim() || null,
-          review: {
-            enabled: reviewEnabled,
-            rounds,
-            agent: reviewAgent.trim() || undefined,
-            model: reviewModel ?? null,
-            effort: reviewEffort === '' ? null : reviewEffort,
-          },
         },
       });
       await onSaved();
@@ -252,8 +203,8 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     } finally {
       setBusy(false);
     }
-  }, [effort, intervalSeconds, maxParallel, model, notifyThread, onSaved, reviewAgent, reviewEffort,
-    reviewEnabled, reviewModel, reviewRounds, runWindow, savedIntervalSeconds, savedRunWindow, toast]);
+  }, [effort, intervalSeconds, maxParallel, model, notifyThread, onSaved, runWindow, savedIntervalSeconds,
+    savedRunWindow, toast]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's' && isDirty && !busy) {
@@ -270,11 +221,6 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     setModel(savedModel);
     setEffort(savedEffort);
     setNotifyThread(savedNotifyThread);
-    setReviewEnabled(savedReviewEnabled);
-    setReviewRounds(savedReviewRounds);
-    setReviewAgent(savedReviewAgent);
-    setReviewModel(savedReviewModel);
-    setReviewEffort(savedReviewEffort);
     setIntervalSeconds(savedIntervalSeconds);
     setRunWindow(savedRunWindow);
     setError(null);
@@ -296,7 +242,7 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
       .join(' · '),
   }));
 
-  const pinnedProjects = snapshot.projects.filter((p) => Boolean(p.runner?.model || p.review?.model));
+  const pinnedProjects = snapshot.projects.filter((p) => Boolean(p.runner?.model));
   const singleAllowedRunner = snapshot.settings.allowedRunners.length <= 1;
 
   return (
@@ -367,7 +313,6 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 <li key={p.name}>
                   <span className="font-medium text-ink">{p.name}</span>
                   {p.runner?.model ? ` · runner: ${p.runner.model}` : ''}
-                  {p.review?.model ? ` · review: ${p.review.model}` : ''}
                 </li>
               ))}
             </ul>
@@ -416,83 +361,6 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
             <p className="mt-1.5 text-xs text-ink-faint">
               Pi map effort sang <code className="font-mono">--thinking</code> khi khởi chạy worktree.
             </p>
-          </div>
-
-          <div id="settings-review" className="scroll-mt-20 space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-medium text-ink">Review sau khi worker xong</span>
-              <Switch
-                id="review-enabled"
-                label="Review sau khi worker xong"
-                checked={reviewEnabled}
-                onChange={setReviewEnabled}
-              />
-            </div>
-            <p className="text-xs text-ink-faint">
-              {reviewEnabled
-                ? 'Đang bật: mỗi todo xong được reviewer thứ hai trong cùng worktree đọc lại diff và trao đổi mail với worker tới khi cả hai chốt.'
-                : 'Đang tắt: todo xong sẽ vào thẳng danh sách chờ duyệt, không có vòng review thứ hai.'}{' '}
-              Xem kết quả ở drawer của todo hoặc <code className="font-mono">intec todo show &lt;id&gt;</code>.
-            </p>
-
-            <div>
-              <label htmlFor="review-rounds" className="mb-1.5 block text-xs font-medium text-ink">
-                Số vòng tối đa
-              </label>
-              <Input
-                id="review-rounds"
-                type="number"
-                min={REVIEW_ROUNDS_MIN}
-                max={REVIEW_ROUNDS_MAX}
-                value={reviewRounds}
-                onChange={(event) => setReviewRounds(event.target.value)}
-                className="w-20 text-center font-mono num"
-              />
-              <p className="mt-1.5 text-xs text-ink-faint">
-                {REVIEW_ROUNDS_MIN}–{REVIEW_ROUNDS_MAX}; chạm trần thì review dừng ở <code className="font-mono">blocked</code> để người xem.
-              </p>
-            </div>
-
-            <div>
-              <label htmlFor="review-agent" className="mb-1.5 block text-xs font-medium text-ink">
-                Agent review
-              </label>
-              <Input
-                id="review-agent"
-                value={reviewAgent}
-                onChange={(event) => setReviewAgent(event.target.value)}
-                placeholder="pi (mặc định theo agent của todo)"
-                className="font-mono"
-              />
-            </div>
-
-            <div>
-              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-                <label htmlFor="review-model-combobox" className="text-xs font-medium text-ink">
-                  Model review
-                </label>
-                <span className="text-xs text-ink-faint">Trống: dùng model của todo</span>
-              </div>
-              <Combobox
-                id="review-model-combobox"
-                value={reviewModel}
-                options={options}
-                onChange={setReviewModel}
-                loading={loadingModels}
-                placeholder="Chọn model cho reviewer"
-                clearLabel="Dùng model của todo"
-              />
-            </div>
-
-            <div>
-              <span className="mb-1.5 block text-xs font-medium text-ink">Effort review</span>
-              <Segmented
-                ariaLabel="Mức suy luận của reviewer"
-                value={reviewEffort}
-                options={EFFORTS.map((option) => ({ value: option.value, label: option.label }))}
-                onChange={setReviewEffort}
-              />
-            </div>
           </div>
 
           <div>
