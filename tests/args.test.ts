@@ -18,6 +18,12 @@ describe('explicit harness home routing', () => {
   it('preserves an equals-form home', () => {
     expect(parseArgs(['status', '--home=/tmp/isolated-home']).flags.home).toBe('/tmp/isolated-home');
   });
+  it('parses project set --unset as one value flag', () => {
+    const parsed = parseArgs(['project', 'set', 'intec-kit', '--unset', 'model,review.effort', '--dry-run']);
+    expect(parsed.positional).toEqual(['set', 'intec-kit']);
+    expect(parsed.flags.unset).toBe('model,review.effort');
+    expect(parsed.flags['dry-run']).toBe(true);
+  });
   it('rejects a missing home instead of silently routing to the real user home', () => {
     expect(() => parseArgs(['install', '--home'])).toThrow(Error);
     expect(() => parseArgs(['install', '--home', '--dry-run'])).toThrow(Error);
