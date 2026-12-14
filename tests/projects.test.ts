@@ -2,7 +2,10 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadRegistry, saveRegistry, registryPath, resolveProjects, listOrcaRepos, resolvePiExecutable } from '../src/projects.js';
+import {
+  loadRegistry, saveRegistry, registryPath, resolveProjects, listOrcaRepos, resolvePiExecutable,
+  setProjectModelConfig,
+} from '../src/projects.js';
 import { project as projectCommand } from '../src/commands.js';
 import { DEFAULT_CAPACITY } from '../src/verify.js';
 
@@ -232,6 +235,152 @@ describe('registry round-trip', () => {
       '      timeout: { up: 180s, seed: 25m, test: 25m }',
       '      test: npm test',
     ]) expect(text).toContain(line);
+  });
+});
+
+/** Real-world registry shape: comments, lifecycle keys and verify beside the model blocks. */
+const WITH_COMMENTS = `# registry comment
+version: 1
+capacity:
+  cpu_budget: 2 # keep me
+sessions:
+  - name: intec-kit
+    cwd: ~/work/be
+    role: dev
+    # worker lifecycle comment
+    runner: { stopAfterDone: true, idleGraceSec: 120 } # no model yet
+    verify:
+      kind: none
+      test: npm test # keep test comment
+  - name: fms-web
+    cwd: ~/work/web
+    role: dev
+    runner:
+      model: litellm/web-runner
+`;
+
+describe('setProjectModelConfig', () => {
+  it('sets runner and review in place while keeping comments and every other key', () => {
+    writeRegistry(WITH_COMMENTS);
+    const result = setProjectModelConfig(home, 'intec-kit', {
+      runner: { agent: 'pi', model: 'litellm/m', effort: 'high' },
+      review: { agent: 'pi', model: 'devin/swe-2.1', effort: 'medium' },
+    });
+    expect(result.changed).toBe(true);
+    const text = fs.readFileSync(registryPath(home), 'utf-8');
+    for (const line of [
+      '# registry comment',
+      'cpu_budget: 2 # keep me',
+      '# worker lifecycle comment',
+      '# no model yet',
+      'test: npm test # keep test comment',
+      'stopAfterDone: true',
+      'idleGraceSec: 120',
+    ]) expect(text).toContain(line);
+    const reg = loadRegistry(home)!;
+    expect(reg.sessions[0].runner).toEqual({
+      stopAfterDone: true, idleGraceSec: 120, agent: 'pi', model: 'litellm/m', effort: 'high',
+    });
+    expect(reg.sessions[0].review).toEqual({ agent: 'pi', model: 'devin/swe-2.1', effort: 'medium' });
+    expect(reg.sessions[0].verify).toMatchObject({ kind: 'none', test: 'npm test' });
+    expect(reg.capacity?.cpu_budget).toBe(2);
+  });
+
+  it('patches one field at a time and leaves absent keys untouched', () => {
+    writeRegistry(WITH_COMMENTS);
+    setProjectModelConfig(home, 'intec-kit', { runner: { model: 'litellm/only-model' } });
+    expect(loadRegistry(home)!.sessions[0].runner).toEqual({
+      stopAfterDone: true, idleGraceSec: 120, model: 'litellm/only-model',
+    });
+  });
+
+  it('clears a key with null/blank, drops an empty block, and keeps lifecycle keys when clearing runner', () => {
+    writeRegistry(WITH_COMMENTS);
+    setProjectModelConfig(home, 'intec-kit', {
+      runner: { agent: 'pi', model: 'litellm/m', effort: 'xhigh' },
+      review: { model: 'devin/x' },
+    });
+    setProjectModelConfig(home, 'intec-kit', {
+      runner: { agent: null, model: '   ', effort: null },
+      review: null,
+    });
+    const reg = loadRegistry(home)!;
+    expect(reg.sessions[0].runner).toEqual({ stopAfterDone: true, idleGraceSec: 120 });
+    expect(reg.sessions[0].review).toBeUndefined();
+
+    // fms-web's runner only carried a model, so clearing it removes the whole block.
+    setProjectModelConfig(home, 'fms-web', { runner: { model: null } });
+    expect(loadRegistry(home)!.sessions[1].runner).toBeUndefined();
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).not.toMatch(/name: fms-web[\s\S]*runner:/);
+  });
+
+  it('round-trips set then unset back to the exact original bytes', () => {
+    writeRegistry(WITH_COMMENTS);
+    const before = fs.readFileSync(registryPath(home), 'utf-8');
+    setProjectModelConfig(home, 'intec-kit', {
+      runner: { agent: 'pi', model: 'litellm/m', effort: 'high' },
+      review: { agent: 'pi', model: 'devin/swe-2.1', effort: 'medium' },
+    });
+    setProjectModelConfig(home, 'intec-kit', {
+      runner: { agent: null, model: null, effort: null },
+      review: { agent: null, model: null, effort: null },
+    });
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
+  });
+
+  it('rejects an unknown project and never writes on dry-run or no-op', () => {
+    writeRegistry(WITH_COMMENTS);
+    const before = fs.readFileSync(registryPath(home), 'utf-8');
+    expect(() => setProjectModelConfig(home, 'missing', { runner: { model: 'x' } })).toThrow(/is not in/);
+
+    const dry = setProjectModelConfig(home, 'intec-kit', { runner: { model: 'litellm/m' } }, { dryRun: true });
+    expect(dry.changed).toBe(true);
+    expect(dry.text).toContain('litellm/m');
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
+
+    const same = setProjectModelConfig(home, 'fms-web', { runner: { model: 'litellm/web-runner' } });
+    expect(same.changed).toBe(false);
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
+  });
+});
+
+describe('project set/list CLI', () => {
+  it('sets blocks, --unset clears fields, and --dry-run does not write', () => {
+    writeRegistry(WITH_COMMENTS);
+    const before = fs.readFileSync(registryPath(home), 'utf-8');
+
+    projectCommand(home, { 'dry-run': true, model: 'litellm/dry' }, ['set', 'fms-web']);
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
+
+    projectCommand(home, {
+      agent: 'pi', model: 'litellm/m', effort: 'high',
+      'review-agent': 'pi', 'review-model': 'devin/r', 'review-effort': 'medium',
+    }, ['set', 'intec-kit']);
+    let reg = loadRegistry(home)!;
+    expect(reg.sessions[0].runner).toEqual({ stopAfterDone: true, idleGraceSec: 120, agent: 'pi', model: 'litellm/m', effort: 'high' });
+    expect(reg.sessions[0].review).toEqual({ agent: 'pi', model: 'devin/r', effort: 'medium' });
+
+    projectCommand(home, { unset: 'model,review.effort' }, ['set', 'intec-kit']);
+    reg = loadRegistry(home)!;
+    expect(reg.sessions[0].runner).toEqual({ stopAfterDone: true, idleGraceSec: 120, agent: 'pi', effort: 'high' });
+    expect(reg.sessions[0].review).toEqual({ agent: 'pi', model: 'devin/r' });
+  });
+
+  it('lists runner model and review model columns', () => {
+    writeRegistry(WITH_COMMENTS);
+    projectCommand(home, { model: 'litellm/listed' }, ['set', 'intec-kit']);
+    const lines: string[] = [];
+    const original = console.log;
+    console.log = (...args: unknown[]) => {
+      lines.push(args.map(String).join(' '));
+    };
+    try {
+      projectCommand(home, {}, ['list']);
+    } finally {
+      console.log = original;
+    }
+    expect(lines.join('\n')).toContain('runner model');
+    expect(lines.join('\n')).toContain('review model');
   });
 });
 

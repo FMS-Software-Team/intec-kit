@@ -1,26 +1,323 @@
-import { useState } from 'react';
-import { FolderGit2, Plus, Search, Trash2, TriangleAlert, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { FolderGit2, MoreHorizontal, Plus, Search, Trash2, TriangleAlert, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { effortOptions } from '../lib/efforts';
 import { filterSuggestions } from '../lib/projects-filter';
-import type { ProjectView, Snapshot } from '../lib/types';
+import type { ModelCache, ProjectAgentConfig, ProjectView, Snapshot } from '../lib/types';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
+import { Combobox } from '../components/ui/combobox';
 import { Dialog } from '../components/ui/dialog';
+import { Input } from '../components/ui/input';
 import { useToast } from '../components/ui/toast';
 import { SectionHead } from './overview';
 
-function projectModelSummary(project: ProjectView, defaultModel: string | null): {
+interface ProjectModelFields {
+  agent: string | null;
+  model: string | null;
+  effort: string | null;
+}
+
+function projectModelSummary(project: ProjectView, defaults: Snapshot['settings']['defaults']): {
   overridden: boolean;
   workerModel: string | null;
   reviewModel: string | null;
+  workerInherited: ProjectModelFields;
+  reviewInherited: ProjectModelFields;
 } {
+  const workerInherited: ProjectModelFields = {
+    agent: defaults.agent?.trim() || null,
+    model: defaults.model?.trim() || null,
+    effort: defaults.effort?.trim() || null,
+  };
+  const workerEffective: ProjectModelFields = {
+    agent: project.runner?.agent?.trim() || workerInherited.agent,
+    model: project.runner?.model?.trim() || workerInherited.model,
+    effort: project.runner?.effort?.trim() || workerInherited.effort,
+  };
+  const sharedReview = defaults.review ?? {};
+  const reviewInherited: ProjectModelFields = {
+    agent: sharedReview.agent?.trim() || workerEffective.agent,
+    model: sharedReview.model?.trim() || workerEffective.model,
+    effort: sharedReview.effort?.trim() || workerEffective.effort,
+  };
   const workerModel = project.runner?.model?.trim() || null;
   const reviewModel = project.review?.model?.trim() || null;
   return {
-    overridden: Boolean(workerModel || reviewModel),
-    workerModel: workerModel ?? defaultModel,
+    overridden: Boolean(
+      workerModel || reviewModel || project.runner?.agent?.trim() || project.runner?.effort?.trim()
+      || project.review?.agent?.trim() || project.review?.effort?.trim(),
+    ),
+    workerModel: workerModel ?? workerInherited.model,
     reviewModel,
+    workerInherited,
+    reviewInherited,
   };
+}
+
+function ProjectActionsMenu({ projectName, onConfigure }: { projectName: string; onConfigure: () => void }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: MouseEvent): void => {
+      if (box.current && !box.current.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [open]);
+  return (
+    <div ref={box} className="relative inline-block">
+      <Button
+        size="icon"
+        variant="ghost"
+        aria-label={`Thao tác khác cho ${projectName}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((was) => !was)}
+      >
+        <MoreHorizontal size={14} />
+      </Button>
+      {open ? (
+        <div
+          role="menu"
+          className="absolute right-0 top-full z-20 mt-1 w-44 rounded-md border border-line-strong bg-panel p-1 shadow-[var(--shadow-overlay)]"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              onConfigure();
+            }}
+            className="w-full cursor-pointer rounded px-2.5 py-1.5 text-left text-xs text-ink-dim transition-colors hover:bg-panel-2 hover:text-ink"
+          >
+            Cấu hình model
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+interface ModelGroupProps {
+  idPrefix: string;
+  title: string;
+  inherited: ProjectModelFields;
+  values: { agent: string; model: string | null; effort: string };
+  onChange: (next: Partial<{ agent: string; model: string | null; effort: string }>) => void;
+  onReset: () => void;
+  options: { value: string; label: string; provider?: string; hint?: string }[];
+  loadingModels: boolean;
+}
+
+function ModelGroup({ idPrefix, title, inherited, values, onChange, onReset, options, loadingModels }: ModelGroupProps) {
+  const agentId = `${idPrefix}-agent`;
+  const modelId = `${idPrefix}-model`;
+  const effortId = `${idPrefix}-effort`;
+  const efforts = effortOptions(values.effort);
+  return (
+    <section className="space-y-3 rounded-lg border border-line bg-sunken/60 p-3.5">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-xs font-semibold text-ink">{title}</h3>
+        <Button size="sm" variant="ghost" onClick={onReset}>Dùng mặc định</Button>
+      </div>
+      <div>
+        <label htmlFor={agentId} className="mb-1.5 block text-xs font-medium text-ink">Agent</label>
+        <Input
+          id={agentId}
+          value={values.agent}
+          onChange={(event) => onChange({ agent: event.target.value })}
+          placeholder={inherited.agent ? `Kế thừa: ${inherited.agent}` : 'Mặc định của agent'}
+          className="font-mono"
+        />
+      </div>
+      <div>
+        <label htmlFor={modelId} className="mb-1.5 block text-xs font-medium text-ink">Model</label>
+        <Combobox
+          id={modelId}
+          value={values.model}
+          options={options}
+          onChange={(model) => onChange({ model })}
+          loading={loadingModels}
+          placeholder={inherited.model ? `Kế thừa: ${inherited.model}` : 'Chưa đặt (dùng mặc định)'}
+          clearLabel="Dùng mặc định (xoá model)"
+        />
+      </div>
+      <div>
+        <label htmlFor={effortId} className="mb-1.5 block text-xs font-medium text-ink">Effort</label>
+        <select
+          id={effortId}
+          value={values.effort}
+          onChange={(event) => onChange({ effort: event.target.value })}
+          className="h-[var(--control-h)] w-full rounded-md border border-line-strong bg-sunken px-3 text-[13px] text-ink focus:border-accent focus:outline-none focus:ring-3 focus:ring-accent/20"
+        >
+          {efforts.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.value === '' && inherited.effort ? `Mặc định · ${inherited.effort}` : option.label}
+            </option>
+          ))}
+        </select>
+      </div>
+    </section>
+  );
+}
+
+function buildModelPatch(
+  initial: ProjectAgentConfig | undefined,
+  next: { agent: string; model: string | null; effort: string },
+): Record<string, string | null> | undefined {
+  const before = {
+    agent: initial?.agent?.trim() ?? '',
+    model: initial?.model?.trim() ?? '',
+    effort: initial?.effort?.trim() ?? '',
+  };
+  const after = {
+    agent: next.agent.trim(),
+    model: next.model?.trim() ?? '',
+    effort: next.effort.trim(),
+  };
+  const patch: Record<string, string | null> = {};
+  if (after.agent !== before.agent) patch.agent = after.agent || null;
+  if (after.model !== before.model) patch.model = after.model || null;
+  if (after.effort !== before.effort) patch.effort = after.effort || null;
+  return Object.keys(patch).length ? patch : undefined;
+}
+
+interface ProjectModelDialogProps {
+  project: ProjectView;
+  defaults: Snapshot['settings']['defaults'];
+  onClose: () => void;
+  onSaved: () => Promise<void> | void;
+}
+
+function ProjectModelDialog({ project, defaults, onClose, onSaved }: ProjectModelDialogProps) {
+  const toast = useToast();
+  const summary = projectModelSummary(project, defaults);
+  const [workerAgent, setWorkerAgent] = useState(project.runner?.agent ?? '');
+  const [workerModel, setWorkerModel] = useState<string | null>(project.runner?.model ?? null);
+  const [workerEffort, setWorkerEffort] = useState(project.runner?.effort ?? '');
+  const [reviewAgent, setReviewAgent] = useState(project.review?.agent ?? '');
+  const [reviewModel, setReviewModel] = useState<string | null>(project.review?.model ?? null);
+  const [reviewEffort, setReviewEffort] = useState(project.review?.effort ?? '');
+  const [catalogue, setCatalogue] = useState<ModelCache | null>(null);
+  const [loadingModels, setLoadingModels] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    setLoadingModels(true);
+    api.models()
+      .then((cache) => {
+        if (alive) setCatalogue(cache);
+      })
+      .catch(() => {
+        if (alive) setCatalogue({ fetchedAt: new Date(0).toISOString(), error: 'Không đọc được /api/models', models: [] });
+      })
+      .finally(() => {
+        if (alive) setLoadingModels(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const options = (catalogue?.models ?? []).map((entry) => ({
+    value: entry.ref,
+    label: entry.ref,
+    provider: entry.provider,
+    hint: [entry.context && `context ${entry.context}`, entry.thinking ? 'thinking' : null, entry.images ? 'images' : null]
+      .filter(Boolean)
+      .join(' · '),
+  }));
+
+  async function save(): Promise<void> {
+    setError(null);
+    const runner = buildModelPatch(project.runner, { agent: workerAgent, model: workerModel, effort: workerEffort });
+    const review = buildModelPatch(project.review, { agent: reviewAgent, model: reviewModel, effort: reviewEffort });
+    if (!runner && !review) {
+      onClose();
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.saveProjectConfig({
+        name: project.name,
+        ...(runner ? { runner } : {}),
+        ...(review ? { review } : {}),
+      });
+      toast.push(`Đã lưu cấu hình model cho "${project.name}"`, 'success');
+      await onSaved();
+      onClose();
+    } catch (e) {
+      const msg = e instanceof ApiError ? e.message : String(e);
+      setError(msg);
+      toast.push(msg, 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title={`Cấu hình model cho ${project.name}`}
+      description="Ghi vào projects.yaml; giữ nguyên comment và các khoá khác của dự án."
+      width="min(600px, 94vw)"
+      footer={
+        <>
+          <Button variant="ghost" size="sm" disabled={busy} onClick={onClose}>Huỷ</Button>
+          <Button variant="primary" size="sm" disabled={busy} onClick={() => void save()}>
+            {busy ? 'Đang lưu…' : 'Lưu'}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <p className="text-xs text-ink-faint">Áp dụng cho lần spawn kế tiếp.</p>
+        <ModelGroup
+          idPrefix="project-runner"
+          title="Worker (runner:)"
+          inherited={summary.workerInherited}
+          values={{ agent: workerAgent, model: workerModel, effort: workerEffort }}
+          onChange={(next) => {
+            if (next.agent !== undefined) setWorkerAgent(next.agent);
+            if (next.model !== undefined) setWorkerModel(next.model);
+            if (next.effort !== undefined) setWorkerEffort(next.effort);
+          }}
+          onReset={() => {
+            setWorkerAgent('');
+            setWorkerModel(null);
+            setWorkerEffort('');
+          }}
+          options={options}
+          loadingModels={loadingModels}
+        />
+        <ModelGroup
+          idPrefix="project-review"
+          title="Reviewer (review:)"
+          inherited={summary.reviewInherited}
+          values={{ agent: reviewAgent, model: reviewModel, effort: reviewEffort }}
+          onChange={(next) => {
+            if (next.agent !== undefined) setReviewAgent(next.agent);
+            if (next.model !== undefined) setReviewModel(next.model);
+            if (next.effort !== undefined) setReviewEffort(next.effort);
+          }}
+          onReset={() => {
+            setReviewAgent('');
+            setReviewModel(null);
+            setReviewEffort('');
+          }}
+          options={options}
+          loadingModels={loadingModels}
+        />
+        {catalogue?.error ? <p className="text-xs text-attention">{catalogue.error}</p> : null}
+        {error ? <p className="rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">{error}</p> : null}
+      </div>
+    </Dialog>
+  );
 }
 
 interface ProjectsPageProps {
@@ -32,6 +329,7 @@ interface ProjectsPageProps {
 export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) {
   const toast = useToast();
   const [removing, setRemoving] = useState<string | null>(null);
+  const [configuring, setConfiguring] = useState<ProjectView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [repoQuery, setRepoQuery] = useState('');
@@ -56,7 +354,7 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
 
   const unregistered = snapshot.suggestions.filter((s) => !s.registered);
   const repoFilter = filterSuggestions(unregistered, { query: repoQuery, showAll: showNoiseRepos });
-  const defaultModel = snapshot.settings.defaults.model;
+  const defaults = snapshot.settings.defaults;
 
   return (
     <section className="space-y-6">
@@ -100,7 +398,7 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
                 </thead>
                 <tbody>
                   {snapshot.projects.map((project) => {
-                    const modelInfo = projectModelSummary(project, defaultModel);
+                    const modelInfo = projectModelSummary(project, defaults);
                     return (
                     <tr key={project.name} className="border-t border-line hover:bg-panel-2/45">
                       <td className="px-3 py-2.5 font-mono text-xs font-medium text-ink">{project.name}</td>
@@ -108,7 +406,13 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
                         {project.cwd}
                       </td>
                       <td className="px-3 py-2.5 text-xs">
-                        <div className="flex flex-col gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setConfiguring(project)}
+                          aria-label={`Cấu hình model cho ${project.name}`}
+                          title="Bấm để cấu hình model"
+                          className="flex w-full cursor-pointer flex-col gap-1 rounded text-left transition-colors hover:bg-panel-2/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+                        >
                           {project.runner?.model ? (
                             <span className="truncate font-mono text-xs text-attention" title={`Ghim runner.model trong projects.yaml: ${project.runner.model}`}>
                               ghim: {project.runner.model}
@@ -123,7 +427,7 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
                               review: {modelInfo.reviewModel}
                             </span>
                           ) : null}
-                        </div>
+                        </button>
                       </td>
                       <td className="px-3 py-2.5 text-xs text-ink-dim">{project.role}</td>
                       <td className="px-3 py-2.5">
@@ -140,15 +444,18 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
                           )}
                         </div>
                       </td>
-                      <td className="px-2 py-2 text-right">
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          aria-label={`Xoá ${project.name}`}
-                          onClick={() => setRemoving(project.name)}
-                        >
-                          <Trash2 size={14} />
-                        </Button>
+                      <td className="px-2 py-2">
+                        <div className="flex items-center justify-end gap-0.5">
+                          <ProjectActionsMenu projectName={project.name} onConfigure={() => setConfiguring(project)} />
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            aria-label={`Xoá ${project.name}`}
+                            onClick={() => setRemoving(project.name)}
+                          >
+                            <Trash2 size={14} />
+                          </Button>
+                        </div>
                       </td>
                     </tr>
                     );
@@ -159,28 +466,37 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
 
             <div className="space-y-2.5 md:hidden">
               {snapshot.projects.map((project) => {
-                const modelInfo = projectModelSummary(project, defaultModel);
+                const modelInfo = projectModelSummary(project, defaults);
                 return (
                 <div key={project.name} className="rounded-lg border border-line bg-panel p-3">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="font-mono text-xs font-semibold text-ink">{project.name}</div>
                       <div className="mt-0.5 break-all font-mono text-xs text-ink-dim">{project.cwd}</div>
-                      <div className="mt-1 break-all font-mono text-xs text-ink-faint">
+                      <button
+                        type="button"
+                        onClick={() => setConfiguring(project)}
+                        aria-label={`Cấu hình model cho ${project.name}`}
+                        title="Bấm để cấu hình model"
+                        className="mt-1 block w-full cursor-pointer break-all rounded text-left font-mono text-xs text-ink-faint transition-colors hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+                      >
                         {project.runner?.model
                           ? <span className="text-attention">ghim runner: {project.runner.model}</span>
                           : `mặc định${modelInfo.workerModel ? ` · ${modelInfo.workerModel}` : ''}`}
                         {modelInfo.reviewModel ? ` · review: ${modelInfo.reviewModel}` : ''}
-                      </div>
+                      </button>
                     </div>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      aria-label={`Xoá ${project.name}`}
-                      onClick={() => setRemoving(project.name)}
-                    >
-                      <Trash2 size={14} />
-                    </Button>
+                    <div className="flex items-center gap-0.5">
+                      <ProjectActionsMenu projectName={project.name} onConfigure={() => setConfiguring(project)} />
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        aria-label={`Xoá ${project.name}`}
+                        onClick={() => setRemoving(project.name)}
+                      >
+                        <Trash2 size={14} />
+                      </Button>
+                    </div>
                   </div>
                   <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
                     <Badge tone="neutral">{project.role}</Badge>
@@ -289,6 +605,16 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
           )}
         </ul>
       </div>
+
+      {configuring ? (
+        <ProjectModelDialog
+          key={configuring.name}
+          project={configuring}
+          defaults={defaults}
+          onClose={() => setConfiguring(null)}
+          onSaved={onChanged}
+        />
+      ) : null}
 
       <Dialog
         open={removing !== null}

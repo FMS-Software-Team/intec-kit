@@ -10,7 +10,11 @@ import type { PreviewStatsCollector } from "../preview-stats.js";
 import {
   buildExtendedCapacityPayload, buildQueuePayload, buildTodosPayload, serializeTodoDetail, stripUrlCredentials,
 } from "../preview-view.js";
-import { listOrcaRepos, loadRegistry, type OrcaRun, type ProjectRegistry } from "../projects.js";
+import {
+  listOrcaRepos, loadRegistry, setProjectModelConfig,
+  type OrcaRun, type ProjectAgentModelPatch, type ProjectModelField, type ProjectModelPatch,
+  type ProjectRegistry,
+} from "../projects.js";
 import { SESSION_COOKIE, loadAuth, parseCookies, type LoginLimiter } from "./auth.js";
 import { publicHostAllowedIn } from "./authority.js";
 import { parseFields, pickStateFields, readTodoQuery, renderTodoMarkdown, selectTodos, slimTodo, STATE_FIELDS } from "./ax.js";
@@ -37,6 +41,37 @@ import {
 import type { SseClient } from "./sse.js";
 
 const MAX_BODY_BYTES = 1024 * 1024;
+const PROJECT_MODEL_FIELDS: readonly ProjectModelField[] = ['agent', 'model', 'effort'];
+
+/** Parses the browser's partial patch; absent keys stay absent and null/blank clears a field. */
+function projectModelConfigBody(body: JsonBody): { name: string; patch: ProjectModelPatch } {
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  if (!name) throw new Error('name is required');
+  const patch: ProjectModelPatch = {};
+  for (const block of ['runner', 'review'] as const) {
+    if (!(block in body) || body[block] === undefined) continue;
+    const raw = body[block];
+    if (raw === null) {
+      patch[block] = null;
+      continue;
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error(`${block} must be an object or null`);
+    }
+    const source = raw as Record<string, unknown>;
+    const blockPatch: ProjectAgentModelPatch = {};
+    for (const field of PROJECT_MODEL_FIELDS) {
+      if (!(field in source) || source[field] === undefined) continue;
+      const value = source[field];
+      if (value !== null && typeof value !== 'string') {
+        throw new Error(`${block}.${field} must be a string or null`);
+      }
+      blockPatch[field] = value;
+    }
+    patch[block] = blockPatch;
+  }
+  return { name, patch };
+}
 
 const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -349,6 +384,16 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
         } else {
           sendJson(res, 400, { ok: false, error: "mode must be \"orca\" or \"path\"" });
         }
+        ctx.broadcast(true);
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+    "/api/projects/config": async ({ res, body }) => {
+      try {
+        const { name, patch } = projectModelConfigBody(body);
+        const result = setProjectModelConfig(ctx.home, name, patch);
+        sendJson(res, 200, { ok: true, changed: result.changed });
         ctx.broadcast(true);
       } catch (e) {
         sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });

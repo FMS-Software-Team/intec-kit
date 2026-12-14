@@ -22,6 +22,9 @@ commands:
   new <name>            scaffold a new skill and register it in the manifest
   project list          list projects in ~/.config/intec/projects.yaml (works from any dir)
   project add <name>    register a project: --cwd <path> [--role dev]
+  project set <name>    set per-project model config: [--agent <id>] [--model <id>] [--effort <level>]
+                        [--review-agent <id>] [--review-model <id>] [--review-effort <level>]
+                        [--unset <field,...>] [--dry-run]
   project remove <name> drop a project from the registry
   project resolve <a,b> map projects to absolute cwd + Orca repo id (--json)
   todo add              queue a settled brief (--brief-file <f>|- --project a[,b] [--after 1,2]
@@ -65,7 +68,7 @@ commands:
   web service install|uninstall|status cài service tự khởi động (systemd/Task Scheduler)
 
 options:
-  --agent pi,omp,...    limit to these agents
+  --agent pi,omp,...    limit to these agents (project set: runner.agent)
   --skill a,b           limit to these resources (dest names)
   --type skill|agent|rule   resource type for 'new' (default skill)
   --dry-run             show what would change without writing
@@ -84,8 +87,9 @@ options:
   --review              todo add: review the result with a second session before approving
   --review-rounds <n>   todo add: most review rounds to run (1-10, default 4)
   --review-agent <id>   todo add: agent for the reviewer (default: project review.agent)
-  --review-model <id>   legacy, rejected: khai review.model trong projects.yaml
-  --review-effort <level>  legacy, rejected: khai review.effort trong projects.yaml
+  --review-model <id>   project set: review.model; todo add rejects it (khai trong projects.yaml)
+  --review-effort <level>  project set: review.effort; todo add rejects it (khai trong projects.yaml)
+  --unset <field,...>   project set: clear fields, e.g. model,review.effort
   --attempt <n>         todo review: claim the attempt a detached child was spawned for
   --review-timeout <giây>  todo review: ceiling of one review turn in seconds (60-7200, default 1800
                         or defaults.review.turnTimeoutSeconds)
