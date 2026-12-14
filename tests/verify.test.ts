@@ -312,7 +312,8 @@ describe('admission ceiling', () => {
   it('dispatchNow runs the item when a slot is free, and logs where it came from', () => {
     writeRegistry();
     seed([item(1)], 2);
-    const dispatched = dispatchNow(home, 1, opts());
+    const { item: dispatched, deferred } = dispatchNow(home, 1, opts());
+    expect(deferred).toBeNull();
     expect(dispatched.state).toBe('running');
     expect(logs).toContain('dispatched #1 via --now');
   });
@@ -343,7 +344,8 @@ describe('admission ceiling', () => {
       item(3, { state: 'done', worktreePath: done }),
     ], 4);
 
-    const dispatch = dispatchNow(home, 2, opts());
+    const { item: dispatch, deferred } = dispatchNow(home, 2, opts());
+    expect(deferred).toContain('over-cpu');
     expect(dispatch.state).toBe('verify-queued');
     expect(dispatch.error).toContain('over-cpu');
 

@@ -13,7 +13,7 @@ import {pickVerifySlot, runVerifyPlan, verifyEnv, verifyOutDir, writeVerifyLog,
   type VerifyConfig, type VerifyPlanResult,
 } from "../verify.js";
 import {
-  DEFAULT_MAX_PARALLEL, FALLBACK_SKILL, STOP_TREE_GRACE_MS, type AdmissionReason, type RunOptions,
+  BUILTIN_SKILL_MISS_REFRESH_MS, DEFAULT_MAX_PARALLEL, FALLBACK_SKILL, STOP_TREE_GRACE_MS, type AdmissionReason, type RunOptions,
   type TodoItem, type TodoQueue, type TodoState,
 } from "./types.js";
 import {
@@ -121,13 +121,36 @@ function skillCwdOf(registry: ProjectRegistry, item: TodoItem, home: string): st
   return entry ? path.resolve(expandHome(entry.cwd, home)) : null;
 }
 
+/** The skills the todos of one project directory resolve to, split by what a miss costs. */
+interface WantedSkills {
+  /** Set by a person; a miss fails the todo, so a cached list is always checked against pi. */
+  configured: Set<string>;
+  /** The built-in default, when a todo falls through to it; a miss only falls back. */
+  builtin: string | null;
+}
+
+/**
+ * Whether a cached list must be asked of pi again before it decides a dispatch. A missing
+ * configured skill always asks (it may have been installed since). A missing built-in default
+ * asks only once the list is {@link BUILTIN_SKILL_MISS_REFRESH_MS} old: on a machine without it
+ * every pass would otherwise start pi for seconds just to fall back again. The fallback itself
+ * matters only when the default is missing, and the same rule covers it.
+ */
+function cachedListIsStale(catalogue: SkillCatalogue, wanted: WantedSkills, now: number): boolean {
+  const has = (name: string): boolean => catalogue.skills.some((skill) => skill.name === name);
+  if ([...wanted.configured].some((name) => !has(name))) return true;
+  if (!wanted.builtin || has(wanted.builtin)) return false;
+  const age = now - Date.parse(catalogue.fetchedAt);
+  return !(Number.isFinite(age) && age >= 0 && age < BUILTIN_SKILL_MISS_REFRESH_MS);
+}
+
 /**
  * Reads, without the queue lock, the skill catalogue of every project directory the todos picked
  * from an unlocked read of the queue may be dispatched in: once per directory, and once more,
- * fresh, when a cached list lacks a skill one of them resolves to (it may have been installed
- * since). pi is never started while the lock is held; the lock-holding dispatch only looks the
- * answer up. A queue or registry that cannot be read here yields an empty lookup: the locked pass
- * reports that error itself.
+ * fresh, when a cached list lacks a skill one of them resolves to (see {@link cachedListIsStale}).
+ * pi is never started while the lock is held; the lock-holding dispatch only looks the answer up.
+ * A queue or registry that cannot be read here yields an empty lookup: the locked pass reports
+ * that error itself.
  */
 export function prefetchSkillCatalogues(
   home: string,
@@ -147,21 +170,21 @@ export function prefetchSkillCatalogues(
     return lookup;
   }
   if (!registry) return lookup;
-  const wanted = new Map<string, Set<string>>();
+  const wanted = new Map<string, WantedSkills>();
   for (const item of pick(queue)) {
     const cwd = skillCwdOf(registry, item, home);
     if (!cwd) continue;
-    const names = wanted.get(cwd) ?? new Set<string>();
+    const skills = wanted.get(cwd) ?? { configured: new Set<string>(), builtin: null };
     const resolved = resolveSkill(registry, item, queue);
-    names.add(skillNameOf(resolved.spec));
-    if (resolved.source === 'builtin') names.add(skillNameOf(FALLBACK_SKILL));
-    wanted.set(cwd, names);
+    if (resolved.source === 'builtin') skills.builtin = skillNameOf(resolved.spec);
+    else skills.configured.add(skillNameOf(resolved.spec));
+    wanted.set(cwd, skills);
   }
   const load = skillCatalogueLoader(home, options);
-  for (const [cwd, names] of wanted) {
+  const now = (options.now ?? Date.now)();
+  for (const [cwd, skills] of wanted) {
     let catalogue = load(cwd, false);
-    const missing = [...names].some((name) => !catalogue.skills.some((skill) => skill.name === name));
-    if (missing && catalogue.cached && !catalogue.error) catalogue = load(cwd, true);
+    if (catalogue.cached && !catalogue.error && cachedListIsStale(catalogue, skills, now)) catalogue = load(cwd, true);
     byCwd.set(cwd, catalogue);
   }
   return lookup;
@@ -926,8 +949,15 @@ export function verifyTodo(home: string, id: number, options: RunOptions = {}): 
   return { item: finished, ran: true };
 }
 
-/** `--now`: dispatch one item and ignore the slot count. */
-export function dispatchNow(home: string, id: number, options: RunOptions = {}): TodoItem {
+/** What `--now` did with the todo. */
+export interface DispatchNowResult {
+  item: TodoItem;
+  /** Why the todo was left for a later pass instead of started now; null once it is dispatched. */
+  deferred: string | null;
+}
+
+/** `--now`: dispatch one item ahead of the queue; it still waits for a free slot and resources. */
+export function dispatchNow(home: string, id: number, options: RunOptions = {}): DispatchNowResult {
   const log = options.log ?? (() => {});
   const skills = prefetchSkillCatalogues(home, options, (queue) => queue.items.filter((item) => item.id === id), log);
   const release = acquireLock(home);
@@ -951,16 +981,16 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
         throw new Error(`todo #${id}: ${admission.detail}; --now chỉ xét trước hàng đợi, vẫn tôn trọng maxParallel (nâng maxParallel nếu thật sự cần)`);
       }
       queueAsWaiting(home, queue, item, admission, log);
-      return item;
+      return { item, deferred: item.error ?? `chờ tài nguyên (${admission.reason})` };
     }
     warnLegacyModelFields(home, item, log);
     const deferred = dispatchItem(queue, item, makeContext(home, options, skills));
     if (deferred) {
       log(deferred);
-      return item;
+      return { item, deferred };
     }
     log(`dispatched #${id} via --now`);
-    return item;
+    return { item, deferred: null };
   } finally {
     release();
   }

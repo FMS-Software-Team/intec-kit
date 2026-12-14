@@ -6,7 +6,7 @@
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { parseSkillSpec } from './todos/skill-spec.js';
+import { parseOptionalSkillSpec } from './todos/skill-spec.js';
 
 export const PROTOCOL_VERSION = '2025-06-18';
 
@@ -99,7 +99,9 @@ export const TOOLS: ToolDef[] = [
       const args = ['todo', 'add', '--brief-file', '-', '--project', projects.join(',')];
       const name = str(i, 'name', false);
       if (name) args.push('--name', name);
-      if (i.skill !== undefined) args.push('--skill', parseSkillSpec(i.skill, '"skill"').text);
+      // Blank or null means "not set", as the description promises: the configured skill applies.
+      const skill = parseOptionalSkillSpec(i.skill, '"skill"');
+      if (skill) args.push('--skill', skill);
       if (Array.isArray(i.after) && i.after.length > 0) {
         if (i.after.some((n) => !Number.isInteger(n) || (n as number) < 1)) throw new Error('"after" phải là các id nguyên dương');
         args.push('--after', i.after.join(','));

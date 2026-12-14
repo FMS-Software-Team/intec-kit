@@ -448,4 +448,29 @@ describe('loadTodosTolerant keeps what the store keeps', () => {
     const saved = YAML.parse(fs.readFileSync(todosFile(), 'utf-8')) as { items: Record<string, unknown>[] };
     expect(saved.items[1]).toMatchObject({ skill: 'ak-vibe --beta', ranSkill: 'ak-cook', notifyThread: 'thread-9', notified: ['done#0'] });
   });
+
+  it('keeps a pinned skill it cannot validate as written, so a save never unpins it', () => {
+    fs.writeFileSync(todosFile(), YAML.stringify({
+      version: 1,
+      maxParallel: 2,
+      items: [fullItem(7, { skill: 'ak-cook xoá', followUps: 'not a list' })],
+    }));
+    const warnings: string[] = [];
+    const queue = loadTodosTolerant(home, { onWarn: (m) => warnings.push(m) });
+    const [item] = queue.items;
+    expect(item.skill).toBe('ak-cook xoá');
+    // Every other readable field survives next to the broken ones.
+    expect(item.branch).toBe('feat/7');
+    expect(item.ranSkill).toBe('ak-cook');
+    expect(item.notified).toEqual(['done#0']);
+    expect(item.followUps).toBeUndefined();
+    expect(warnings.join('\n')).toMatch(/items\[0\]\.skill/);
+    expect(warnings.join('\n')).toMatch(/items\[0\]\.followUps/);
+
+    saveTodos(home, queue);
+    const saved = YAML.parse(fs.readFileSync(todosFile(), 'utf-8')) as { items: Record<string, unknown>[] };
+    expect(saved.items[0].skill).toBe('ak-cook xoá');
+    // The strict reader still refuses it, so dispatch reports the bad skill instead of running it.
+    expect(() => loadTodos(home)).toThrow(/items\[0\]\.skill/);
+  });
 });

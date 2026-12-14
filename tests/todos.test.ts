@@ -23,6 +23,7 @@ import {
   type AgentRow, type TodoDefaults, type TodoItem, type TodoQueue,
 } from '../src/todos.js';
 import { todo as todoCommand } from '../src/commands.js';
+import { nowDispatchMessage } from '../src/commands/todo.js';
 import { buildSnapshot } from '../src/dashboard/snapshot.js';
 import { fakeSkillRun, piSkills } from './fixtures/pi-skills.js';
 
@@ -908,10 +909,38 @@ describe('dispatchNow', () => {
   it('dispatches ahead of the queue when a slot is free', () => {
     const orca = fakeOrca();
     seed([baseItem(1), baseItem(2)], 1);
-    const item = dispatchNow(home, 2, { skillRun: piSkills, run: orca.run, cmd: 'orca-ide' });
+    const { item, deferred } = dispatchNow(home, 2, { skillRun: piSkills, run: orca.run, cmd: 'orca-ide' });
+    expect(deferred).toBeNull();
     expect(item.state).toBe('running');
+    expect(nowDispatchMessage({ item, deferred })).toMatch(new RegExp(`^dispatched #2 → ${item.worktreePath}`));
     expect(orca.creates()).toHaveLength(1);
     expect(stateOf(1)).toBe('ready');
+  });
+
+  it('says the todo stays queued, never "dispatched", when the pass had to defer it', () => {
+    const feDir = path.join(home, 'work', 'fe');
+    fs.mkdirSync(feDir, { recursive: true });
+    fs.writeFileSync(registryPath(home), 'version: 1\nsessions:\n'
+      + `  - { name: be, cwd: ${JSON.stringify(repoDir)}, role: dev }\n`
+      + `  - { name: fe, cwd: ${JSON.stringify(feDir)}, role: dev }\n`);
+    const orca = fakeOrca();
+    seed([baseItem(1)], 2);
+    const pi = fakeSkillRun();
+    // The todo moves to another project while pi lists skills, before the queue lock is taken.
+    const skillRun: typeof pi.run = (cmd, args, options) => {
+      const queue = loadTodos(home);
+      queue.items[0].projects = ['fe'];
+      saveTodos(home, queue);
+      return pi.run(cmd, args, options);
+    };
+    const result = dispatchNow(home, 1, { skillRun, run: orca.run, cmd: 'orca-ide' });
+    expect(result.deferred).toMatch(/giữ ready, giao ở lượt sau/);
+    expect(result.item.state).toBe('ready');
+    expect(orca.creates()).toHaveLength(0);
+    expect(stateOf(1)).toBe('ready');
+    const message = nowDispatchMessage(result);
+    expect(message).toMatch(/^todo #1 giữ ready, sẽ giao ở lượt sau/);
+    expect(message).not.toMatch(/dispatched|no path/);
   });
 
   it('refuses to jump an unapproved dependency', () => {

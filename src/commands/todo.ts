@@ -7,7 +7,7 @@ import {
   replyTodo, resolveRunner, resolveTimer, retryTodo, runQueue, sendTodo,
   todosNeedingInput, todosPath, todoShowLines, unblockTodo, updateQueueSettings,
   verifyConfigOf, verifyTodo, waitForTodos, TIMER_INTERVAL_MAX,
-  TIMER_INTERVAL_MIN, WAIT_SUCCESS_STATES, type TimerPatch, type TodoItem, type TodoQueue,
+  TIMER_INTERVAL_MIN, WAIT_SUCCESS_STATES, type DispatchNowResult, type TimerPatch, type TodoItem, type TodoQueue,
   type WaitOutcome,
 } from '../todos.js';
 import { capacityOf, diskGate, execDocker, pickVerifySlot, verifyOutDir } from '../verify.js';
@@ -159,8 +159,16 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
     console.log('queued; intec web dispatches it at the next 90s pass (or run: intec todo run)');
     return;
   }
-  const sent = dispatchNow(home, item.id, { log: (line) => console.log(line) });
-  console.log(`dispatched #${sent.id} → ${sent.worktreePath ?? '(no path)'} (${sent.agent}${sent.branch ? `, ${sent.branch}` : ''})`);
+  console.log(nowDispatchMessage(dispatchNow(home, item.id, { log: (line) => console.log(line) })));
+}
+
+/**
+ * The line `todo add --now` ends with. A todo the pass had to leave for later is still queued, not
+ * a failure: it is said so plainly and the command exits 0.
+ */
+export function nowDispatchMessage({ item, deferred }: DispatchNowResult): string {
+  if (deferred) return `todo #${item.id} giữ ${item.state}, sẽ giao ở lượt sau: ${deferred}`;
+  return `dispatched #${item.id} → ${item.worktreePath ?? '(no path)'} (${item.agent}${item.branch ? `, ${item.branch}` : ''})`;
 }
 
 /** Every notify field is explicit, so a script sees them even before the first report. */

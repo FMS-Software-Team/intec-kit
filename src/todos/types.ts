@@ -228,6 +228,11 @@ export const DEFAULT_DEFAULTS: TodoDefaults = { agent: DEFAULT_AGENT, model: nul
 export const DEFAULT_SKILL = 'ak-vibe --beta';
 /** What a worker runs when the built-in default skill is not installed on this machine. */
 export const FALLBACK_SKILL = 'ak-cook';
+/**
+ * How long a skill list that lacks only the built-in default stays trusted. That miss never fails
+ * a todo (it falls back), so asking pi again on every pass would only cost seconds of pi startup.
+ */
+export const BUILTIN_SKILL_MISS_REFRESH_MS = 10 * 60 * 1000;
 /** Every follow-up turn is "more work on the same branch", whatever skill started the todo. */
 export const CONTINUE_SKILL = 'ak-cook';
 /** Skills that open their own pull request, so the master bot must not open a second one. */

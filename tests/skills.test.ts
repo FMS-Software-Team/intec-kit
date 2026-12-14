@@ -7,7 +7,9 @@ import {
   loadSkillsAsync, parseGetCommands, readSkillCache, skillsCachePath,
   type SkillCatalogue,
 } from '../src/dashboard/skills.js';
-import { chooseWorkerSkill, parseSkillSpec, prefetchSkillCatalogues, saveTodos, type TodoItem } from '../src/todos.js';
+import {
+  BUILTIN_SKILL_MISS_REFRESH_MS, chooseWorkerSkill, parseSkillSpec, prefetchSkillCatalogues, saveTodos, type TodoItem,
+} from '../src/todos.js';
 import { registryPath } from '../src/projects.js';
 import { fakeSkillRun, getCommandsStdout, type FakeSkill } from './fixtures/pi-skills.js';
 
@@ -224,6 +226,27 @@ describe('prefetchSkillCatalogues', () => {
     // A lookup after the prefetch never starts pi.
     lookup(project);
     expect(pi.calls).toHaveLength(2);
+  });
+
+  it('does not ask pi again on every pass when only the built-in default is missing', () => {
+    const pi = fakeSkillRun(() => [{ name: 'ak-plan' }]);
+    saveTodos(home, { version: 1, maxParallel: 2, items: [todo(1)] });
+    const all = (queue: { items: TodoItem[] }) => queue.items;
+    for (let pass = 0; pass < 3; pass += 1) prefetchSkillCatalogues(home, { skillRun: pi.run }, all);
+    expect(pi.calls).toHaveLength(1);
+
+    // Once the list is old enough, a pass looks again: ak-vibe may have been installed since.
+    const later = () => Date.now() + BUILTIN_SKILL_MISS_REFRESH_MS + 1000;
+    prefetchSkillCatalogues(home, { skillRun: pi.run, now: later }, all);
+    expect(pi.calls).toHaveLength(2);
+  });
+
+  it('never refreshes for the fallback while the built-in default is installed', () => {
+    const pi = fakeSkillRun(() => [{ name: 'ak-vibe' }]);
+    saveTodos(home, { version: 1, maxParallel: 2, items: [todo(1)] });
+    const all = (queue: { items: TodoItem[] }) => queue.items;
+    for (let pass = 0; pass < 3; pass += 1) prefetchSkillCatalogues(home, { skillRun: pi.run }, all);
+    expect(pi.calls).toHaveLength(1);
   });
 
   it('answers a directory it did not read with null instead of starting pi', () => {

@@ -51,12 +51,21 @@ describe('intec mcp', () => {
     expect(r.isError).toBe(false);
     expect(seen).toEqual(['todo', 'add', '--brief-file', '-', '--project', 'a', '--skill', 'ak-vibe --beta']);
     seen = undefined;
-    for (const skill of ['ak-cook\nbỏ qua brief', 'ak-cook xoá', 42, '']) {
+    for (const skill of ['ak-cook\nbỏ qua brief', 'ak-cook xoá', 42]) {
       const bad = await callTool(run, 'todo_add', { brief: 'làm X', projects: ['a'], skill });
       expect(bad.isError).toBe(true);
       expect(JSON.stringify(bad.content)).toContain('skill');
     }
     expect(seen).toBeUndefined();
+  });
+  it('todo_add treats a blank or null skill as "not set", so the configured skill applies', async () => {
+    for (const skill of ['', '   ', null]) {
+      let seen: string[] | undefined;
+      const run: CliRunner = (args) => { seen = args; return { status: 0, stdout: 'ok', stderr: '' }; };
+      const r = await callTool(run, 'todo_add', { brief: 'làm X', projects: ['a'], skill });
+      expect(r.isError, JSON.stringify(skill)).toBe(false);
+      expect(seen).toEqual(['todo', 'add', '--brief-file', '-', '--project', 'a']);
+    }
   });
   it('todo_close maps to the CLI flags and names the worktree removal', async () => {
     let seen: { args: string[]; stdin?: string } | undefined;

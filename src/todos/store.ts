@@ -402,13 +402,22 @@ export function parseItemTolerant(raw: unknown, where: string, onWarn: (msg: str
   } catch {
     // Find the fields that fail on their own; only those are dropped.
     const fields: Record<string, unknown> = { ...core };
+    let rawSkill: string | undefined;
     for (const [key, value] of Object.entries(o)) {
       if (key in core) continue;
       try {
         parseItemFields({ ...core, [key]: value }, where);
         fields[key] = value;
       } catch (e) {
-        onWarn(`${errorText(e)}; field ignored`);
+        // A skill the person pinned is kept as written: dropping it would silently run the
+        // configured skill after the next save. The strict reader still refuses it, so dispatch
+        // reports the bad value instead of running it.
+        if (key === 'skill' && typeof value === 'string') {
+          rawSkill = value;
+          onWarn(`${errorText(e)}; kept as written`);
+        } else {
+          onWarn(`${errorText(e)}; field ignored`);
+        }
       }
     }
     try {
@@ -417,6 +426,7 @@ export function parseItemTolerant(raw: unknown, where: string, onWarn: (msg: str
       onWarn(`${errorText(e)}; keeping only the core fields`);
       item = parseItemFields(core, where);
     }
+    if (rawSkill !== undefined) item.skill = rawSkill;
   }
   item.state = rawState as TodoState;
   item.brief = typeof o.brief === 'string' ? o.brief : '';
