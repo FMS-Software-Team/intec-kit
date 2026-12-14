@@ -6,6 +6,7 @@
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { parseSkillSpec } from './todos/skill-spec.js';
 
 export const PROTOCOL_VERSION = '2025-06-18';
 
@@ -79,6 +80,10 @@ export const TOOLS: ToolDef[] = [
         brief: { type: 'string', description: 'Nội dung handoff brief' },
         projects: { type: 'array', items: { type: 'string' }, minItems: 1 },
         name: { type: 'string' },
+        skill: {
+          type: 'string',
+          description: 'Skill worker chạy: "<tên> [--đối-số]", ví dụ "ak-cook". Bỏ trống thì dùng runner.skill/defaults.skill (mặc định ak-vibe --beta).',
+        },
         after: { type: 'array', items: { type: 'integer' } },
         verify: { type: 'boolean' },
         now: { type: 'boolean' },
@@ -94,6 +99,7 @@ export const TOOLS: ToolDef[] = [
       const args = ['todo', 'add', '--brief-file', '-', '--project', projects.join(',')];
       const name = str(i, 'name', false);
       if (name) args.push('--name', name);
+      if (i.skill !== undefined) args.push('--skill', parseSkillSpec(i.skill, '"skill"').text);
       if (Array.isArray(i.after) && i.after.length > 0) {
         if (i.after.some((n) => !Number.isInteger(n) || (n as number) < 1)) throw new Error('"after" phải là các id nguyên dương');
         args.push('--after', i.after.join(','));

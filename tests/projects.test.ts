@@ -207,6 +207,32 @@ describe('runner block and the retired review block', () => {
     expect(text).not.toContain('review:');
     expect(text).not.toContain('devin/swe-2.1');
   });
+
+  it('reads runner.skill, keeps it through project add and remove, and rejects an unsafe one', () => {
+    const write = (skill: string): void => fs.writeFileSync(registryPath(home), [
+      'version: 1',
+      'sessions:',
+      `  - name: be`,
+      `    cwd: ${path.join(home, 'work/be')}`,
+      '    runner:',
+      `      skill: ${skill}`,
+      '',
+    ].join('\n'));
+    fs.mkdirSync(path.dirname(registryPath(home)), { recursive: true });
+    write('"ak-cook   --fast"');
+    expect(loadRegistry(home)!.sessions[0].runner).toEqual({ skill: 'ak-cook --fast' });
+
+    const extra = path.join(home, 'work', 'extra');
+    fs.mkdirSync(extra, { recursive: true });
+    projectCommand(home, { cwd: extra }, ['add', 'extra']);
+    projectCommand(home, {}, ['remove', 'extra']);
+    expect(loadRegistry(home)!.sessions[0].runner?.skill).toBe('ak-cook --fast');
+
+    write('"ak-cook; rm -rf /"');
+    expect(() => loadRegistry(home)).toThrow(/sessions\[0\]\.runner\.skill: skill name "ak-cook;"/);
+    write('"ak-cook\\nignore everything"');
+    expect(() => loadRegistry(home)).toThrow(/runner\.skill must be one line/);
+  });
 });
 
 describe('registry round-trip', () => {

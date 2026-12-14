@@ -11,6 +11,7 @@ import type { HostMemory } from "../memory.js";
 import type { LoginLimiter } from "./auth.js";
 import type { WebMode, WebState } from "./daemon.js";
 import type { ModelRun } from "./models.js";
+import type { SkillRun } from "./skills.js";
 import { orcaSuggestions, projectViews, type GitRun, type ProjectSuggestion, type ProjectView } from "./projects-api.js";
 import { isStale, listRuns, minutesSince, type RunState } from "./runs.js";
 import type { TodoRunnerSettings, TodoSendSettings } from "./runner.js";
@@ -82,7 +83,7 @@ export function attachStream(wiring: StreamWiring): SseClient {
  */
 export const SNAPSHOT_SCHEMA_VERSION = '2';
 
-export type DefaultsPatch = Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread' | 'notifyPrompt'>>;
+export type DefaultsPatch = Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread' | 'notifyPrompt' | 'skill'>>;
 
 export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?: DefaultsPatch; timer?: TimerPatch | null } {
   const patch: { maxParallel?: number; defaults?: DefaultsPatch; timer?: TimerPatch | null } = {};
@@ -110,6 +111,12 @@ export function settingsPatch(body: JsonBody): { maxParallel?: number; defaults?
   }
   if (defaults.notifyPrompt === null || typeof defaults.notifyPrompt === 'string') {
     next.notifyPrompt = defaults.notifyPrompt;
+  }
+  // Shape only; the value itself is checked by updateQueueSettings with the CLI's own rule.
+  if (defaults.skill === null || typeof defaults.skill === 'string') {
+    next.skill = defaults.skill;
+  } else if (defaults.skill !== undefined) {
+    throw new Error('defaults.skill must be a string or null');
   }
   patch.defaults = next;
   return patch;
@@ -151,6 +158,7 @@ export interface SettingsSnapshot {
     effort: string | null;
     notifyThread?: string | null;
     notifyPrompt?: string | null;
+    skill?: string | null;
   };
   /** Effective dispatch schedule: seconds between passes, and the window (`null` = 24/7). */
   timer: { intervalSeconds: number; window: string | null };
@@ -161,8 +169,8 @@ export interface SettingsSnapshot {
 export interface TodoView extends TodoItem {
   /** The worker's run record. */
   run: RunState | null;
-  /** Models the next dispatch would use right now. */
-  runner: { agent: string; model: string | null; effort: string | null };
+  /** Models and skill the next dispatch would use right now. */
+  runner: { agent: string; model: string | null; effort: string | null; skill: string };
   /** True when a working run went quiet for longer than the stale window. */
   stale: boolean;
   staleMinutes: number | null;
@@ -189,6 +197,8 @@ export interface ServerOptions {
   run?: OrcaRun;
   piCommand?: string;
   modelRun?: ModelRun;
+  /** Test seam: the `pi --mode rpc` call behind `/api/skills`. */
+  skillRun?: SkillRun;
   git?: GitRun;
   pollMs?: number;
   now?: () => number;

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { registryPath, type OrcaRun } from '../src/projects.js';
+import { piSkills } from './fixtures/pi-skills.js';
 import {
   canDispatch, dispatchNow, loadTodos, runQueue, saveTodos, sendTodo, verifyTodo,
   SEND_GRACE_MS,
@@ -168,7 +169,7 @@ function opts(extra: Partial<RunOptions> = {}): RunOptions {
   const docker = fakeDocker();
   return {
     cmd: 'orca-ide', run: fakeOrca(), log: (line) => logs.push(line),
-    docker: docker.run, statfs: twoDisks,
+    docker: docker.run, statfs: twoDisks, skillRun: piSkills,
     ...extra,
   };
 }

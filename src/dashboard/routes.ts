@@ -24,6 +24,8 @@ import {
   renderStateMarkdown,
 } from "./markdown.js";
 import { loadModels, type ModelCache, type ModelRun } from "./models.js";
+import { explicitPiAgentDir, loadSkills, type SkillRun } from "./skills.js";
+import { expandHome } from "../paths.js";
 import { authorize, hostAllowedFor, hostAllowedIn, isLoopbackAddress, isProxyForwarded, originAllowedIn } from "./origin.js";
 import { bearerOf, createToken, listTokens, revokeToken, verifyToken } from "../mcp-tokens.js";
 import { handleMessage, spawnCli, type Rpc } from "../mcp.js";
@@ -188,6 +190,7 @@ export interface RouterContext {
   piCommand: string;
   run?: OrcaRun;
   modelRun?: ModelRun;
+  skillRun?: SkillRun;
   git?: GitRun;
   todoSend?: TodoSendSettings;
   now: () => number;
@@ -731,6 +734,32 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
         refresh: url.searchParams.get("refresh") === "1",
       });
       sendJson(res, 200, cache);
+      return;
+    }
+
+    if ((req.method ?? "GET") === "GET" && url.pathname === "/api/skills") {
+      // pi lists skills per directory (`<cwd>/.pi/skills`), so the catalogue is read in a project.
+      let cwd = ctx.home;
+      const project = url.searchParams.get("project");
+      try {
+        const reg = loadRegistry(ctx.home);
+        const entry = project ? reg?.sessions.find((s) => s.name === project) : reg?.sessions[0];
+        if (project && !entry) {
+          sendApiError(res, 404, "NOT_FOUND", `project "${project}" is not in the registry`);
+          return;
+        }
+        if (entry) cwd = path.resolve(expandHome(entry.cwd, ctx.home));
+      } catch (e) {
+        if (project) {
+          sendApiError(res, 500, "INTERNAL_ERROR", e instanceof Error ? e.message : String(e));
+          return;
+        }
+      }
+      const catalogue = loadSkills({
+        home: ctx.home, cwd, command: ctx.piCommand, run: ctx.skillRun, agentDir: explicitPiAgentDir(ctx.home),
+        refresh: url.searchParams.get("refresh") === "1",
+      });
+      sendJson(res, 200, catalogue);
       return;
     }
 

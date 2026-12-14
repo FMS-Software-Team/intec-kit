@@ -19,6 +19,7 @@ function sessionHasUserText(file: string, needle: string): boolean {
   });
 }
 import { acquireFileLock } from '../src/flock.js';
+import { piSkills } from './fixtures/pi-skills.js';
 import {
   buildStartPrompt, loadTodos, replyTodo, saveTodos, sessionMarkerOf, sendTodo, todoLockPath, runQueue,
   type AgentRow, type TodoDefaults, type TodoItem, type TodoQueue,
@@ -258,6 +259,7 @@ function pass(orca: { run: OrcaRun }, proc: { state: FakeProcState }, options: {
 } = {}) {
   return runQueue(home, {
     cmd: 'orca-ide',
+    skillRun: piSkills,
     run: (cmd, args) => {
       if (args[0] === 'agent' && args[1] === 'list' && options.agents) {
         return JSON.stringify({ ok: true, result: { agents: options.agents } });

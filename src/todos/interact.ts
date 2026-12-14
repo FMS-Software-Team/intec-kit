@@ -4,7 +4,7 @@ import { resumeCommand } from "../agent-resume.js";
 import { clearRun, resetWorkerRun } from "../dashboard/runs.js";
 import { execOrca, orcaCommand, stopPolicyOf, type OrcaRun, type ProjectRegistry } from "../projects.js";
 import {
-  RESUME_READY_POLL_MS, RESUME_READY_TIMEOUT_MS, type Admission, type RunOptions, type TodoItem, type TodoQueue,
+  CONTINUE_SKILL, RESUME_READY_POLL_MS, RESUME_READY_TIMEOUT_MS, type Admission, type RunOptions, type TodoItem, type TodoQueue,
 } from "./types.js";
 import {
   acquireLock, acquireTodoLock, asRecord, clearNeedsInput, clearVerifyResult, errorMessageOf,
@@ -16,6 +16,7 @@ import {
   launchWithReplay, liveAgentMemoryMb, liveTerminals, ownAgentTerminals, requireDelivered,
   typeInto, type CapacityContext, type TerminalRow,
 } from "./orca.js";
+import { skillCommandLine } from "./skill-spec.js";
 
 export interface ReplyResult {
   item: TodoItem;
@@ -61,10 +62,13 @@ export function replyTodo(home: string, id: number, answer: string, options: Run
   }
 }
 
-/** `/ak-cook`, the unattended note, then the previous brief and the new request on the same branch. */
+/**
+ * `/skill:ak-cook` whatever skill started the todo (a follow-up is more work on the same branch),
+ * the unattended note, then the previous brief and the new request.
+ */
 export function buildContinuePrompt(item: TodoItem, request: string): string {
   return [
-    '/ak-cook', '',
+    skillCommandLine(CONTINUE_SKILL), '',
     UNATTENDED_NOTE, '',
     `Đây là lượt làm tiếp của todo #${item.id} trên worktree đã có (branch ${item.branch ?? 'hiện tại'}).`
     + ' Phiên trước đã kết thúc; đọc git log, git status và báo cáo trong plans/reports/ trước khi sửa, không làm lại từ đầu.',

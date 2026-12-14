@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { memoryEstimator, type AgentMemoryKey, type MemoryEstimate } from "../memory.js";
 import {
-  execOrca, listOrcaRepos, loadRegistry, orcaCommand, registryPath, 
+  execOrca, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolvePiExecutable,
   type OrcaRepo, type OrcaRun, type ProjectRegistry,
 } from "../projects.js";
 import {
@@ -13,13 +13,15 @@ import {
   type VerifyConfig, type VerifyCost,
 } from "../verify.js";
 import {
-  DELIVERED_OUTCOMES, SEND_GRACE_MS, type Admission, type AdmissionSnapshot, type RunOptions,
+  DEFAULT_SKILL, DELIVERED_OUTCOMES, SEND_GRACE_MS, type Admission, type AdmissionSnapshot, type RunOptions,
   type TodoItem, type TodoQueue,
 } from "./types.js";
 import {
   asRecord, errorMessageOf, errorText, obj, resolveRunner, saveTodos, text,
 } from "./store.js";
 import { legacyReviewerOf } from "./legacy-review.js";
+import { explicitPiAgentDir, loadSkills, type SkillCatalogue } from "../dashboard/skills.js";
+import { skillCommandLine } from "./skill-spec.js";
 
 export interface AgentRow {
   orcaSessionId?: string | null;
@@ -239,9 +241,43 @@ export const UNATTENDED_NOTE = [
   'Khi phải hỏi, viết một câu hỏi ngắn kèm đủ ngữ cảnh và các lựa chọn để người đọc trả lời được mà không cần xem lại phiên.',
 ].join('\n');
 
-/** `/ak-cook` first, the unattended-run note, then the brief and the extra worktrees the agent may edit. */
-export function buildStartPrompt(brief: string, extras: ExtraRepo[], marker?: string): string {
-  const parts = ['/ak-cook', '', UNATTENDED_NOTE];
+export interface StartPromptOptions {
+  /** `<name> [--arg …]` the worker starts with; the built-in default when absent. */
+  skill?: string;
+  /** The project runs intec's preview, which turns a draft PR ready once the preview passes. */
+  preview?: boolean;
+}
+
+/**
+ * Where the worker works and how it may go faster, whatever skill it runs. The worktree line
+ * exists because a skill that sets up its own worktree would leave intec watching an empty one.
+ */
+export function workerContextLines(options: { preview?: boolean } = {}): string[] {
+  return [
+    'Ngữ cảnh worker:',
+    '- Dùng worktree và branch hiện tại mà intec đã tạo cho todo này; không tạo worktree hay branch mới.',
+    ...(options.preview
+      ? ['- Nếu mở PR thì mở dạng draft; intec chuyển PR sang ready sau khi preview pass.']
+      : []),
+    '- pi-subagents: dùng subagent `scout` dò code trước khi sửa; tách việc độc lập cho subagent `worker` khi các file không chồng nhau;',
+    '  chạy subagent `reviewer` (ngữ cảnh mới) soát thay đổi trước khi báo xong.',
+  ];
+}
+
+/**
+ * The skill command first (`/skill:<name> [args]`, the only form pi loads a skill from), the
+ * unattended-run note and the worker context, then the brief and the extra worktrees it may edit.
+ */
+export function buildStartPrompt(
+  brief: string,
+  extras: ExtraRepo[],
+  marker?: string,
+  options: StartPromptOptions = {},
+): string {
+  const parts = [
+    skillCommandLine(options.skill ?? DEFAULT_SKILL), '', UNATTENDED_NOTE, '',
+    ...workerContextLines({ preview: options.preview }),
+  ];
   // Only a project that stops finished workers needs a marker: it is how the worker's own session
   // is later told apart from every subagent and fixer that shares the worktree.
   if (marker) parts.push('', marker);
@@ -277,6 +313,8 @@ export interface DispatchContext {
   run: OrcaRun;
   registry: ProjectRegistry;
   repos: OrcaRepo[];
+  /** The skills pi would load in `cwd`: cached, or read fresh when `refresh` is set. */
+  skills: (cwd: string, refresh: boolean) => SkillCatalogue;
 }
 
 
@@ -288,7 +326,11 @@ export function makeContext(home: string, options: RunOptions): DispatchContext 
   }
   const cmd = options.cmd ?? orcaCommand();
   const run = options.run ?? execOrca;
-  return { home, cmd, run, registry, repos: listOrcaRepos(cmd, run) };
+  const skills = (cwd: string, refresh: boolean): SkillCatalogue => loadSkills({
+    home, cwd, refresh, run: options.skillRun, agentDir: explicitPiAgentDir(home),
+    command: options.piCommand || process.env.INTEC_PI_COMMAND || resolvePiExecutable() || 'pi',
+  });
+  return { home, cmd, run, registry, repos: listOrcaRepos(cmd, run), skills };
 }
 
 

@@ -4,6 +4,7 @@ import type { PreviewOptions } from "../preview.js";
 import type { PreviewData, QueuePausedState } from "../preview-lifecycle.js";
 import type { OrcaRun } from "../projects.js";
 import type { CommandRunner, DockerRun, StatfsFn } from "../verify.js";
+import type { SkillRun } from "../dashboard/skills.js";
 
 export type TodoState =
   | 'ready' | 'dispatching' | 'running' | 'done' | 'approved'
@@ -134,6 +135,16 @@ export interface TodoItem {
   priority?: number;
   /** Docker preview & AI verification substate; absent on non-preview projects. */
   preview?: PreviewData;
+  /**
+   * Skill the person pinned for this todo (`<name> [--arg …]`); absent or null resolves from the
+   * project's `runner.skill`, then `defaults.skill`, then {@link DEFAULT_SKILL}.
+   */
+  skill?: string | null;
+  /**
+   * The skill the last dispatch actually started, recorded once at launch so a later config edit
+   * cannot rewrite what this run did. Absent on a todo dispatched before skills were chosen.
+   */
+  ranSkill?: string | null;
 }
 
 /** How many failed sends one event may cost before the queue stops retrying it. */
@@ -156,6 +167,8 @@ export interface TodoDefaults {
   notifyPrompt?: string | null;
   /** Absent keeps the default retry cap, so an older queue keeps its old behaviour. */
   notify?: NotifyConfig;
+  /** Skill a worker starts with when neither the todo nor its project names one. */
+  skill?: string | null;
 }
 
 /**
@@ -190,10 +203,20 @@ export const DEFAULT_AGENT = 'pi';
 /** Only pi runs todo work; the web UI shows this as a read-only runner badge. */
 export const ALLOWED_RUNNERS: readonly string[] = ['pi'];
 export const DEFAULT_DEFAULTS: TodoDefaults = { agent: DEFAULT_AGENT, model: null, effort: null };
+/** Skill a worker starts with when nothing is configured: it reviews its own work and opens a PR. */
+export const DEFAULT_SKILL = 'ak-vibe --beta';
+/** What a worker runs when the built-in default skill is not installed on this machine. */
+export const FALLBACK_SKILL = 'ak-cook';
+/** Every follow-up turn is "more work on the same branch", whatever skill started the todo. */
+export const CONTINUE_SKILL = 'ak-cook';
+/** Skills that open their own pull request, so the master bot must not open a second one. */
+export const PR_OPENING_SKILLS: readonly string[] = ['ak-vibe'];
+/** Longest `<name> [--arg …]` a skill setting may hold. */
+export const SKILL_SPEC_MAX_CHARS = 120;
 /** Failed sends allowed per event before the item stops retrying; 1..10. */
 export const NOTIFY_DEFAULT_MAX_ATTEMPTS = 3;
-/** Built-in notification footer: the responsible master bot acts on done/review-agreed, others ignore. */
-export const DEFAULT_NOTIFY_PROMPT = '→ Nếu event là done/review-agreed và bạn là master phụ trách: kiểm handoff, push, tạo PR base dev gửi PO duyệt; KHÔNG approve/merge. Nếu failed/ask/review-blocked: dừng, không push, báo PO ngắn gọn. Bot khác: bỏ qua.';
+/** Built-in notification footer: the responsible master bot acts on done, others ignore. */
+export const DEFAULT_NOTIFY_PROMPT = '→ Nếu event là done và bạn là master phụ trách: kiểm handoff, push, tạo PR base dev gửi PO duyệt; todo ghi "worker đã mở PR" thì chỉ báo PO link PR, không tạo PR mới; KHÔNG approve/merge. Nếu failed/ask: dừng, không push, báo PO ngắn gọn. Bot khác: bỏ qua.';
 /** Rendered footer ceiling in characters; longer prompts are cut with an ellipsis, never mid-placeholder. */
 export const NOTIFY_PROMPT_MAX_CHARS = 1500;
 export const NOTIFY_MIN_ATTEMPTS = 1;
@@ -243,6 +266,10 @@ export interface RunOptions {
   pidAlive?: (pid: number) => boolean;
   /** Test seam & options passed through to the Docker preview pass. */
   preview?: PreviewOptions;
+  /** Test seam: the `pi --mode rpc` call that lists the skills a worker can start. */
+  skillRun?: SkillRun;
+  /** pi executable the skill catalogue is read with; resolved from PATH when absent. */
+  piCommand?: string;
 }
 
 export type AdmissionReason = 'over-slot' | 'over-cpu' | 'over-disk' | 'over-memory';

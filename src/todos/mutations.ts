@@ -8,6 +8,7 @@ import { cleanupPreviewResources, killPreviewWorker } from "../preview-runner.js
 import type { DockerPreviewRunner } from "../docker-preview.js";
 import { execOrca, loadRegistry, orcaCommand, registryPath, type OrcaRun } from "../projects.js";
 import { removeWorktree, worktreeRemovalArgs } from "./orca.js";
+import { parseOptionalSkillSpec, parseSkillSpec } from "./skill-spec.js";
 import {
   ALLOWED_RUNNERS, DEFAULT_DEFAULTS, 
   type TimerPatch, type TodoClosedWorktree, type TodoDefaults, type TodoItem,
@@ -94,12 +95,14 @@ export interface AddTodoInput {
   after?: number[];
   /** Chat thread to report this todo to; empty text is rejected instead of silently dropped. */
   notifyThread?: string | null;
+  /** Skill pinned on this todo (`<name> [--arg …]`); absent resolves from the project and defaults. */
+  skill?: string | null;
 }
 
 /** Settings the web UI edits; every field is optional so a partial update keeps the rest. */
 export interface QueueSettings {
   maxParallel?: number;
-  defaults?: Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread' | 'notifyPrompt'>>;
+  defaults?: Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread' | 'notifyPrompt' | 'skill'>>;
   /** `timer: null` removes the block; a field set to `null` clears just that field. */
   timer?: TimerPatch | null;
 }
@@ -158,6 +161,12 @@ export function updateQueueSettings(home: string, patch: QueueSettings): TodoQue
         } else if (prompt === null || prompt === undefined) delete next.notifyPrompt;
         else throw new Error('defaults.notifyPrompt must be a string');
       }
+      if ('skill' in patch.defaults) {
+        // Blank or null clears it, so the built-in default applies again.
+        const skill = parseOptionalSkillSpec(patch.defaults.skill, 'defaults.skill');
+        if (skill) next.skill = skill;
+        else delete next.skill;
+      }
       if (!ALLOWED_RUNNERS.includes(next.agent)) {
         throw new Error(`runner "${next.agent}" is not supported (expected: ${ALLOWED_RUNNERS.join(', ')})`);
       }
@@ -205,6 +214,9 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
     const notifyThread = input.notifyThread === undefined
       ? normalizeOptional(defaults.notifyThread)
       : requireNotifyThread(input.notifyThread);
+    const skill = input.skill === undefined || input.skill === null
+      ? undefined
+      : parseSkillSpec(input.skill, '--skill').text;
     const id = nextId(queue.items);
     // The effective agent/model/effort is resolved at dispatch time from projects.yaml and
     // defaults; nothing is frozen onto the todo, so editing either file changes the next run.
@@ -226,6 +238,7 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
       branch: null,
       error: null,
       ...(notifyThread ? { notifyThread } : {}),
+      ...(skill ? { skill } : {}),
     };
     const items = [...queue.items, item];
     assertDependencies(items);

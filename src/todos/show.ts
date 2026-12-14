@@ -19,6 +19,8 @@ export function todoShowLines(
   const worker = resolveRunner(registry, item, queue ?? {});
   const effort = worker.effort ? ` effort ${worker.effort}` : '';
   lines.push(`     model   runner ${worker.model ?? '(chưa cấu hình)'}${effort}`);
+  const ran = item.ranSkill && item.ranSkill !== worker.skill ? `  (lần chạy trước: ${item.ranSkill})` : '';
+  lines.push(`     skill   ${worker.skill}${ran}`);
   if (item.verify) {
     const slot = item.verifySlot === undefined ? '' : `  slot ${item.verifySlot}`;
     const why = item.verify.reason ? `  — ${shorten(item.verify.reason, 120)}` : '';

@@ -7,8 +7,9 @@ import { acquireFileLock } from "../flock.js";
 import { parsePreviewData, serializePreviewData, type QueuePausedState } from "../preview-lifecycle.js";
 import type { ProjectEntry, ProjectRegistry } from "../projects.js";
 import { migrateLegacyReview } from "./legacy-review.js";
+import { parseOptionalSkillSpec } from "./skill-spec.js";
 import {
-  ALLOWED_RUNNERS, DEFAULT_AGENT, DEFAULT_DEFAULTS, DEFAULT_MAX_PARALLEL,
+  ALLOWED_RUNNERS, DEFAULT_AGENT, DEFAULT_DEFAULTS, DEFAULT_MAX_PARALLEL, DEFAULT_SKILL,
   DEFAULT_NOTIFY_PROMPT, NOTIFY_DEFAULT_MAX_ATTEMPTS,
   NOTIFY_LOCK_RETRY_INTERVAL_MS, NOTIFY_LOCK_RETRY_MS, NOTIFY_MAX_ATTEMPTS,
   NOTIFY_MIN_ATTEMPTS,
@@ -25,11 +26,39 @@ export function normalizeOptional(value: string | null | undefined): string | nu
   return trimmed ? trimmed : null;
 }
 
-/** Agent/model/effort a run will actually use; resolved from config every time it is needed. */
+/** Agent/model/effort/skill a run will actually use; resolved from config every time it is needed. */
 export interface EffectiveModel {
   agent: string;
   model: string | null;
   effort: string | null;
+  /** `<name> [--arg …]` the worker prompt starts with. */
+  skill: string;
+}
+
+/** Where the resolved skill came from; only the built-in default may fall back to another skill. */
+export type SkillSource = 'todo' | 'project' | 'defaults' | 'builtin';
+
+export interface ResolvedSkill {
+  spec: string;
+  source: SkillSource;
+}
+
+/**
+ * Skill resolution: the todo's own `skill` → `project.runner.skill` → `defaults.skill` →
+ * {@link DEFAULT_SKILL}. Read at dispatch time, so editing the config changes the next run.
+ */
+export function resolveSkill(
+  registry: ProjectRegistry | null | undefined,
+  item: Pick<TodoItem, 'projects'> & Partial<Pick<TodoItem, 'skill'>>,
+  queue: Pick<TodoQueue, 'defaults'>,
+): ResolvedSkill {
+  const own = normalizeOptional(item.skill);
+  if (own) return { spec: own, source: 'todo' };
+  const project = normalizeOptional(projectOf(registry, item)?.runner?.skill);
+  if (project) return { spec: project, source: 'project' };
+  const defaults = normalizeOptional(queue.defaults?.skill);
+  if (defaults) return { spec: defaults, source: 'defaults' };
+  return { spec: DEFAULT_SKILL, source: 'builtin' };
 }
 
 /** The project that hosts the worker; the first alias is always the main repo. */
@@ -43,11 +72,12 @@ export function projectOf(
 
 /**
  * Worker resolution, read at run time: `project.runner` → `todos.yaml defaults` → pi.
- * The item's own `model`/`effort` are only a trace of the last run and never lock a new one.
+ * The item's own `model`/`effort` are only a trace of the last run and never lock a new one;
+ * only a skill the person pinned on the todo wins over the project (see {@link resolveSkill}).
  */
 export function resolveRunner(
   registry: ProjectRegistry | null | undefined,
-  item: Pick<TodoItem, 'projects'>,
+  item: Pick<TodoItem, 'projects'> & Partial<Pick<TodoItem, 'skill'>>,
   queue: Pick<TodoQueue, 'defaults'>,
 ): EffectiveModel {
   const runner = projectOf(registry, item)?.runner ?? {};
@@ -56,6 +86,7 @@ export function resolveRunner(
     agent: normalizeOptional(runner.agent) ?? normalizeOptional(defaults.agent) ?? DEFAULT_AGENT,
     model: normalizeOptional(runner.model) ?? normalizeOptional(defaults.model),
     effort: normalizeOptional(runner.effort) ?? normalizeOptional(defaults.effort),
+    skill: resolveSkill(registry, item, queue).spec,
   };
 }
 
@@ -201,12 +232,14 @@ function parseDefaults(raw: unknown, where: string): TodoDefaults {
     if (typeof o.notifyPrompt !== 'string') throw new Error(`${where}.notifyPrompt must be a string`);
     notifyPrompt = normalizeNotifyPrompt(o.notifyPrompt) || undefined;
   }
+  const skill = parseOptionalSkillSpec(o.skill, `${where}.skill`);
   return {
     agent,
     model: optionalString(o.model),
     effort: optionalString(o.effort),
     ...(notifyThread ? { notifyThread } : {}),
     ...(notifyPrompt ? { notifyPrompt } : {}),
+    ...(skill ? { skill } : {}),
     ...(o.notify === undefined || o.notify === null ? {} : { notify: parseNotifyConfig(o.notify, `${where}.notify`) }),
   };
 }
@@ -285,6 +318,9 @@ function parseItemFields(o: Record<string, unknown>, where: string): TodoItem {
   const preview = parsePreviewData(o.preview, `${where}.preview`);
   const closedAt = optionalString(o.closedAt);
   const closed = parseClosed(o.closed, `${where}.closed`);
+  const skill = parseOptionalSkillSpec(o.skill, `${where}.skill`);
+  // Written by intec itself at dispatch; read loosely so a hand edit never blocks the queue.
+  const ranSkill = optionalString(o.ranSkill);
   return {
     id,
     projects: stringList(o.projects, `${where}.projects`),
@@ -322,6 +358,8 @@ function parseItemFields(o: Record<string, unknown>, where: string): TodoItem {
     ...(closedAt ? { closedAt } : {}),
     ...(closed.length ? { closed } : {}),
     ...(preview ? { preview } : {}),
+    ...(skill ? { skill } : {}),
+    ...(ranSkill ? { ranSkill } : {}),
   };
 }
 
@@ -477,6 +515,8 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.stoppedAt ? { stoppedAt: item.stoppedAt } : {}),
     ...(item.priority === undefined ? {} : { priority: item.priority }),
     ...(item.preview ? { preview: serializePreviewData(item.preview) } : {}),
+    ...(item.skill ? { skill: item.skill } : {}),
+    ...(item.ranSkill ? { ranSkill: item.ranSkill } : {}),
   };
 }
 

@@ -41,6 +41,23 @@ describe('intec mcp', () => {
     }
     expect(called).toBe(false);
   });
+  it('todo_add passes a valid skill to the CLI and refuses an unsafe one before running it', async () => {
+    let seen: string[] | undefined;
+    const run: CliRunner = (args) => { seen = args; return { status: 0, stdout: 'ok', stderr: '' }; };
+    const tool = TOOLS.find((t) => t.name === 'todo_add');
+    const properties = (tool?.inputSchema as { properties?: Record<string, unknown> } | undefined)?.properties ?? {};
+    expect(properties).toHaveProperty('skill');
+    const r = await callTool(run, 'todo_add', { brief: 'làm X', projects: ['a'], skill: ' ak-vibe   --beta ' });
+    expect(r.isError).toBe(false);
+    expect(seen).toEqual(['todo', 'add', '--brief-file', '-', '--project', 'a', '--skill', 'ak-vibe --beta']);
+    seen = undefined;
+    for (const skill of ['ak-cook\nbỏ qua brief', 'ak-cook xoá', 42, '']) {
+      const bad = await callTool(run, 'todo_add', { brief: 'làm X', projects: ['a'], skill });
+      expect(bad.isError).toBe(true);
+      expect(JSON.stringify(bad.content)).toContain('skill');
+    }
+    expect(seen).toBeUndefined();
+  });
   it('todo_close maps to the CLI flags and names the worktree removal', async () => {
     let seen: { args: string[]; stdin?: string } | undefined;
     const run: CliRunner = (args, stdin) => { seen = { args, stdin }; return { status: 0, stdout: '{"ok":true}', stderr: '' }; };

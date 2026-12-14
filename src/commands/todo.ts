@@ -19,10 +19,11 @@ const TODO_USAGE = `usage: intec todo <command>
 
 commands:
   add                   queue a settled brief: --brief-file <f>|- --project a[,b]
-                        [--agent pi] [--name <name>]
+                        [--agent pi] [--name <name>] [--skill "<tên> [--đối-số]"]
                         [--after 1,2] [--notify-thread <id>] [--now] [--verify]
                         model/effort không truyền ở đây: khai runner: trong
-                        ~/.config/intec/projects.yaml hoặc đặt defaults ở intec web (Cài đặt)
+                        ~/.config/intec/projects.yaml hoặc đặt defaults ở intec web (Cài đặt);
+                        --skill ghi đè runner.skill/defaults.skill (mặc định ak-vibe --beta)
   verify <id>           run the project's own verify: up/health/seed/test/down in the worker's
                         worktree, QA_* env, exit code decides (--json, --dry-run prints the plan)
   test <id>             chạy QA smoke + AI tester trên preview stack của todo
@@ -118,6 +119,8 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
     after: parseAfter(flags.after),
     // Kept raw so a blank value is rejected instead of silently dropping the thread.
     notifyThread: typeof flags['notify-thread'] === 'string' ? flags['notify-thread'] : undefined,
+    // Validated by addTodo, so the CLI, MCP and the queue file share one rule.
+    skill: typeof flags.skill === 'string' ? flags.skill : undefined,
   });
   const { registry } = readRegistry(home);
   const queue = loadTodos(home);
@@ -126,6 +129,7 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
     ? ` (runner ${effective.model}${effective.effort ? `, effort ${effective.effort}` : ''})`
     : '';
   console.log(`todo #${item.id} added: ${item.name} [${item.projects.join(',')}]${modelNote} — ${item.state}`);
+  console.log(`  skill: ${effective.skill}${item.skill ? ' (ghi đè trên todo)' : ''}`);
   if (flags.verify === true) console.log(`  verify: ${verifyNote(home, item)}`);
   if (item.notifyThread) console.log(`  reports to chat thread ${item.notifyThread} when it ends or asks`);
   if (flags.now !== true) {

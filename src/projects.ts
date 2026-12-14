@@ -8,6 +8,7 @@ import {
   assertNoLegacyProviderKey, loadPreviewGlobalConfig, parsePreviewConfig, type PreviewProjectConfig,
 } from './preview-config.js';
 import { parseCapacity, parseVerifyConfig, type Capacity, type VerifyConfig } from './verify.js';
+import { parseSkillSpec } from './todos/skill-spec.js';
 
 /**
  * How one project runs its worker agent (`runner:`). Every field is optional, so a project only
@@ -17,6 +18,8 @@ export interface AgentModelConfig {
   agent?: string;
   model?: string;
   effort?: string;
+  /** Skill the worker starts with (`<name> [--arg …]`); absent falls back to `defaults.skill`. */
+  skill?: string;
   /** Stop the agent once its work has concluded. Absent means off. */
   stopAfterDone?: boolean;
   /** Seconds a finished agent is left alone before it is stopped; defaults to 120. */
@@ -91,6 +94,7 @@ function parseAgentModelConfig(raw: unknown, where: string): AgentModelConfig {
     }
     out[key] = value.trim();
   }
+  if (o.skill !== undefined) out.skill = parseSkillSpec(o.skill, `${where}.skill`).text;
   if (o.stopAfterDone !== undefined) {
     if (typeof o.stopAfterDone !== 'boolean') throw new Error(`${where}.stopAfterDone must be true or false`);
     out.stopAfterDone = o.stopAfterDone;

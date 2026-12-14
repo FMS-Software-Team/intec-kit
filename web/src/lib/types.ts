@@ -186,8 +186,12 @@ export interface TodoView {
   notifyGaveUp?: string | null;
   /** The worker's run record. */
   run: RunState | null;
-  /** Effective models of the next dispatch. */
-  runner: { agent: string; model: string | null; effort: string | null };
+  /** Effective models and skill of the next dispatch. */
+  runner: { agent: string; model: string | null; effort: string | null; skill?: string };
+  /** Skill pinned on this todo; absent resolves from the project and the defaults. */
+  skill?: string | null;
+  /** Skill the last dispatch started with. */
+  ranSkill?: string | null;
   stale: boolean;
   staleMinutes: number | null;
   agentState: string | null;
@@ -197,6 +201,8 @@ export interface ProjectAgentConfig {
   agent?: string;
   model?: string;
   effort?: string;
+  /** `<name> [--arg …]` from `runner.skill` in projects.yaml. */
+  skill?: string;
 }
 
 export interface ProjectView {
@@ -223,7 +229,13 @@ export interface Snapshot {
   generatedAt: string;
   settings: {
     maxParallel: number;
-    defaults: { agent: string; model: string | null; effort: string | null; notifyThread?: string | null };
+    defaults: {
+      agent: string;
+      model: string | null;
+      effort: string | null;
+      notifyThread?: string | null;
+      skill?: string | null;
+    };
     /** Dispatch schedule: seconds between passes, and the local window (`null` = 24/7). */
     timer: { intervalSeconds: number; window: string | null };
     runner: string;
@@ -250,6 +262,21 @@ export interface ModelCache {
   fetchedAt: string;
   error: string | null;
   models: ModelInfo[];
+}
+
+export interface SkillInfo {
+  name: string;
+  description: string;
+  /** `user` (installed for the machine) or `project` (`<repo>/.pi/skills`). */
+  scope: string;
+  path: string | null;
+}
+
+export interface SkillCatalogue {
+  cwd: string;
+  fetchedAt: string;
+  error: string | null;
+  skills: SkillInfo[];
 }
 
 export type KanbanColumn =

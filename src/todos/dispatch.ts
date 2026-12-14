@@ -13,14 +13,15 @@ import {pickVerifySlot, runVerifyPlan, verifyEnv, verifyOutDir, writeVerifyLog,
   type VerifyConfig, type VerifyPlanResult,
 } from "../verify.js";
 import {
-  DEFAULT_MAX_PARALLEL, STOP_TREE_GRACE_MS, type AdmissionReason, type RunOptions,
+  DEFAULT_MAX_PARALLEL, FALLBACK_SKILL, STOP_TREE_GRACE_MS, type AdmissionReason, type RunOptions,
   type TodoItem, type TodoQueue, type TodoState,
 } from "./types.js";
 import {
   acquireLock, acquireTodoLock, blockingDependency, clearNeedsInput, 
   errorText, isEligible, loadTodos, normalizeOptional,
-  requireTodo, resolveNotifyPrompt, resolveRunner, saveTodos,
+  requireTodo, resolveNotifyPrompt, resolveRunner, resolveSkill, saveTodos,
   sendableNow, sleepSync, todosPath, warnLegacyModelFields, withLock,
+  type ResolvedSkill,
 } from "./store.js";
 import {
   NEEDS_INPUT_AGENT_STATES, admissionFor, buildStartPrompt, capacityContext,
@@ -31,6 +32,8 @@ import {
 import { notifyThreads, pendingNotifications } from "./notify.js";
 import { stopLegacyReviewers } from "./legacy-review.js";
 import { deliverSend, type SendContext } from "./interact.js";
+import { skillNameOf } from "./skill-spec.js";
+import type { SkillCatalogue } from "../dashboard/skills.js";
 
 /** Untracked `plans/` output is the one thing a worker may leave behind (R8). */
 export function worktreeChanges(worktree: string | null, gitStatus: (path: string) => string = defaultGitStatus): WorktreeChanges {
@@ -48,6 +51,63 @@ export function worktreeChanges(worktree: string | null, gitStatus: (path: strin
 }
 
 
+export interface WorkerSkillChoice {
+  /** `<name> [--arg …]` the worker is started with. */
+  spec: string;
+  /** Reasons to look twice that do not stop the run; recorded on the todo's `error`. */
+  warnings: string[];
+}
+
+const SKILL_SOURCE_LABEL: Record<ResolvedSkill['source'], string> = {
+  todo: '--skill của todo',
+  project: 'runner.skill của dự án',
+  defaults: 'defaults.skill',
+  builtin: 'skill mặc định',
+};
+
+/**
+ * Checks the resolved skill against pi's catalogue for the project directory before anything is
+ * spawned. A skill a person configured and pi does not have fails the todo; the built-in default
+ * falls back to {@link FALLBACK_SKILL}. A catalogue that cannot be read never blocks: the worker
+ * still starts, with a warning. A cached list that misses the skill is refreshed once before the
+ * verdict, because the skill may have been installed after the cache was written.
+ */
+export function chooseWorkerSkill(
+  resolved: ResolvedSkill,
+  cwd: string,
+  lookup: (cwd: string, refresh: boolean) => SkillCatalogue,
+  todoId: number,
+): WorkerSkillChoice {
+  const name = skillNameOf(resolved.spec);
+  let catalogue = lookup(cwd, false);
+  let found = catalogue.skills.find((skill) => skill.name === name);
+  if (!found && catalogue.cached) {
+    catalogue = lookup(cwd, true);
+    found = catalogue.skills.find((skill) => skill.name === name);
+  }
+  if (!found && catalogue.error) {
+    return {
+      spec: resolved.spec,
+      warnings: [`không kiểm được skill "${name}" trong catalogue pi (${catalogue.error}); vẫn chạy /skill:${resolved.spec}`],
+    };
+  }
+  if (!found) {
+    if (resolved.source === 'builtin') {
+      return {
+        spec: FALLBACK_SKILL,
+        warnings: [`skill mặc định "${name}" chưa cài trong pi ở ${cwd}; chạy /skill:${FALLBACK_SKILL} thay thế`],
+      };
+    }
+    throw new Error(`skill "${name}" (${SKILL_SOURCE_LABEL[resolved.source]}) không có trong catalogue pi ở ${cwd}; `
+      + `cài skill hoặc sửa cấu hình rồi chạy lại: intec todo retry ${todoId}`);
+  }
+  const warnings: string[] = [];
+  if (found.scope === 'project') {
+    warnings.push(`skill "${name}" lấy từ ${found.path ?? '.pi/skills của dự án'} (scope project), che bản cài chung cùng tên nếu có`);
+  }
+  return { spec: resolved.spec, warnings };
+}
+
 /** One dispatch path for both `run` and `--now`. Throws after recording a failure. */
 function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): void {
   const effective = resolveRunner(ctx.registry, item, queue);
@@ -59,9 +119,12 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
   item.effort = effective.effort;
   item.state = 'dispatching';
   item.error = null;
+  item.ranSkill = null;
   saveTodos(ctx.home, queue);
   try {
     const resolved = resolveProjects(ctx.registry, item.projects, ctx.home, ctx.repos);
+    // Before any worktree exists: a skill pi cannot load must fail the todo, not start a worker.
+    const skill = chooseWorkerSkill(resolveSkill(ctx.registry, item, queue), resolved[0].cwd, ctx.skills, item.id);
     const extras: ExtraRepo[] = [];
     for (const project of resolved.slice(1)) {
       let created: WorktreeLaunch;
@@ -92,7 +155,10 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
     // A project that stops finished workers gets a marker in the prompt, so the worker's own
     // session can be told apart from every subagent and fixer sharing the worktree.
     const marker = stopPolicyOf(ctx.registry, item.projects[0]).stopAfterDone ? sessionMarkerOf(item) : undefined;
-    args.push('--prompt', buildStartPrompt(item.brief, extras, marker), '--json');
+    const preview = Boolean(projectPreviewConfigOf(ctx.registry, item));
+    args.push('--prompt', buildStartPrompt(item.brief, extras, marker, { skill: skill.spec, preview }), '--json');
+    // What this run starts with, kept so a later config edit cannot rewrite it.
+    item.ranSkill = skill.spec;
 
     const launched = launchWithReplay(ctx, args, 'worktree create');
     item.worktrees = extras.map((e) => e.path);
@@ -103,6 +169,7 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
     if (!launched.worktreePath) throw new Error('Orca returned no worktree path for the main repo');
     requireDelivered(launched, 'Orca created the worktree but the brief');
     item.state = 'running';
+    item.error = skill.warnings.length ? skill.warnings.join('; ') : null;
     saveTodos(ctx.home, queue);
   } catch (e) {
     item.state = 'failed';

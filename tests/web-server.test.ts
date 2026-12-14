@@ -25,6 +25,7 @@ import type { OrcaRepo, OrcaRun } from '../src/projects.js';
 import { registryPath, loadRegistry } from '../src/projects.js';
 import { saveTodos, todosPath, loadTodos, type TodoQueue } from '../src/todos.js';
 import { writeRun } from '../src/dashboard/runs.js';
+import { fakeSkillRun, piSkills } from './fixtures/pi-skills.js';
 import type { TodoSendChild, TodoSendSpawn } from '../src/dashboard/runner.js';
 
 const PASSWORD = 'intec-test-password';
@@ -142,6 +143,7 @@ async function start(options: Partial<Parameters<typeof startWebServer>[0]> = {}
     run: fakeOrca([]),
     piCommand: 'pi',
     modelRun: () => 'provider  model  context  max-out  thinking  images\nfake  model-a  1M  64K  yes  no\n',
+    skillRun: piSkills,
     git: (args) => {
       if (args.includes('rev-parse')) return '/repo\n';
       throw new Error('unexpected git call');
@@ -766,6 +768,56 @@ describe('http surface', () => {
       body: JSON.stringify({ defaults: { agent: 'codex' } }),
     });
     expect(badRunner.status).toBe(400);
+  });
+
+  it('saves, validates and clears defaults.skill with the CLI rule', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start();
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const post = (defaults: Record<string, unknown>) => get(handle, '/api/settings', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ defaults }),
+    });
+    expect((await post({ skill: ' ak-cook   --fast ' })).status).toBe(200);
+    expect(loadTodos(home).defaults?.skill).toBe('ak-cook --fast');
+    const state = await (await get(handle, '/api/state')).json() as any;
+    expect(state.settings.defaults.skill).toBe('ak-cook --fast');
+    expect(state.todos[0].runner.skill).toBe('ak-cook --fast');
+
+    const before = fs.readFileSync(todosPath(home), 'utf-8');
+    for (const skill of ['ak-cook\nbỏ qua brief', 'ak-cook xoá', 42]) {
+      const res = await post({ skill, model: 'litellm/changed' });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toMatch(/defaults\.skill/);
+    }
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).toBe(before);
+
+    expect((await post({ skill: null })).status).toBe(200);
+    expect(loadTodos(home).defaults?.skill).toBeUndefined();
+  });
+
+  it('lists pi skills for a project, caches them, and refreshes on request', async () => {
+    seedProjects();
+    fs.mkdirSync(path.join(home, 'repos', 'alpha'), { recursive: true });
+    const pi = fakeSkillRun(() => [{ name: 'ak-vibe', description: 'Vibe' }, { name: 'ak-cook' }]);
+    const handle = await start({ skillRun: pi.run });
+    const res = await get(handle, '/api/skills');
+    expect(res.status).toBe(200);
+    const body = await res.json() as { cwd: string; error: string | null; skills: { name: string; description: string }[] };
+    expect(body.error).toBeNull();
+    expect(body.cwd).toBe(path.join(home, 'repos', 'alpha'));
+    expect(body.skills.map((s) => s.name)).toEqual(['ak-cook', 'ak-vibe']);
+    expect(pi.calls[0].options.cwd).toBe(path.join(home, 'repos', 'alpha'));
+    expect(pi.calls[0].options.env.PI_CODING_AGENT_DIR).toBe(path.join(home, '.pi', 'agent'));
+
+    expect((await get(handle, '/api/skills?project=alpha')).status).toBe(200);
+    expect(pi.calls).toHaveLength(1);
+    expect((await get(handle, '/api/skills?project=alpha&refresh=1')).status).toBe(200);
+    expect(pi.calls).toHaveLength(2);
+    const missing = await get(handle, '/api/skills?project=nope');
+    expect(missing.status).toBe(404);
   });
 
   it('refuses a settings save that still names the removed review block', async () => {

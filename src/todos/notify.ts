@@ -5,7 +5,7 @@ import { loadEvidenceBundle, renderEvidenceBundleNotifyLines } from "../evidence
 import { previewLogPath, readTailLogLines, redactSecrets } from "../preview-redact.js";
 import { findOnPath } from "../projects.js";
 import {
-  NOTIFY_PROMPT_MAX_CHARS, type NotifyResult, type RunOptions,
+  NOTIFY_PROMPT_MAX_CHARS, PR_OPENING_SKILLS, type NotifyResult, type RunOptions,
   type TodoItem, type TodoQueue, type TodoState,
 } from "./types.js";
 import {
@@ -13,6 +13,7 @@ import {
   resolveNotifyMaxAttempts, saveTodos, shortHash,
   shorten, withLockRetry,
 } from "./store.js";
+import { skillNameOf } from "./skill-spec.js";
 
 export const NOTIFY_TIMEOUT_MS = 60_000;
 /** `openmausbot send --send-id` accepts 16-80 of these letters, digits, `-` and `_`. */
@@ -76,12 +77,22 @@ export function previewBuildFailLine(
   return tail.length > 0 ? `${head}\n${tail.join('\n')}` : head;
 }
 
+/**
+ * The worker ran a skill that opens its own PR, so the master bot reads the per-todo line and does
+ * not open a second one. It sits on the event line, not in the shared footer, because one message
+ * can carry several todos that ran different skills. A todo without `ranSkill` predates skills.
+ */
+function workerOpenedPr(item: TodoItem): boolean {
+  return Boolean(item.ranSkill) && PR_OPENING_SKILLS.includes(skillNameOf(item.ranSkill ?? ''));
+}
+
 function doneLine(item: TodoItem): string {
+  const opened = workerOpenedPr(item) ? ' · worker đã mở PR (không tạo PR mới)' : '';
   const branch = item.branch ? ` · branch ${item.branch}` : '';
   const worktree = item.worktreePath ? ` · worktree ${item.worktreePath}` : '';
   const preview = item.preview ? safePreviewUrl(item.preview.previewUrl) : null;
   const pr = item.preview?.prUrl ? ` · PR ${item.preview.prUrl}` : '';
-  return `#${item.id} done · ${item.projects.join(',')}${branch}${worktree}${pr}${preview ? ` · preview ${preview}` : ''}`;
+  return `#${item.id} done${opened} · ${item.projects.join(',')}${branch}${worktree}${pr}${preview ? ` · preview ${preview}` : ''}`;
 }
 
 function failedLine(item: TodoItem): string {
