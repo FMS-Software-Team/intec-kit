@@ -959,6 +959,10 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
     }
 
     if (method === "GET") {
+      if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
+        sendApiError(res, 404, "NOT_FOUND", `unknown API path: ${url.pathname}`);
+        return;
+      }
       serveStatic(ctx.webRoot, res, url.pathname, true);
       return;
     }
