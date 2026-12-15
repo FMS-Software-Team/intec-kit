@@ -13,27 +13,30 @@ import {pickVerifySlot, runVerifyPlan, verifyEnv, verifyOutDir, writeVerifyLog,
   type VerifyConfig, type VerifyPlanResult,
 } from "../verify.js";
 import {
-  DEFAULT_MAX_PARALLEL, STOP_TREE_GRACE_MS, type AdmissionReason, type RunOptions,
+  BUILTIN_SKILL_MISS_REFRESH_MS, DEFAULT_MAX_PARALLEL, FALLBACK_SKILL, STOP_TREE_GRACE_MS, type AdmissionReason, type RunOptions,
   type TodoItem, type TodoQueue, type TodoState,
 } from "./types.js";
 import {
   acquireLock, acquireTodoLock, blockingDependency, clearNeedsInput, 
   errorText, isEligible, loadTodos, normalizeOptional,
-  requireTodo, resolveNotifyPrompt, resolveRunner, reviewEnabled, saveTodos,
+  requireTodo, resolveNotifyPrompt, resolveRunner, resolveSkill, saveTodos,
   sendableNow, sleepSync, todosPath, warnLegacyModelFields, withLock,
+  type ResolvedSkill,
 } from "./store.js";
 import {
   NEEDS_INPUT_AGENT_STATES, admissionFor, buildStartPrompt, capacityContext,
-  clearStaleVerifyMarkers, countActive, defaultGitStatus, findAgent, launchWithReplay, listAgents,makeContext, ownAgentTerminals, registryFor, requireDelivered, sessionMarkerOf,
+  clearStaleVerifyMarkers, countActive, defaultGitStatus, findAgent, launchWithReplay, listAgents, makeContext, ownAgentTerminals, registryFor, requireDelivered, sessionMarkerOf,
+  skillCatalogueLoader, type SkillLookup,
   sessionNonceOf, verifyConfigOf, verifyDeps, withinSendGrace,
   type AgentRow, type DispatchContext, type ExtraRepo, type WorktreeChanges, type WorktreeLaunch,
 } from "./orca.js";
 import { notifyThreads, pendingNotifications } from "./notify.js";
-import {
-  blockUnstartableReviews, claimReviews, pidAlive, reconcileReviewChildren,
-  reviewLivenessProbe, settleDisabledReviews, spawnReviews,
-} from "./review-runner.js";
+import { stopLegacyReviewers } from "./legacy-review.js";
 import { deliverSend, type SendContext } from "./interact.js";
+import { skillNameOf } from "./skill-spec.js";
+import type { SkillCatalogue } from "../dashboard/skills.js";
+import { expandHome } from "../paths.js";
+import { loadRegistry } from "../projects.js";
 
 /** Untracked `plans/` output is the one thing a worker may leave behind (R8). */
 export function worktreeChanges(worktree: string | null, gitStatus: (path: string) => string = defaultGitStatus): WorktreeChanges {
@@ -51,8 +54,154 @@ export function worktreeChanges(worktree: string | null, gitStatus: (path: strin
 }
 
 
-/** One dispatch path for both `run` and `--now`. Throws after recording a failure. */
-function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): void {
+export interface WorkerSkillChoice {
+  /** `<name> [--arg …]` the worker is started with. */
+  spec: string;
+  /** Reasons to look twice that do not stop the run; recorded on the todo's `warning`. */
+  warnings: string[];
+}
+
+const SKILL_SOURCE_LABEL: Record<ResolvedSkill['source'], string> = {
+  todo: '--skill của todo',
+  project: 'runner.skill của dự án',
+  defaults: 'defaults.skill',
+  builtin: 'skill mặc định',
+};
+
+/**
+ * Checks the resolved skill against pi's catalogue for the project directory before anything is
+ * spawned. A skill a person configured and pi does not have fails the todo; the built-in default
+ * falls back to {@link FALLBACK_SKILL}. A catalogue that cannot be read never blocks: the worker
+ * still starts, with a warning. The catalogue was read (and refreshed when a cached list missed
+ * the skill) before the queue lock, by {@link prefetchSkillCatalogues}; this only looks it up.
+ * A directory that was not read this pass has no answer at all: the caller defers the todo.
+ */
+export function chooseWorkerSkill(
+  resolved: ResolvedSkill,
+  cwd: string,
+  lookup: SkillLookup,
+  todoId: number,
+): WorkerSkillChoice {
+  const name = skillNameOf(resolved.spec);
+  const catalogue = lookup(cwd);
+  if (!catalogue) {
+    // dispatchItem defers such a todo before getting here; reaching it is a bug, never a silent pass.
+    throw new Error(`catalogue skill của ${cwd} chưa được đọc trước khi giao todo #${todoId}`);
+  }
+  const found = catalogue.skills.find((skill) => skill.name === name);
+  if (!found && catalogue.error) {
+    return {
+      spec: resolved.spec,
+      warnings: [`không kiểm được skill "${name}" trong catalogue pi (${catalogue.error}); vẫn chạy /skill:${resolved.spec}`],
+    };
+  }
+  if (!found) {
+    if (resolved.source === 'builtin') {
+      const warnings = [`skill mặc định "${name}" chưa cài trong pi ở ${cwd}; chạy /skill:${FALLBACK_SKILL} thay thế`];
+      const fallback = skillNameOf(FALLBACK_SKILL);
+      if (!catalogue.skills.some((skill) => skill.name === fallback)) {
+        warnings.push(`cả "${fallback}" cũng không có trong catalogue pi ở ${cwd}: worker sẽ không nạp được skill nào; `
+          + 'cài intec-kit (hoặc đặt runner.skill/defaults.skill) cho pi');
+      }
+      return { spec: FALLBACK_SKILL, warnings };
+    }
+    throw new Error(`skill "${name}" (${SKILL_SOURCE_LABEL[resolved.source]}) không có trong catalogue pi ở ${cwd}; `
+      + `cài skill hoặc sửa cấu hình rồi chạy lại: intec todo retry ${todoId}`);
+  }
+  const warnings: string[] = [];
+  if (found.scope === 'project') {
+    warnings.push(`skill "${name}" lấy từ ${found.path ?? '.pi/skills của dự án'} (scope project), che bản cài chung cùng tên nếu có`);
+  }
+  return { spec: resolved.spec, warnings };
+}
+
+/** The directory pi lists skills in for a todo: its main project's, or null when it is not registered. */
+function skillCwdOf(registry: ProjectRegistry, item: TodoItem, home: string): string | null {
+  const entry = registry.sessions.find((session) => session.name === item.projects[0]);
+  return entry ? path.resolve(expandHome(entry.cwd, home)) : null;
+}
+
+/** The skills the todos of one project directory resolve to, split by what a miss costs. */
+interface WantedSkills {
+  /** Set by a person; a miss fails the todo, so a cached list is always checked against pi. */
+  configured: Set<string>;
+  /** The built-in default, when a todo falls through to it; a miss only falls back. */
+  builtin: string | null;
+}
+
+/**
+ * Whether a cached list must be asked of pi again before it decides a dispatch. A missing
+ * configured skill always asks (it may have been installed since). A missing built-in default
+ * asks only once the list is {@link BUILTIN_SKILL_MISS_REFRESH_MS} old: on a machine without it
+ * every pass would otherwise start pi for seconds just to fall back again. The fallback itself
+ * matters only when the default is missing, and the same rule covers it.
+ */
+function cachedListIsStale(catalogue: SkillCatalogue, wanted: WantedSkills, now: number): boolean {
+  const has = (name: string): boolean => catalogue.skills.some((skill) => skill.name === name);
+  if ([...wanted.configured].some((name) => !has(name))) return true;
+  if (!wanted.builtin || has(wanted.builtin)) return false;
+  const age = now - Date.parse(catalogue.fetchedAt);
+  return !(Number.isFinite(age) && age >= 0 && age < BUILTIN_SKILL_MISS_REFRESH_MS);
+}
+
+/**
+ * Reads, without the queue lock, the skill catalogue of every project directory the todos picked
+ * from an unlocked read of the queue may be dispatched in: once per directory, and once more,
+ * fresh, when a cached list lacks a skill one of them resolves to (see {@link cachedListIsStale}).
+ * pi is never started while the lock is held; the lock-holding dispatch only looks the answer up.
+ * A queue or registry that cannot be read here yields an empty lookup: the locked pass reports
+ * that error itself.
+ */
+export function prefetchSkillCatalogues(
+  home: string,
+  options: RunOptions,
+  pick: (queue: TodoQueue) => TodoItem[],
+  log: (line: string) => void = () => {},
+): SkillLookup {
+  const byCwd = new Map<string, SkillCatalogue>();
+  const lookup: SkillLookup = (cwd) => byCwd.get(path.resolve(cwd)) ?? null;
+  let queue: TodoQueue;
+  let registry: ProjectRegistry | null;
+  try {
+    queue = loadTodos(home);
+    registry = loadRegistry(home);
+  } catch (e) {
+    log(`không đọc trước được catalogue skill: ${errorText(e)}`);
+    return lookup;
+  }
+  if (!registry) return lookup;
+  const wanted = new Map<string, WantedSkills>();
+  for (const item of pick(queue)) {
+    const cwd = skillCwdOf(registry, item, home);
+    if (!cwd) continue;
+    const skills = wanted.get(cwd) ?? { configured: new Set<string>(), builtin: null };
+    const resolved = resolveSkill(registry, item, queue);
+    if (resolved.source === 'builtin') skills.builtin = skillNameOf(resolved.spec);
+    else skills.configured.add(skillNameOf(resolved.spec));
+    wanted.set(cwd, skills);
+  }
+  const load = skillCatalogueLoader(home, options);
+  const now = (options.now ?? Date.now)();
+  for (const [cwd, skills] of wanted) {
+    let catalogue = load(cwd, false);
+    if (catalogue.cached && !catalogue.error && cachedListIsStale(catalogue, skills, now)) catalogue = load(cwd, true);
+    byCwd.set(cwd, catalogue);
+  }
+  return lookup;
+}
+
+/**
+ * One dispatch path for both `run` and `--now`. Throws after recording a failure. Returns why the
+ * todo was left untouched for the next pass, or null once it is dispatched: a todo added or edited
+ * after the skill catalogues were read has no checked catalogue, and starting it unchecked would
+ * break "a skill pi does not have never spawns a worker".
+ */
+function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): string | null {
+  const skillCwd = skillCwdOf(ctx.registry, item, ctx.home);
+  if (skillCwd && !ctx.skills(skillCwd)) {
+    return `todo #${item.id}: catalogue skill của ${skillCwd} chưa được đọc ở lượt này (todo vừa thêm hoặc sửa); `
+      + 'giữ ready, giao ở lượt sau';
+  }
   const effective = resolveRunner(ctx.registry, item, queue);
   // The configured model is only the default the agent starts on: none configured means the
   // agent's own default, and the person may switch models inside the agent at any time.
@@ -62,9 +211,14 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
   item.effort = effective.effort;
   item.state = 'dispatching';
   item.error = null;
+  item.warning = null;
+  item.ranSkill = null;
   saveTodos(ctx.home, queue);
   try {
     const resolved = resolveProjects(ctx.registry, item.projects, ctx.home, ctx.repos);
+    // Before any worktree exists: a skill pi cannot load must fail the todo, not start a worker.
+    const skill = chooseWorkerSkill(resolveSkill(ctx.registry, item, queue), resolved[0].cwd, ctx.skills, item.id);
+    item.warning = skill.warnings.length ? skill.warnings.join('; ') : null;
     const extras: ExtraRepo[] = [];
     for (const project of resolved.slice(1)) {
       let created: WorktreeLaunch;
@@ -93,9 +247,12 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
     if (model) args.push('--model', model);
     if (effective.effort) args.push('--effort', effective.effort);
     // A project that stops finished workers gets a marker in the prompt, so the worker's own
-    // session can be told apart from every reviewer and fixer sharing the worktree.
+    // session can be told apart from every subagent and fixer sharing the worktree.
     const marker = stopPolicyOf(ctx.registry, item.projects[0]).stopAfterDone ? sessionMarkerOf(item) : undefined;
-    args.push('--prompt', buildStartPrompt(item.brief, extras, marker), '--json');
+    const previewBase = projectPreviewConfigOf(ctx.registry, item)?.base;
+    args.push('--prompt', buildStartPrompt(item.brief, extras, marker, { skill: skill.spec, previewBase }), '--json');
+    // What this run starts with, kept so a later config edit cannot rewrite it.
+    item.ranSkill = skill.spec;
 
     const launched = launchWithReplay(ctx, args, 'worktree create');
     item.worktrees = extras.map((e) => e.path);
@@ -113,6 +270,7 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): v
     saveTodos(ctx.home, queue);
     throw new Error(`todo #${item.id}: ${item.error}`);
   }
+  return null;
 }
 
 export interface RunReport {
@@ -126,7 +284,7 @@ export interface RunReport {
 
 
 /**
- * Records the worker's own session once, matched by the marker in its opening prompt. A reviewer or
+ * Records the worker's own session once, matched by the marker in its opening prompt. A subagent or
  * fixer writes its own transcript in the same worktree, so "newest file" is never used: only the
  * file whose first user entry carries this todo's nonce can be the worker.
  *
@@ -156,20 +314,11 @@ export function recordWorkerSession(
 /** One reason the finished worker must stay alive; null when every stop condition holds. */
 function stopBlocker(
   item: TodoItem,
-  queue: Pick<TodoQueue, 'defaults'>,
   agent: AgentRow | undefined,
   gitStatus: (worktree: string) => string,
 ): string | null {
   if (item.needsInput) return 'agent đang chờ người trả lời';
   if (item.pendingSend) return 'còn request chờ gửi';
-  if (reviewEnabled(item, queue)) {
-    // An enabled review with no record yet is about to start and types into the worker's terminal,
-    // so it counts as "not concluded". `blockUnstartableReviews` turns it into `blocked` first.
-    if (!item.review) return 'review chưa bắt đầu';
-    if (item.review.state === 'queued' || item.review.state === 'running') {
-      return `review đang ${item.review.state}`;
-    }
-  }
   if (agent?.state === 'working') return 'agent vẫn đang làm việc';
   const changes = worktreeChanges(item.worktreePath, gitStatus);
   if (!changes.clean) return changes.error ?? `worktree còn ${changes.count} file chưa commit`;
@@ -190,7 +339,7 @@ export interface StopContext {
 /**
  * Stops the agent of every `done` todo whose project asks for it, once every condition holds for
  * the idle grace. Each stop is re-checked under the per-todo lock right before the close, because
- * a person can answer, a review can start, or a file can appear during the grace.
+ * a person can answer or a file can appear during the grace.
  */
 function stopFinishedWorkers(
   queue: TodoQueue,
@@ -211,7 +360,7 @@ function stopFinishedWorkers(
   const stopped: number[] = [];
   for (const item of candidates) {
     const policy = stopPolicyOf(registry, item.projects[0]);
-    const blocker = stopBlocker(item, queue, findAgent(agents, item.worktreePath ?? ''), ctx.gitStatus);
+    const blocker = stopBlocker(item, findAgent(agents, item.worktreePath ?? ''), ctx.gitStatus);
     if (blocker) {
       item.stopEligibleAt = undefined;
       ctx.log(`todo #${item.id}: giữ agent — ${blocker}`);
@@ -233,7 +382,7 @@ function stopFinishedWorkers(
         ctx.log(`todo #${item.id}: không đọc lại được orca agent list, chưa dừng: ${errorText(e)}`);
         continue;
       }
-      const again = stopBlocker(item, queue, findAgent(fresh, item.worktreePath ?? ''), ctx.gitStatus);
+      const again = stopBlocker(item, findAgent(fresh, item.worktreePath ?? ''), ctx.gitStatus);
       if (again) {
         item.stopEligibleAt = undefined;
         ctx.log(`todo #${item.id}: giữ agent — ${again}`);
@@ -446,6 +595,7 @@ function fillSlots(
   options: RunOptions,
   report: RunReport,
   log: (line: string) => void,
+  skills: SkillLookup,
 ): void {
   if (isQueuePausedFor(queue)) return;
   let free = Math.max(0, queue.maxParallel - countActive(queue.items));
@@ -454,11 +604,11 @@ function fillSlots(
     .filter((item) => isEligible(item, queue.items) && !isQueuePausedFor(queue, item.projects[0]))
     .sort((a, b) => ((b.priority ?? 0) - (a.priority ?? 0)) || (a.id - b.id));
   if (eligible.length === 0) return;
-  const ctx = makeContext(home, options);
+  const ctx = makeContext(home, options, skills);
   const capacity = capacityContext(home, options, log);
   for (const item of eligible) {
     if (free <= 0) break;
-    warnLegacyModelFields(home, item, log, 'runner');
+    warnLegacyModelFields(home, item, log);
     const admission = admissionFor(capacity, queue, item);
     if (!admission.ok) {
       // A full slot list just stops this pass; a cpu or disk shortfall is a wait state that the
@@ -468,7 +618,11 @@ function fillSlots(
       continue;
     }
     try {
-      dispatchItem(queue, item, ctx);
+      const deferred = dispatchItem(queue, item, ctx);
+      if (deferred) {
+        log(deferred);
+        continue;
+      }
       report.dispatched.push(item.id);
       free--;
     } catch (e) {
@@ -555,8 +709,8 @@ function queueAsWaiting(
 /**
  * One pass: reconcile running items with `orca agent list`, free their slots, then
  * dispatch eligible items in id order until `maxParallel` is reached. Afterwards the project's
- * own verify commands run for every `work-done` todo whose capacity gate allows it, and only then
- * may an enabled review start. The chat message about what changed goes out after the lock.
+ * own verify commands run for every `work-done` todo whose capacity gate allows it. The chat message
+ * about what changed goes out after the lock.
  */
 export function runQueue(home: string, options: RunOptions = {}): RunReport {
   const log = options.log ?? (() => {});
@@ -566,6 +720,9 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
       maxParallel: DEFAULT_MAX_PARALLEL, active: 0, completed: [], interrupted: [], blocked: [], dispatched: [],
     };
   }
+  // pi takes seconds to list skills, so every catalogue this pass may need is read before the lock.
+  const skills = prefetchSkillCatalogues(home, options, (queue) => (isQueuePausedFor(queue) ? [] : queue.items
+    .filter((item) => isEligible(item, queue.items) && !isQueuePausedFor(queue, item.projects[0]))), log);
   const pass = withLock(home, () => {
     const queue = loadTodos(home);
     const report: RunReport = {
@@ -578,22 +735,11 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
       queue, options.cmd ?? orcaCommand(), options.run ?? execOrca,
       report, now, finish,
     );
-    // A child that died leaves a `queued`/`running` claim behind; settle it before notifications.
-    // A `running` record with no pid is judged on its reviewer too, so a live one keeps its slot.
-    const lost = reconcileReviewChildren(
-      queue, now, log, options.pidAlive ?? pidAlive, home,
-      reviewLivenessProbe(home, options.cmd ?? orcaCommand(), options.run ?? execOrca),
-    );
-    for (const id of lost) if (!report.blocked.includes(id)) report.blocked.push(id);
-    // `defaults.review.enabled: false` is a master switch: a review left queued or running is closed
-    // before notifications, so its `done` news can leave and its review slot is freed.
-    settleDisabledReviews(home, queue, log);
-    // A review that cannot start is blocked now, so its one report leaves in this same pass.
-    const unstartable = blockUnstartableReviews(home, queue, now, log);
-    for (const id of unstartable) if (!report.blocked.includes(id)) report.blocked.push(id);
+    // A reviewer an older intec started has nobody left to conclude it; stop it before it writes.
+    stopLegacyReviewers(home, queue, options.cmd ?? orcaCommand(), options.run ?? execOrca, log);
     blockDependents(queue, report);
     // A worker that finished keeps its agent only until its project says it may go: record which
-    // session it is, then stop it once the grace, the review and the worktree all agree.
+    // session it is, then stop it once the grace and the worktree agree.
     for (const item of queue.items) {
       if (item.state !== 'running') continue;
       if (!stopPolicyOf(finish.registry, item.projects[0]).stopAfterDone) continue;
@@ -611,7 +757,7 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
     });
     saveTodos(home, queue);
     flushPendingSends(home, queue, options, report, log);
-    fillSlots(home, queue, options, report, log);
+    fillSlots(home, queue, options, report, log, skills);
     report.active = countActive(queue.items);
     saveTodos(home, queue);
     persistBundlesForCompleted(home, queue, report.completed, now);
@@ -619,7 +765,7 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
   });
   notifyThreads(home, pass.pending, options, log, new Date((options.now ?? Date.now)()).toISOString(), pass.notifyPrompt);
 
-  // Verify first, review second (R12); a verify never holds the queue lock while commands run.
+  // A verify never holds the queue lock while its commands run.
   for (const id of pass.toVerify) {
     try {
       const outcome = verifyTodo(home, id, { ...options, log });
@@ -639,9 +785,6 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
       log(`preview pass lỗi: ${errorText(e)}`);
     }
   }
-  // A review runs in a detached child: `todo run` claims it, spawns it, and returns immediately.
-  const jobs = claimReviews(home, (options.now ?? Date.now)(), log);
-  spawnReviews(home, jobs, options, log);
   return pass.report;
 }
 
@@ -799,16 +942,24 @@ export function verifyTodo(home: string, id: number, options: RunOptions = {}): 
       item.error = [item.error, 'cảnh báo: QA_OUT rỗng, không ghi được evidence'].filter(Boolean).join(' · ');
     }
     saveTodos(home, queue);
-    if (item.state === 'done' && !reviewEnabled(item, queue)) tryPersistEvidenceBundle({ home, item, queue });
+    if (item.state === 'done') tryPersistEvidenceBundle({ home, item, queue });
     return item;
   });
   log(`todo #${id}: verify ${plan.state}${plan.reason ? ` — ${plan.reason}` : ''}`);
   return { item: finished, ran: true };
 }
 
-/** `--now`: dispatch one item and ignore the slot count. */
-export function dispatchNow(home: string, id: number, options: RunOptions = {}): TodoItem {
+/** What `--now` did with the todo. */
+export interface DispatchNowResult {
+  item: TodoItem;
+  /** Why the todo was left for a later pass instead of started now; null once it is dispatched. */
+  deferred: string | null;
+}
+
+/** `--now`: dispatch one item ahead of the queue; it still waits for a free slot and resources. */
+export function dispatchNow(home: string, id: number, options: RunOptions = {}): DispatchNowResult {
   const log = options.log ?? (() => {});
+  const skills = prefetchSkillCatalogues(home, options, (queue) => queue.items.filter((item) => item.id === id), log);
   const release = acquireLock(home);
   try {
     const queue = loadTodos(home);
@@ -830,12 +981,16 @@ export function dispatchNow(home: string, id: number, options: RunOptions = {}):
         throw new Error(`todo #${id}: ${admission.detail}; --now chỉ xét trước hàng đợi, vẫn tôn trọng maxParallel (nâng maxParallel nếu thật sự cần)`);
       }
       queueAsWaiting(home, queue, item, admission, log);
-      return item;
+      return { item, deferred: item.error ?? `chờ tài nguyên (${admission.reason})` };
     }
-    warnLegacyModelFields(home, item, log, 'runner');
-    dispatchItem(queue, item, makeContext(home, options));
+    warnLegacyModelFields(home, item, log);
+    const deferred = dispatchItem(queue, item, makeContext(home, options, skills));
+    if (deferred) {
+      log(deferred);
+      return { item, deferred };
+    }
     log(`dispatched #${id} via --now`);
-    return item;
+    return { item, deferred: null };
   } finally {
     release();
   }

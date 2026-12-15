@@ -154,7 +154,7 @@ export function Combobox({
     }
   }
 
-  const displayText = selected ? selected.value : value ?? (loading ? 'Đang tải danh sách model…' : placeholder);
+  const displayText = selected ? selected.value : value ?? (loading ? 'Đang tải danh sách…' : placeholder);
   const missingFromList = Boolean(value && options.length > 0 && !selected);
 
   return (

@@ -25,6 +25,7 @@ import {
   type TodoItemWithPreview,
   type TodoQueueWithPreview,
 } from '../src/preview-lifecycle.js';
+import { loadTodos, saveTodos } from '../src/todos/store.js';
 
 let home: string;
 
@@ -59,10 +60,30 @@ function makeItem(overrides: Partial<TodoItemWithPreview> = {}): TodoItemWithPre
 }
 
 describe('preview-lifecycle (AC-23, AC-24, AC-25, GAP-10)', () => {
-  it('AC-23: projects all 13 PreviewStates cleanly and handles legacy phases & review blocked', () => {
+  it('AC-23: projects all 13 PreviewStates cleanly and handles legacy phases & an old blocked review', () => {
     const queue: Pick<TodoQueueWithPreview, 'defaults'> = {
-      defaults: { agent: 'pi', model: null, effort: null, review: { enabled: true } },
+      defaults: { agent: 'pi', model: null, effort: null },
     };
+    // A queue written while intec still reviewed: the blocked review becomes a blocked todo on load.
+    const file = path.join(home, '.config', 'intec', 'todos.yaml');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, YAML.stringify({
+      version: 1,
+      maxParallel: 2,
+      defaults: { agent: 'pi', review: { enabled: true } },
+      items: [{
+        id: 9, projects: ['be'], agent: 'pi', name: 'old-review', brief: 'b', after: [], state: 'done',
+        createdAt: '2026-12-01T00:00:00.000Z', worktreePath: '/w/9', orcaSessionId: null, operationId: null,
+        branch: 'old-review', error: null,
+        preview: { ...blankPreviewData(), phase: 'reviewing' },
+        review: { state: 'blocked', round: 2, attempt: 1, messages: [], error: 'thiếu test' },
+      }],
+    }));
+    const migrated = loadTodosTolerant(home).items[0];
+    expect(migrated.state).toBe('blocked');
+    expect(migrated.error).toContain('thiếu test');
+    expect(migrated.error).toContain('intec todo unblock 9');
+    expect(migrated).not.toHaveProperty('review');
 
     const cases: { name: string; item: TodoItemWithPreview; expected: PreviewState }[] = [
       { name: 'ready -> queued', item: makeItem({ state: 'ready' }), expected: 'queued' },
@@ -77,22 +98,14 @@ describe('preview-lifecycle (AC-23, AC-24, AC-25, GAP-10)', () => {
       { name: 'work-done starting -> starting', item: makeItem({ state: 'work-done', preview: { ...blankPreviewData(), phase: 'starting' } }), expected: 'starting' },
       { name: 'work-done testing -> testing', item: makeItem({ state: 'work-done', preview: { ...blankPreviewData(), phase: 'testing' } }), expected: 'testing' },
       { name: 'non-preview work-done -> testing', item: makeItem({ state: 'work-done', preview: undefined }), expected: 'testing' },
-      { name: 'done review-enabled -> reviewing', item: makeItem({ state: 'done', preview: { ...blankPreviewData(), phase: 'testing' } }), expected: 'reviewing' },
+      { name: 'done phase testing -> ready (no review gate)', item: makeItem({ state: 'done', preview: { ...blankPreviewData(), phase: 'testing' } }), expected: 'ready' },
       { name: 'done phase reviewing -> reviewing', item: makeItem({ state: 'done', preview: { ...blankPreviewData(), phase: 'reviewing' } }), expected: 'reviewing' },
       { name: 'done phase pr_open -> pr_open', item: makeItem({ state: 'done', preview: { ...blankPreviewData(), phase: 'pr_open' } }), expected: 'pr_open' },
       { name: 'done phase ready -> ready', item: makeItem({ state: 'done', preview: { ...blankPreviewData(), phase: 'ready' } }), expected: 'ready' },
       { name: 'done non-preview -> ready', item: makeItem({ state: 'done', preview: undefined }), expected: 'ready' },
       { name: 'blocked -> blocked', item: makeItem({ state: 'blocked' }), expected: 'blocked' },
       { name: 'failed -> blocked', item: makeItem({ state: 'failed' }), expected: 'blocked' },
-      {
-        name: 'done review.state=blocked -> blocked',
-        item: makeItem({
-          state: 'done',
-          preview: { ...blankPreviewData(), phase: 'reviewing' },
-          review: { state: 'blocked', round: 2, attempt: 1, messages: [] },
-        }),
-        expected: 'blocked',
-      },
+      { name: 'old blocked review, migrated on load -> blocked', item: migrated, expected: 'blocked' },
       { name: 'done phase merged -> merged', item: makeItem({ state: 'done', preview: { ...blankPreviewData(), phase: 'merged' } }), expected: 'merged' },
       { name: 'approved -> merged', item: makeItem({ state: 'approved' }), expected: 'merged' },
       { name: 'cancelled -> cancelled', item: makeItem({ state: 'cancelled' }), expected: 'cancelled' },
@@ -160,7 +173,7 @@ describe('preview-lifecycle (AC-23, AC-24, AC-25, GAP-10)', () => {
               phase: 'quantum-testing',
               round: 1,
               maxRounds: 3,
-              counters: { test: 0, review: 0, lint: 0, ci: 0 },
+              counters: { test: 0, lint: 0, ci: 0 },
               blockedReason: 'cosmic-ray',
             },
           },
@@ -190,7 +203,7 @@ describe('preview-lifecycle (AC-23, AC-24, AC-25, GAP-10)', () => {
         ...blankPreviewData(),
         phase: 'testing',
         round: 2,
-        counters: { test: 3, review: 1, lint: 2, ci: 0 },
+        counters: { test: 3, lint: 2, ci: 0 },
         blockedReason: 'test-fail',
         blockedMessage: 'exhausted rounds',
       },
@@ -207,7 +220,7 @@ describe('preview-lifecycle (AC-23, AC-24, AC-25, GAP-10)', () => {
     expect(projectPreviewState(blockedItem)).toBe('queued');
     expect(blockedItem.preview?.blockedReason).toBeUndefined();
     expect(blockedItem.preview?.blockedMessage).toBeUndefined();
-    expect(blockedItem.preview?.counters).toEqual({ test: 0, review: 0, lint: 0, ci: 0 });
+    expect(blockedItem.preview?.counters).toEqual({ test: 0, lint: 0, ci: 0 });
 
     // Every non-merged state can transition to cancelled; merged cannot
     const activeStates: PreviewState[] = [
@@ -318,36 +331,146 @@ describe('preview-lifecycle (AC-23, AC-24, AC-25, GAP-10)', () => {
   });
 
   it('GAP-10: enforces independent counter caps and exact reset rules', () => {
-    expect(PREVIEW_COUNTER_CAPS).toEqual({ test: 3, review: 4, lint: 5, ci: 4 });
+    expect(PREVIEW_COUNTER_CAPS).toEqual({ test: 3, lint: 5, ci: 4 });
 
-    const dirtyCounters = { test: 2, review: 3, lint: 4, ci: 3 };
+    const dirtyCounters = { test: 2, lint: 4, ci: 3 };
 
     // Lint pass resets ONLY lint
     expect(resetCountersOnTransition(dirtyCounters, 'linting', 'building')).toEqual({
-      test: 2, review: 3, lint: 0, ci: 3,
+      test: 2, lint: 0, ci: 3,
     });
 
-    // Review pass / agreed resets ONLY review
-    expect(resetCountersOnTransition(dirtyCounters, 'reviewing', 'pr_open')).toEqual({
-      test: 2, review: 0, lint: 4, ci: 3,
-    });
-    expect(resetCountersOnTransition(dirtyCounters, 'fixing', 'reviewing', { reviewAgreed: true })).toEqual({
-      test: 2, review: 0, lint: 4, ci: 3,
-    });
+    // Opening the PR resets nothing: no review budget sits between tests and the PR any more
+    expect(resetCountersOnTransition(dirtyCounters, 'reviewing', 'pr_open')).toEqual(dirtyCounters);
 
     // CI pass resets ONLY ci
     expect(resetCountersOnTransition(dirtyCounters, 'pr_open', 'ready')).toEqual({
-      test: 2, review: 3, lint: 4, ci: 0,
+      test: 2, lint: 4, ci: 0,
     });
 
     // Test counter does NOT reset on fixing/building/testing/reviewing/pr_open; resets ONLY on manual retry
     expect(resetCountersOnTransition(dirtyCounters, 'testing', 'fixing')).toEqual(dirtyCounters);
     expect(resetCountersOnTransition(dirtyCounters, 'fixing', 'building')).toEqual(dirtyCounters);
     expect(resetCountersOnTransition(dirtyCounters, 'blocked', 'queued')).toEqual({
-      test: 0, review: 0, lint: 0, ci: 0,
+      test: 0, lint: 0, ci: 0,
     });
     expect(resetCountersOnTransition(dirtyCounters, 'testing', 'fixing', { manualRetry: true })).toEqual({
-      test: 0, review: 0, lint: 0, ci: 0,
+      test: 0, lint: 0, ci: 0,
     });
+  });
+});
+
+describe('loadTodosTolerant keeps what the store keeps', () => {
+  const todosFile = () => path.join(home, '.config', 'intec', 'todos.yaml');
+  const fullItem = (id: number, extra: Record<string, unknown> = {}) => ({
+    id,
+    projects: ['tms-web'],
+    agent: 'pi',
+    model: null,
+    effort: null,
+    name: `job-${id}`,
+    brief: 'Objective: x',
+    after: [],
+    state: 'done',
+    createdAt: '2026-12-10T00:00:00.000Z',
+    worktreePath: `/w/${id}`,
+    worktrees: [`/w/${id}`],
+    orcaSessionId: null,
+    operationId: null,
+    branch: `feat/${id}`,
+    error: null,
+    skill: 'ak-vibe --beta',
+    ranSkill: 'ak-cook',
+    notified: ['done#0'],
+    notifyThread: 'thread-9',
+    notifyError: 'chat down',
+    notifyAttempts: 2,
+    lastNotifyAt: '2026-12-10T01:00:00.000Z',
+    warning: 'catalogue chậm',
+    legacyReviewer: { pid: 4242, terminals: ['term-rev'], since: '2026-12-10T02:00:00.000Z' },
+    followUps: [{ at: '2026-12-10T03:00:00.000Z', text: 'sửa thêm', via: 'terminal' }],
+    pendingSend: { at: '2026-12-10T04:00:00.000Z', text: 'chờ slot', reason: 'over-slot' },
+    session: { agent: 'pi', worktree: `/w/${id}`, recordedAt: '2026-12-10T00:10:00.000Z', sessionId: 'sess-1' },
+    stopEligibleAt: '2026-12-10T05:00:00.000Z',
+    priority: 3,
+    preview: { ...blankPreviewData(), phase: 'testing' },
+    ...extra,
+  });
+
+  it('round-trips every field the store parses through a tolerant read and a save', () => {
+    fs.writeFileSync(todosFile(), YAML.stringify({
+      version: 1,
+      maxParallel: 3,
+      defaults: { agent: 'pi', model: null, effort: null, skill: 'ak-cook', notifyThread: 'chat-1' },
+      timer: { intervalSeconds: 120, window: '08:00-18:00' },
+      paused: { projects: ['tms-web'] },
+      items: [fullItem(1), fullItem(2, { state: 'running', skill: 'ak-cook --fast' })],
+    }));
+    const strict = loadTodos(home);
+    expect(strict.items[0].skill).toBe('ak-vibe --beta');
+    expect(strict.items[0].legacyReviewer).toEqual({ pid: 4242, terminals: ['term-rev'], since: '2026-12-10T02:00:00.000Z' });
+
+    const warnings: string[] = [];
+    saveTodos(home, loadTodosTolerant(home, { onWarn: (m) => warnings.push(m) }));
+    expect(warnings).toEqual([]);
+    expect(loadTodos(home)).toEqual(strict);
+  });
+
+  it('keeps the readable fields of an item it can only read tolerantly', () => {
+    fs.writeFileSync(todosFile(), YAML.stringify({
+      version: 1,
+      maxParallel: 2,
+      items: [
+        fullItem(5, { state: 'future-alien-state' }),
+        fullItem(6, { followUps: [{ at: '2026-12-10T03:00:00.000Z', text: 'x', via: 'carrier-pigeon' }] }),
+      ],
+    }));
+    const warnings: string[] = [];
+    const queue = loadTodosTolerant(home, { onWarn: (m) => warnings.push(m) });
+    const [alien, broken] = queue.items;
+    expect(alien.state).toBe('future-alien-state');
+    for (const item of [alien, broken]) {
+      expect(item.skill).toBe('ak-vibe --beta');
+      expect(item.ranSkill).toBe('ak-cook');
+      expect(item.notified).toEqual(['done#0']);
+      expect(item.notifyThread).toBe('thread-9');
+      expect(item.warning).toBe('catalogue chậm');
+      expect(item.legacyReviewer).toEqual({ pid: 4242, terminals: ['term-rev'], since: '2026-12-10T02:00:00.000Z' });
+      expect(item.session?.sessionId).toBe('sess-1');
+    }
+    expect(alien.followUps).toHaveLength(1);
+    // Only the field that does not parse is dropped, with a warning naming it.
+    expect(broken.followUps).toBeUndefined();
+    expect(warnings.join('\n')).toMatch(/items\[1\]\.followUps/);
+    expect(warnings.join('\n')).toMatch(/future-alien-state/);
+
+    saveTodos(home, queue);
+    const saved = YAML.parse(fs.readFileSync(todosFile(), 'utf-8')) as { items: Record<string, unknown>[] };
+    expect(saved.items[1]).toMatchObject({ skill: 'ak-vibe --beta', ranSkill: 'ak-cook', notifyThread: 'thread-9', notified: ['done#0'] });
+  });
+
+  it('keeps a pinned skill it cannot validate as written, so a save never unpins it', () => {
+    fs.writeFileSync(todosFile(), YAML.stringify({
+      version: 1,
+      maxParallel: 2,
+      items: [fullItem(7, { skill: 'ak-cook xoá', followUps: 'not a list' })],
+    }));
+    const warnings: string[] = [];
+    const queue = loadTodosTolerant(home, { onWarn: (m) => warnings.push(m) });
+    const [item] = queue.items;
+    expect(item.skill).toBe('ak-cook xoá');
+    // Every other readable field survives next to the broken ones.
+    expect(item.branch).toBe('feat/7');
+    expect(item.ranSkill).toBe('ak-cook');
+    expect(item.notified).toEqual(['done#0']);
+    expect(item.followUps).toBeUndefined();
+    expect(warnings.join('\n')).toMatch(/items\[0\]\.skill/);
+    expect(warnings.join('\n')).toMatch(/items\[0\]\.followUps/);
+
+    saveTodos(home, queue);
+    const saved = YAML.parse(fs.readFileSync(todosFile(), 'utf-8')) as { items: Record<string, unknown>[] };
+    expect(saved.items[0].skill).toBe('ak-cook xoá');
+    // The strict reader still refuses it, so dispatch reports the bad skill instead of running it.
+    expect(() => loadTodos(home)).toThrow(/items\[0\]\.skill/);
   });
 });

@@ -1,7 +1,7 @@
 import { ArrowDown, ArrowRight, ArrowUp, Check, Copy } from 'lucide-react';
 import { useState } from 'react';
 import { copyText, relative } from '../lib/format';
-import { reviewLabelOf, runDuration, shortModel } from '../lib/dashboard';
+import { runDuration, shortModel } from '../lib/dashboard';
 import { TONE_CLASS, isRunning, statusOf } from '../lib/status';
 import type { TodoView } from '../lib/types';
 import { cn } from '../lib/cn';
@@ -123,7 +123,6 @@ export function TodoTable({
               <th className={cn(STICKY_HEAD, 'w-28 px-3 py-2.5')}>Dự án</th>
               <th className={cn(STICKY_HEAD, 'px-3 py-2.5')}>Tiêu đề</th>
               <th className={cn(STICKY_HEAD, 'w-32 px-3 py-2.5')}>Model</th>
-              <th className={cn(STICKY_HEAD, 'w-24 px-3 py-2.5')}>Review</th>
               <th className={cn(STICKY_HEAD, 'w-24 px-3 py-2.5')}>Chạy</th>
               {header('status', 'Trạng thái', 'w-44 px-3 py-2.5')}
               {header('updated', 'Cập nhật', 'w-32 px-3 py-2.5 text-right')}
@@ -135,7 +134,6 @@ export function TodoTable({
               const status = statusOf(todo);
               const lastActivity = todo.run?.lastActivity;
               const duration = runDuration(todo.run);
-              const review = reviewLabelOf(todo);
               return (
                 // biome-ignore lint/a11y/useSemanticElements: a table row cannot be a <button>; the row opens the drawer
                 <tr
@@ -201,15 +199,6 @@ export function TodoTable({
                   <td className="px-3 py-2.5 font-mono text-[11px] text-ink-dim">
                     <ModelCell todo={todo} />
                   </td>
-                  <td className="px-3 py-2.5">
-                    {review ? (
-                      <Badge tone={review.tone} title={review.title}>
-                        {review.label}
-                      </Badge>
-                    ) : (
-                      <span className="text-xs text-ink-faint">—</span>
-                    )}
-                  </td>
                   <td className="px-3 py-2.5 text-xs text-ink-dim num" title={lastActivity?.at ?? ''}>
                     {duration ?? <span className="text-ink-faint">—</span>}
                   </td>
@@ -241,7 +230,6 @@ export function TodoTable({
           const status = statusOf(todo);
           const lastActivity = todo.run?.lastActivity;
           const duration = runDuration(todo.run);
-          const review = reviewLabelOf(todo);
           return (
             <button
               key={todo.id}
@@ -270,7 +258,6 @@ export function TodoTable({
                   <ModelCell todo={todo} compact />
                 </span>
                 <span className="flex shrink-0 items-center gap-2 text-ink-faint num">
-                  {review ? <Badge tone={review.tone}>{review.label}</Badge> : null}
                   <span>{duration ?? '—'}</span>
                   <span>{lastActivity ? relative(lastActivity.at) : relative(todo.createdAt)}</span>
                 </span>

@@ -4,11 +4,10 @@ import { renderTable } from '../table.js';
 import { loadRegistry, type ProjectRegistry } from '../projects.js';
 import {
   addTodo, approveTodo, cancelTodo, closeTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile, requireTodo,
-  replyTodo, resolveReviewer, resolveRunner, resolveTimer, retryTodo, reviewTodo, runQueue, sendTodo,
-  startReviewAttempt, todosNeedingInput, todosPath, todoShowLines, unblockTodo, updateQueueSettings,
-  verifyConfigOf, verifyTodo, waitForTodos, REVIEW_DEFAULT_ROUNDS, REVIEW_MAX_ROUNDS,
-  REVIEW_MAX_TURN_TIMEOUT_S, REVIEW_MIN_ROUNDS, REVIEW_MIN_TURN_TIMEOUT_S, TIMER_INTERVAL_MAX,
-  TIMER_INTERVAL_MIN, WAIT_SUCCESS_STATES, type ReviewConfig, type TimerPatch, type TodoItem, type TodoQueue,
+  replyTodo, resolveRunner, resolveTimer, retryTodo, runQueue, sendTodo,
+  todosNeedingInput, todosPath, todoShowLines, unblockTodo, updateQueueSettings,
+  verifyConfigOf, verifyTodo, waitForTodos, TIMER_INTERVAL_MAX,
+  TIMER_INTERVAL_MIN, WAIT_SUCCESS_STATES, type DispatchNowResult, type TimerPatch, type TodoItem, type TodoQueue,
   type WaitOutcome,
 } from '../todos.js';
 import { capacityOf, diskGate, execDocker, pickVerifySlot, verifyOutDir } from '../verify.js';
@@ -20,11 +19,11 @@ const TODO_USAGE = `usage: intec todo <command>
 
 commands:
   add                   queue a settled brief: --brief-file <f>|- --project a[,b]
-                        [--agent pi] [--name <name>]
+                        [--agent pi] [--name <name>] [--skill "<tên> [--đối-số]"]
                         [--after 1,2] [--notify-thread <id>] [--now] [--verify]
-                        [--review] [--review-rounds <1-${REVIEW_DEFAULT_ROUNDS}>] [--review-agent <id>]
-                        model/effort không truyền ở đây: khai runner:/review: trong
-                        ~/.config/intec/projects.yaml hoặc đặt defaults ở intec web (Cài đặt)
+                        model/effort không truyền ở đây: khai runner: trong
+                        ~/.config/intec/projects.yaml hoặc đặt defaults ở intec web (Cài đặt);
+                        --skill ghi đè runner.skill/defaults.skill (mặc định ak-vibe --beta)
   verify <id>           run the project's own verify: up/health/seed/test/down in the worker's
                         worktree, QA_* env, exit code decides (--json, --dry-run prints the plan)
   test <id>             chạy QA smoke + AI tester trên preview stack của todo
@@ -35,11 +34,6 @@ commands:
   list                  queued work (--json, --all includes approved/cancelled)
   ask                   running agents waiting for you, with their question (--json)
   show <id> [--json]    one todo as a tree (--json outputs serialized detail JSON)
-  review <id>           run the two-session review now: one reviewer beside the worker
-                        in the same worktree, exchanging mail until both agree;
-                        opens a new attempt (--attempt <n> is the settled child's claim)
-                        and runs it detached by default, so closing this terminal is safe
-                        [--review-timeout <giây>] [--wait] (--wait keeps it in this process)
   reply <id> <answer>   type the answer into that agent's terminal and submit it
                         (or --text-file <f>|-)
   send <id> <request>   hand more work to a done/failed worker and run it again: types
@@ -58,7 +52,7 @@ commands:
                         openmausbot send --dry-run and prints the CLI and send id
   retry <id>            requeue a failed todo
   cancel <id>           cancel a ready/failed/blocked/done todo
-  approve <id>          mark a done todo reviewed+merged, unlocking its dependents
+  approve <id>          mark a done todo approved and merged, unlocking its dependents
   close <id>            remove the todo's worktrees through Orca, then mark it closed
                         [--force] [--keep-branch] [--dry-run] [--json]
                         only done/approved/cancelled; a failed worktree stays for a retry
@@ -88,71 +82,57 @@ function parseAfter(value: string | boolean | undefined): number[] {
   });
 }
 
-function parseReviewRoundsFlag(value: string | null): number | undefined {
-  if (!value) return undefined;
-  const rounds = Number(value);
-  if (!Number.isInteger(rounds) || rounds < REVIEW_MIN_ROUNDS || rounds > REVIEW_MAX_ROUNDS) {
-    throw new Error(`--review-rounds must be an integer between ${REVIEW_MIN_ROUNDS} and ${REVIEW_MAX_ROUNDS}, got "${value}"`);
-  }
-  return rounds;
-}
-
-/** `--review-timeout` is per run; the stored default lives in `defaults.review.turnTimeoutSeconds`. */
-function parseReviewTimeoutFlag(value: string | null): number | undefined {
-  if (!value) return undefined;
-  const seconds = Number(value);
-  if (!Number.isInteger(seconds) || seconds < REVIEW_MIN_TURN_TIMEOUT_S || seconds > REVIEW_MAX_TURN_TIMEOUT_S) {
-    throw new Error(`--review-timeout must be an integer number of seconds between ${REVIEW_MIN_TURN_TIMEOUT_S} and ${REVIEW_MAX_TURN_TIMEOUT_S}, got "${value}"`);
-  }
-  return seconds;
-}
-
-/** `--attempt` names the claim a detached child was spawned for; a person never needs it. */
-function parseAttemptFlag(value: string | null): number | undefined {
-  if (!value) return undefined;
-  const attempt = Number(value);
-  if (!Number.isInteger(attempt) || attempt < 1) {
-    throw new Error(`--attempt must be a positive integer, got "${value}"`);
-  }
-  return attempt;
-}
-
 /** Model and effort are resolved at run time, so `todo add` refuses to pin them per todo. */
-const RUN_MODEL_FLAGS: readonly string[] = ['model', 'effort', 'review-model', 'review-effort'];
+const RUN_MODEL_FLAGS: readonly string[] = ['model', 'effort'];
+
+/**
+ * Flags of the two-session review intec no longer runs. They are refused rather than ignored, so a
+ * script that still passes them never believes a review will happen.
+ */
+const REMOVED_REVIEW_FLAGS: readonly string[] = [
+  'review', 'review-rounds', 'review-agent', 'review-model', 'review-effort', 'review-timeout',
+];
 
 function rejectRunModelFlags(flags: Record<string, string | boolean>): void {
+  const removed = REMOVED_REVIEW_FLAGS.filter((key) => flags[key] !== undefined);
+  if (removed.length > 0) {
+    throw new Error(`intec todo add không còn hỗ trợ ${removed.map((key) => `--${key}`).join(', ')}: `
+      + 'intec đã bỏ review hai phiên — worker tự review bằng skill của nó rồi mở PR');
+  }
   const named = RUN_MODEL_FLAGS.filter((key) => flags[key] !== undefined);
   if (named.length === 0) return;
   throw new Error(`intec todo add không nhận ${named.map((key) => `--${key}`).join(', ')}: `
-    + 'model/effort được resolve lúc chạy từ ~/.config/intec/projects.yaml (runner:/review:) '
+    + 'model/effort được resolve lúc chạy từ ~/.config/intec/projects.yaml (runner:) '
     + 'và defaults — khai ở đó hoặc ở intec web → Cài đặt');
 }
 
-/** Only flags the caller passed are stored; `--review` turns it on, `--review=off` turns it off. */
-function reviewConfigFromFlags(flags: Record<string, string | boolean>): ReviewConfig | undefined {
-  const rounds = parseReviewRoundsFlag(optionalFlag(flags, 'review-rounds'));
-  const agent = optionalFlag(flags, 'review-agent');
-  const model = optionalFlag(flags, 'review-model');
-  const effort = optionalFlag(flags, 'review-effort');
-  const raw = flags.review;
-  let enabled: boolean | undefined;
-  if (raw === true) enabled = true;
-  else if (raw === 'off' || raw === 'false') enabled = false;
-  if (enabled === undefined && rounds === undefined && !agent && !model && !effort) return undefined;
-  return {
-    ...(enabled === undefined ? {} : { enabled }),
-    ...(rounds === undefined ? {} : { rounds }),
-    ...(agent ? { agent } : {}),
-    ...(model ? { model } : {}),
-    ...(effort ? { effort } : {}),
-  };
+/** Every flag `todo add` reads, plus the global `--home`; the refused ones are named separately. */
+const TODO_ADD_FLAGS: readonly string[] = [
+  'brief-file', 'project', 'agent', 'name', 'after', 'notify-thread', 'skill', 'now', 'verify', 'home', 'help',
+  ...RUN_MODEL_FLAGS, ...REMOVED_REVIEW_FLAGS,
+];
+
+/**
+ * A flag `todo add` does not know is refused instead of ignored. The usual cause is an unquoted
+ * skill: `--skill ak-vibe --beta` leaves `--beta` as a flag of its own, and the todo would run
+ * the skill without it.
+ */
+function rejectUnknownAddFlags(flags: Record<string, string | boolean>): void {
+  const unknown = Object.keys(flags).filter((key) => !TODO_ADD_FLAGS.includes(key));
+  if (unknown.length === 0) return;
+  const named = unknown.map((key) => `--${key}`).join(', ');
+  const skill = typeof flags.skill === 'string' ? flags.skill : null;
+  const hint = skill
+    ? `; nếu đó là đối số của skill, đặt cả skill trong ngoặc kép: --skill "${[skill, ...unknown.map((key) => `--${key}`)].join(' ')}"`
+    : '';
+  throw new Error(`intec todo add không nhận ${named}${hint}`);
 }
 
 function todoAdd(home: string, flags: Record<string, string | boolean>): void {
+  rejectUnknownAddFlags(flags);
   const file = optionalFlag(flags, 'brief-file');
   if (!file) throw new Error(`intec todo add requires --brief-file <f>|-\n\n${TODO_USAGE}`);
   rejectRunModelFlags(flags);
-  const review = reviewConfigFromFlags(flags);
   const item = addTodo(home, {
     projects: csvFlag(flags.project) ?? [],
     brief: readBriefFile(home, file),
@@ -162,7 +142,8 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
     after: parseAfter(flags.after),
     // Kept raw so a blank value is rejected instead of silently dropping the thread.
     notifyThread: typeof flags['notify-thread'] === 'string' ? flags['notify-thread'] : undefined,
-    review,
+    // Validated by addTodo, so the CLI, MCP and the queue file share one rule.
+    skill: typeof flags.skill === 'string' ? flags.skill : undefined,
   });
   const { registry } = readRegistry(home);
   const queue = loadTodos(home);
@@ -171,20 +152,32 @@ function todoAdd(home: string, flags: Record<string, string | boolean>): void {
     ? ` (runner ${effective.model}${effective.effort ? `, effort ${effective.effort}` : ''})`
     : '';
   console.log(`todo #${item.id} added: ${item.name} [${item.projects.join(',')}]${modelNote} — ${item.state}`);
+  console.log(`  skill: ${effective.skill}${item.skill ? ' (ghi đè trên todo)' : ''}`);
   if (flags.verify === true) console.log(`  verify: ${verifyNote(home, item)}`);
   if (item.notifyThread) console.log(`  reports to chat thread ${item.notifyThread} when it ends or asks`);
   if (flags.now !== true) {
     console.log('queued; intec web dispatches it at the next 90s pass (or run: intec todo run)');
     return;
   }
-  const sent = dispatchNow(home, item.id, { log: (line) => console.log(line) });
-  console.log(`dispatched #${sent.id} → ${sent.worktreePath ?? '(no path)'} (${sent.agent}${sent.branch ? `, ${sent.branch}` : ''})`);
+  console.log(nowDispatchMessage(dispatchNow(home, item.id, { log: (line) => console.log(line) })));
+}
+
+/**
+ * The line `todo add --now` ends with. A todo the pass had to leave for later is still queued, not
+ * a failure: it is said so plainly and the command exits 0.
+ */
+export function nowDispatchMessage({ item, deferred }: DispatchNowResult): string {
+  if (deferred) return `todo #${item.id} giữ ${item.state}, sẽ giao ở lượt sau: ${deferred}`;
+  return `dispatched #${item.id} → ${item.worktreePath ?? '(no path)'} (${item.agent}${item.branch ? `, ${item.branch}` : ''})`;
 }
 
 /** Every notify field is explicit, so a script sees them even before the first report. */
 function withNotifyState(item: TodoItem, queue: TodoQueue, registry: ProjectRegistry | null): Record<string, unknown> {
+  // `legacyReviewer` is internal cleanup state of the upgrade, never part of the output.
+  const { legacyReviewer: _legacyReviewer, ...shown } = item;
   return {
-    ...item,
+    ...shown,
+    warning: item.warning ?? null,
     verify: item.verify ?? null,
     verifySlot: item.verifySlot ?? null,
     verifyOut: item.verifyOut ?? null,
@@ -199,7 +192,6 @@ function withNotifyState(item: TodoItem, queue: TodoQueue, registry: ProjectRegi
     pendingSend: item.pendingSend ?? null,
     // The effective models of the next run, so a script never re-implements the precedence.
     runner: resolveRunner(registry, item, queue),
-    reviewer: resolveReviewer(registry, item, queue),
   };
 }
 
@@ -305,18 +297,17 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
     return;
   }
   console.log(renderTable(
-    ['id', 'state', 'projects', 'name', 'model', 'after', 'worktree', 'verify', 'review', 'send', 'notify', 'note'],
+    ['id', 'state', 'projects', 'name', 'model', 'after', 'worktree', 'verify', 'send', 'notify', 'note'],
     items.map((i) => [
       `#${i.id}`,
       i.state === 'running' && i.needsInput ? 'running (chờ bạn)' : i.state,
       i.projects.join(','),
       i.name,
-      // Runner model of the next run; a reviewer that uses the same one adds nothing.
+      // Runner model of the next run.
       resolveRunner(registry, i, queue).model ?? '-',
       i.after.map((n) => `#${n}`).join(' ') || '-',
       i.worktreePath ?? '-',
       i.verify ? `${i.verify.state}${i.verifySlot === undefined ? '' : `@${i.verifySlot}`}` : '-',
-      reviewStateLabel(i.review?.state ?? null),
       // A follow-up waiting for a slot; the next `todo run` sends it.
       i.pendingSend ? `chờ ${clockOf(i.pendingSend.at)}` : '-',
       // A short marker only; the full error stays in the note column and in list --json.
@@ -330,12 +321,6 @@ function todoList(home: string, flags: Record<string, string | boolean>): void {
 function clockOf(iso: string): string {
   const at = Date.parse(iso);
   return Number.isFinite(at) ? new Date(at).toTimeString().slice(0, 5) : '?';
-}
-
-/** Table cell for the review column: absent means no review, `queued` reads as waiting. */
-function reviewStateLabel(state: string | null): string {
-  if (!state) return '-';
-  return state === 'queued' ? 'cho-review' : state;
 }
 
 /** One table cell: `bỏ` once the queue gave up, `!<attempts>` while it still retries, `-` otherwise. */
@@ -354,41 +339,6 @@ function todoShow(home: string, arg: string | undefined, flags: Record<string, s
   const queue = loadTodos(home);
   const { registry } = readRegistry(home);
   for (const line of todoShowLines(requireTodo(queue, id), queue, registry)) console.log(line);
-}
-
-/**
- * The manual entry point: ignores `review.enabled` but still refuses a todo that is running.
- * Detached by default, because a review outlives the terminal that asked for it; `--wait` keeps
- * the old foreground behaviour for a person who wants the tree printed in place.
- */
-function todoReview(home: string, arg: string | undefined, flags: Record<string, string | boolean>): void {
-  const usage = 'usage: intec todo review <id> [--wait] [--review-timeout <giây>] [--attempt <n>]';
-  const id = parseTodoId(arg, usage);
-  const seconds = parseReviewTimeoutFlag(optionalFlag(flags, 'review-timeout'));
-  const attempt = parseAttemptFlag(optionalFlag(flags, 'attempt'));
-  const runFlags = {
-    log: (line: string) => console.log(line),
-    ...(seconds === undefined ? {} : { reviewTimeoutMs: seconds * 1000 }),
-    ...(attempt === undefined ? {} : { attempt }),
-  };
-  if (flags.wait === true) {
-    const item = reviewTodo(home, id, runFlags);
-    const review = item.review;
-    console.log(`review #${item.id}: ${review?.state ?? 'idle'} attempt ${review?.attempt ?? 0} — ${review?.messages.length ?? 0} mail, ${review?.round ?? 0} round(s)`);
-    for (const line of todoShowLines(item, loadTodos(home), readRegistry(home).registry)) console.log(line);
-    return;
-  }
-  const started = startReviewAttempt(home, id, runFlags);
-  if (started.pid === null) {
-    const reason = started.item.review?.error ?? 'không spawn được tiến trình review';
-    console.log(`review #${id}: blocked attempt ${started.attempt} — ${reason}`);
-    console.log(`  log ${started.logPath}`);
-    process.exitCode = 1;
-    return;
-  }
-  console.log(`review #${id}: queued attempt ${started.attempt} (pid ${started.pid}) — chạy nền, đóng terminal vẫn tiếp tục`);
-  console.log(`  log ${started.logPath}`);
-  console.log(`  xem: intec todo show ${id}`);
 }
 
 function todoAsk(home: string, flags: Record<string, string | boolean>): void {
@@ -450,9 +400,6 @@ function todoSend(home: string, flags: Record<string, string | boolean>, args: s
   else where = `started a new ${result.item.agent} agent in ${result.item.worktreePath ?? '(no worktree)'}`;
   console.log(`sent to #${result.item.id} (${result.item.name}) — ${where}`);
   console.log(`  state → ${result.item.state}`);
-  if (result.item.review?.reopen) {
-    console.log(`  review blocked → đã mở lại attempt kế tiếp; chạy: intec todo review ${result.item.id}`);
-  }
   console.log(`  follow it with: intec todo wait ${result.item.id}`);
 }
 
@@ -534,7 +481,7 @@ function todoStateChange(home: string, sub: string, arg: string | undefined): vo
 function todoApprove(home: string, arg: string | undefined): void {
   const id = parseTodoId(arg, 'usage: intec todo approve <id>');
   const { item, unlocked } = approveTodo(home, id);
-  console.log(`approved #${item.id} (${item.name}) — reviewed and merged`);
+  console.log(`approved #${item.id} (${item.name}) — approved and merged`);
   for (const next of unlocked) console.log(`  unlocked #${next.id} (${next.name}) — ready to dispatch`);
 }
 
@@ -658,8 +605,9 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       todoShow(home, arg, flags);
       return;
     case 'review':
-      todoReview(home, arg, flags);
-      return;
+      // Named on purpose: a script calling the removed command gets told why, not the usage text.
+      throw new Error('intec todo review không còn tồn tại: intec đã bỏ review hai phiên — '
+        + 'worker tự review bằng skill của nó rồi mở PR; xem tiến độ bằng intec todo show <id>');
     case 'reply':
       todoReply(home, flags, positional.slice(1));
       return;

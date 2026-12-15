@@ -24,7 +24,9 @@ import {
   type TodoQueueWithPreview,
 } from '../src/preview-lifecycle.js';
 import { previewLogPath, writePreviewLog } from '../src/preview-redact.js';
-import { killPreviewWorker, previewBuildPidPath, writePreviewWorkerPid } from '../src/preview-runner.js';
+import {
+  ensureReadyPr, execFileResult, killPreviewWorker, previewBuildPidPath, writePreviewWorkerPid,
+} from '../src/preview-runner.js';
 import { buildQueuePayload } from '../src/preview-view.js';
 import { DATA_PREFIX } from '../src/preview-verify-spec.js';
 import { registryPath } from '../src/projects.js';
@@ -135,6 +137,39 @@ function makeStore(id: number): PreviewStore {
 }
 
 describe('preview-flow end-to-end orchestration', () => {
+  it('a preview pass that rewrites the queue keeps the skill, notify and legacy reviewer fields of every todo', () => {
+    const t0 = Date.parse('2026-12-10T00:00:00.000Z');
+    const cfg = makePreviewConfig();
+    seedQueue([makeItem(1, {
+      preview: { ...blankPreviewData(), phase: 'building', buildQueuedAt: new Date(t0).toISOString() },
+      skill: 'ak-vibe --beta',
+      ranSkill: 'ak-cook',
+      notified: ['work-done#0'],
+      notifyThread: 'thread-1',
+      warning: 'skill lấy từ .pi/skills',
+      legacyReviewer: { pid: 4242, terminals: ['term-rev-1'], since: '2026-12-09T00:00:00.000Z' },
+    })]);
+    const pass = runPreviewPass(home, {
+      now: () => t0 + 60_000,
+      configOf: () => cfg,
+      docker: { exec: () => ({ ok: true, code: 0, stdout: '', stderr: '' }) },
+      // The spawned worker's pid is written back through a second locked read-modify-write.
+      spawnPreviewWorker: () => ({ pid: 9001 }),
+      pidAlive: () => true,
+    });
+    expect(pass.spawned).toEqual([1]);
+    const saved = loadTodos(home).items[0];
+    expect(saved.preview?.workerPid).toBe(9001);
+    expect(saved).toMatchObject({
+      skill: 'ak-vibe --beta',
+      ranSkill: 'ak-cook',
+      notified: ['work-done#0'],
+      notifyThread: 'thread-1',
+      warning: 'skill lấy từ .pi/skills',
+      legacyReviewer: { pid: 4242, terminals: ['term-rev-1'], since: '2026-12-09T00:00:00.000Z' },
+    });
+  });
+
   it('AC-04, AC-06, AC-28, AC-34: enforces FIFO build slot=1, excludes slot/tester wait from previewTimeoutMin, and enforces cpu_budget', () => {
     const t0 = Date.parse('2026-12-10T00:00:00.000Z');
     const cfg = makePreviewConfig({ previewTimeoutMin: 40, previewBuildQueueTimeoutMin: 180 });
@@ -443,7 +478,7 @@ describe('preview-flow end-to-end orchestration', () => {
     expect(dirEntries.some((f) => f.includes('.tmp-'))).toBe(false);
   });
 
-  it('AC-33: formats build start ETA + redacted fail tail, strips url creds, and suppresses done/review-agreed until ready', () => {
+  it('AC-33: formats build start ETA + redacted fail tail, strips url creds, and suppresses done until ready', () => {
     const buildingItem = makeItem(116, {
       notifyThread: 'thread-1',
       state: 'work-done',
@@ -467,7 +502,7 @@ describe('preview-flow end-to-end orchestration', () => {
     expect(failMsg).not.toContain('ghp_secret123456');
     expect(failMsg).not.toContain('supersecret');
 
-    // done / review-agreed suppressed when preview.phase !== 'ready'
+    // done is suppressed while preview.phase !== 'ready'
     const reviewingDone = makeItem(116, {
       notifyThread: 'thread-1',
       state: 'done',
@@ -605,36 +640,78 @@ describe('preview-flow end-to-end orchestration', () => {
     expect(prompt).toContain('ik31r1-');
   });
 
-  it('AC-44..AC-47: review before push, rebase no-op/diff/conflict, pr-in-use, push fail, PR reuse, 4-round CI budget, and pr-closed reap', async () => {
+  it('reuses a PR the worker already opened on the branch instead of creating a second one', async () => {
+    const cfg = makePreviewConfig({ base: 'dev', backendHost: undefined });
+    seedQueue([makeItem(60, {
+      state: 'done',
+      branch: 'feat/60',
+      preview: { ...blankPreviewData(), phase: 'reviewing', round: 1, previewUrl: 'https://demo.t60.10.0.0.5.sslip.io:9543' },
+    })]);
+    const ghCalls: string[][] = [];
+    const gitCalls: string[][] = [];
+    const res = await drivePreview(makeStore(60), {
+      homeForRead: home,
+      configOf: () => cfg,
+      git: (_c, args) => {
+        gitCalls.push(args);
+        if (args[0] === 'rev-parse' && args[1] === 'HEAD^{tree}') return { status: 0, stdout: 'same-tree\n', stderr: '' };
+        return { status: 0, stdout: 'base-sha\n', stderr: '' };
+      },
+      gh: (_c, args) => {
+        ghCalls.push(args);
+        if (args[0] === 'pr' && args[1] === 'view') {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              number: 77, url: 'https://github.com/org/repo/pull/77', state: 'OPEN', headRefOid: 'abc',
+              baseRefName: 'dev', isCrossRepository: false, isDraft: false,
+            }),
+            stderr: '',
+          };
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    expect(res.action).toBe('pr-open');
+    expect(res.item?.preview?.prNumber).toBe(77);
+    expect(res.item?.preview?.prUrl).toBe('https://github.com/org/repo/pull/77');
+    expect(ghCalls.some((a) => a[0] === 'pr' && a[1] === 'create')).toBe(false);
+    expect(gitCalls.some((a) => a[0] === 'push')).toBe(true);
+  });
+
+  it('AC-44..AC-47: push and PR right after tests, rebase no-op/diff/conflict, pr-in-use, push fail, PR reuse, 4-round CI budget, and pr-closed reap', async () => {
     const cfg = makePreviewConfig({ base: 'dev', backendHost: undefined });
     const reviewingItem = makeItem(40, {
       state: 'done',
       branch: 'feat/40',
-      review: { state: 'running', round: 1, attempt: 1, messages: [] },
       preview: { ...blankPreviewData(), phase: 'reviewing', round: 1, imageDigest: 'sha256:r1', previewUrl: 'https://demo.t40.10.0.0.5.sslip.io:9543' },
     });
     seedQueue([reviewingItem]);
 
-    // AC-44: while review is running -> review-pending, zero git push or gh pr create
+    // AC-44: nothing waits between passing tests and the PR: one pass rebases, pushes and opens it
     const ghCalls: string[][] = [];
     const gitCalls: string[][] = [];
-    const pendingRes = await drivePreview(makeStore(40), {
+    const straightRes = await drivePreview(makeStore(40), {
       homeForRead: home,
       configOf: () => cfg,
-      reviewEnabled: () => true,
       git: (_c, args) => {
         gitCalls.push(args);
+        if (args[0] === 'rev-parse' && args[1] === 'HEAD^{tree}') return { status: 0, stdout: 'same-tree\n', stderr: '' };
         return { status: 0, stdout: '', stderr: '' };
       },
       gh: (_c, args) => {
         ghCalls.push(args);
+        if (args[0] === 'pr' && args[1] === 'view') return { status: 1, stdout: '', stderr: 'no pull requests found' };
+        if (args[0] === 'pr' && args[1] === 'create') return { status: 0, stdout: 'https://github.com/org/repo/pull/40\n', stderr: '' };
         return { status: 0, stdout: '', stderr: '' };
       },
     });
-    expect(pendingRes.action).toBe('review-pending');
-    expect(gitCalls).toEqual([]);
-    expect(ghCalls).toEqual([]);
-    expect(JSON.stringify(pendingRes.item)).not.toContain('pr-draft');
+    expect(straightRes.action).toBe('pr-open');
+    expect(straightRes.item?.preview?.prNumber).toBe(40);
+    expect(gitCalls.some((args) => args[0] === 'push')).toBe(true);
+    expect(ghCalls.filter((args) => args[0] === 'pr' && args[1] === 'create')).toHaveLength(1);
+    expect(JSON.stringify(straightRes.item)).not.toContain('pr-draft');
+    seedQueue([reviewingItem]);
 
     // AC-45(c): Rebase conflict -> blocked · rebase (0 rounds)
     const conflictGit: GitRun = (_c, args) => {
@@ -702,11 +779,10 @@ describe('preview-flow end-to-end orchestration', () => {
 
     // AC-46(a): git push failure -> blocked · push keeping container & log, counters.test untouched
     writePreviewLog(home, 40, 1, 'keep me\n');
-    seedQueue([{ ...reviewingItem, review: { state: 'agreed', round: 1, attempt: 1, messages: [] } }]);
+    seedQueue([reviewingItem]);
     const pushFailRes = await drivePreview(makeStore(40), {
       homeForRead: home,
       configOf: () => cfg,
-      reviewEnabled: () => true,
       git: (_c, args) => {
         if (args[0] === 'push') return { status: 1, stdout: '', stderr: 'rejected non-fast-forward' };
         if (args[0] === 'rev-parse' && args[1] === 'HEAD^{tree}') return { status: 0, stdout: 'same-tree\n', stderr: '' };
@@ -723,7 +799,6 @@ describe('preview-flow end-to-end orchestration', () => {
     const agreedItem = makeItem(42, {
       state: 'done',
       branch: 'feat/42',
-      review: { state: 'agreed', round: 1, attempt: 1, messages: [] },
       preview: { ...blankPreviewData(), phase: 'reviewing', round: 1, previewUrl: 'https://demo.t42.10.0.0.5.sslip.io:9543' },
     });
     seedQueue([agreedItem]);
@@ -741,7 +816,7 @@ describe('preview-flow end-to-end orchestration', () => {
       return { status: 0, stdout: '', stderr: '' };
     };
     const r1Pr = await drivePreview(makeStore(42), {
-      homeForRead: home, configOf: () => cfg, reviewEnabled: () => true, git: noopGit, gh: prGh,
+      homeForRead: home, configOf: () => cfg, git: noopGit, gh: prGh,
     });
     expect(r1Pr.action).toBe('pr-open');
     expect(r1Pr.item?.preview?.prNumber).toBe(55);
@@ -751,7 +826,7 @@ describe('preview-flow end-to-end orchestration', () => {
     const store42 = makeStore(42);
     store42.update((c) => { if (c.preview) c.preview.phase = 'reviewing'; });
     const r2Pr = await drivePreview(store42, {
-      homeForRead: home, configOf: () => cfg, reviewEnabled: () => true, git: noopGit, gh: prGh,
+      homeForRead: home, configOf: () => cfg, git: noopGit, gh: prGh,
     });
     expect(r2Pr.action).toBe('pr-open');
     expect(prCreateCount).toBe(1);
@@ -760,7 +835,7 @@ describe('preview-flow end-to-end orchestration', () => {
     const ciItem = makeItem(43, {
       state: 'done',
       branch: 'feat/43',
-      preview: { ...blankPreviewData(), phase: 'pr_open', round: 1, prNumber: 90, counters: { test: 1, review: 0, lint: 0, ci: 0 } },
+      preview: { ...blankPreviewData(), phase: 'pr_open', round: 1, prNumber: 90, counters: { test: 1, lint: 0, ci: 0 } },
     });
     seedQueue([ciItem]);
     const ciInfra = await drivePreview(makeStore(43), {
@@ -845,5 +920,123 @@ describe('preview-flow end-to-end orchestration', () => {
       spawnPreviewWorker: () => ({ pid: null }),
     });
     expect(Array.isArray(recPass.blocked)).toBe(true);
+  });
+});
+
+describe('adopting the worker PR and pushing after a rebase', () => {
+  const prView = (fields: Record<string, unknown>): GhRun => (_c, args) => {
+    if (args[0] === 'pr' && args[1] === 'view') {
+      return { status: 0, stdout: JSON.stringify({ number: 81, url: 'https://github.com/org/repo/pull/81', state: 'OPEN', headRefOid: 'abc', ...fields }), stderr: '' };
+    }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const ensure = (gh: GhRun) => ensureReadyPr({ gh, cwd: home, branch: 'feat/81', base: 'dev', title: 't', body: 'b' });
+
+  it('reuses a draft PR on the right base and marks it ready instead of opening another', () => {
+    const calls: string[][] = [];
+    const view = prView({ baseRefName: 'dev', isCrossRepository: false, isDraft: true });
+    const res = ensure((cwd, args) => { calls.push(args); return view(cwd, args); });
+    expect(res).toMatchObject({ ok: true, created: false, pr: { number: 81, isDraft: false } });
+    expect(calls).toContainEqual(['pr', 'ready', '81']);
+    expect(calls.some((args) => args[1] === 'create')).toBe(false);
+  });
+
+  it('blocks when marking the draft ready fails, instead of opening a second PR', () => {
+    const view = prView({ baseRefName: 'dev', isCrossRepository: false, isDraft: true });
+    const res = ensure((cwd, args) => (args[1] === 'ready' ? { status: 1, stdout: '', stderr: 'HTTP 403' } : view(cwd, args)));
+    expect(res).toMatchObject({ ok: false, blockedReason: 'push' });
+  });
+
+  it('never adopts a PR opened from a fork', () => {
+    const calls: string[][] = [];
+    const view = prView({ baseRefName: 'dev', isCrossRepository: true, isDraft: false });
+    const res = ensure((cwd, args) => { calls.push(args); return view(cwd, args); });
+    expect(res).toMatchObject({ ok: false, blockedReason: 'pr-foreign' });
+    expect(calls.some((args) => args[1] === 'create' || args[1] === 'ready')).toBe(false);
+  });
+
+  it('blocks a PR that targets another base and says how to fix it', () => {
+    const res = ensure(prView({ baseRefName: 'main', isCrossRepository: false, isDraft: false }));
+    expect(res).toMatchObject({ ok: false, blockedReason: 'pr-base-mismatch' });
+    if (!res.ok) expect(res.reason).toContain('gh pr edit 81 --base dev');
+  });
+
+  describe('with a real git remote', () => {
+    const git: GitRun = (cwd, args) => execFileResult('git', args, cwd);
+    const must = (cwd: string, ...args: string[]): string => {
+      const out = git(cwd, args);
+      if (out.status !== 0) throw new Error(`git ${args.join(' ')}: ${out.stderr}`);
+      return out.stdout.trim();
+    };
+    const identity = (cwd: string): void => {
+      must(cwd, 'config', 'user.email', 'intec@test.local');
+      must(cwd, 'config', 'user.name', 'intec test');
+      must(cwd, 'config', 'commit.gpgsign', 'false');
+    };
+    const commit = (cwd: string, file: string, text: string): void => {
+      fs.writeFileSync(path.join(cwd, file), text);
+      must(cwd, 'add', file);
+      must(cwd, 'commit', '-q', '-m', file);
+    };
+    const noPr: GhRun = () => ({ status: 1, stdout: '', stderr: 'no pull requests found' });
+
+    /** A remote with `dev` and the worker branch already pushed, then `dev` moved on by someone else. */
+    function setup(): { remote: string; work: string; other: string } {
+      const remote = path.join(home, 'remote.git');
+      const work = path.join(home, 'work-clone');
+      const other = path.join(home, 'other-clone');
+      must(home, 'init', '-q', '--bare', '-b', 'dev', remote);
+      must(home, 'clone', '-q', remote, work);
+      identity(work);
+      must(work, 'checkout', '-q', '-b', 'dev');
+      commit(work, 'base.txt', 'base\n');
+      must(work, 'push', '-q', 'origin', 'dev');
+      must(work, 'checkout', '-q', '-b', 'feat/90');
+      commit(work, 'feature.txt', 'feature\n');
+      must(work, 'push', '-q', '-u', 'origin', 'feat/90');
+      must(home, 'clone', '-q', '-b', 'dev', remote, other);
+      identity(other);
+      commit(other, 'dev-moved.txt', 'dev moved\n');
+      must(other, 'push', '-q', 'origin', 'dev');
+      return { remote, work, other };
+    }
+
+    function pushInput(work: string) {
+      const item = makeItem(90, {
+        state: 'done', branch: 'feat/90', worktreePath: work,
+        preview: { ...blankPreviewData(), phase: 'reviewing', round: 1 },
+      });
+      seedQueue([item]);
+      return {
+        home, item, queue: loadTodosTolerant(home), config: makePreviewConfig({ base: 'dev', backendHost: undefined }),
+        git, gh: noPr, health: async () => ({ status: 200 }), now: Date.now(), log: () => {},
+      };
+    }
+
+    it('replaces the already-pushed branch after the rebase with a lease on the fetched commit', async () => {
+      const { remote, work } = setup();
+      const before = must(remote, 'rev-parse', 'refs/heads/feat/90');
+      const res = await rebaseAndPush(pushInput(work));
+      expect(res).toMatchObject({ ok: true });
+      const after = must(remote, 'rev-parse', 'refs/heads/feat/90');
+      expect(after).not.toBe(before);
+      expect(after).toBe(must(work, 'rev-parse', 'HEAD'));
+      // The pushed branch now sits on top of the moved dev.
+      expect(git(work, ['merge-base', '--is-ancestor', must(remote, 'rev-parse', 'refs/heads/dev'), after]).status).toBe(0);
+    });
+
+    it('blocks with push when someone else added commits to the remote branch', async () => {
+      const { remote, other } = setup();
+      const work = path.join(home, 'work-clone');
+      must(other, 'fetch', '-q', 'origin', 'feat/90');
+      must(other, 'checkout', '-q', '-b', 'feat/90', 'FETCH_HEAD');
+      commit(other, 'someone-else.txt', 'not in the worktree\n');
+      must(other, 'push', '-q', 'origin', 'feat/90');
+      const theirs = must(remote, 'rev-parse', 'refs/heads/feat/90');
+
+      const res = await rebaseAndPush(pushInput(work));
+      expect(res).toMatchObject({ ok: false, blockedReason: 'push' });
+      expect(must(remote, 'rev-parse', 'refs/heads/feat/90')).toBe(theirs);
+    });
   });
 });

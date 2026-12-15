@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { startTodoRunner, type TodoChild } from '../src/dashboard/runner.js';
 import { loadTodos, saveTodos, updateQueueSettings, type TodoQueue } from '../src/todos.js';
 import { saveRegistry } from '../src/projects.js';
+import { getCommandsStdout, DEFAULT_FAKE_SKILLS } from './fixtures/pi-skills.js';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli.js');
 const built = fs.existsSync(CLI);
@@ -150,6 +151,13 @@ if (args[0] === 'worktree' && args[1] === 'create') {
 process.exit(0);
 `, { mode: 0o755 });
 
+    // The dispatch reads pi's skill catalogue first; a stand-in answers it so no real pi starts.
+    const pi = path.join(binDir, 'pi');
+    fs.writeFileSync(pi, `#!/usr/bin/env node
+process.stdout.write(${JSON.stringify(getCommandsStdout(DEFAULT_FAKE_SKILLS))});
+`, { mode: 0o755 });
+    const previousPi = process.env.INTEC_PI_COMMAND;
+    process.env.INTEC_PI_COMMAND = pi;
     const previous = process.env.ORCA_CLI_COMMAND;
     process.env.ORCA_CLI_COMMAND = orca;
     const children: ChildProcess[] = [];
@@ -182,6 +190,8 @@ process.exit(0);
       for (const child of children) child.kill('SIGKILL');
       if (previous === undefined) delete process.env.ORCA_CLI_COMMAND;
       else process.env.ORCA_CLI_COMMAND = previous;
+      if (previousPi === undefined) delete process.env.INTEC_PI_COMMAND;
+      else process.env.INTEC_PI_COMMAND = previousPi;
     }
   }, 60_000);
 });

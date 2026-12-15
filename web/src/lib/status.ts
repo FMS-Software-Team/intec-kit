@@ -59,6 +59,8 @@ export const BLOCKED_REASON_LABELS: Record<BlockedReason, string> = {
   review: 'Review chưa thống nhất',
   'pr-closed': 'PR đã đóng',
   'pr-in-use': 'PR đang gắn preview khác',
+  'pr-foreign': 'PR có sẵn thuộc repo khác',
+  'pr-base-mismatch': 'PR có sẵn sai nhánh base',
   capacity: 'Quá giới hạn tài nguyên',
   disk: 'Thiếu dung lượng ổ đĩa',
   'verify-spec': 'Thiếu hoặc sai khối verify',

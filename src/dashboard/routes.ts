@@ -5,13 +5,14 @@ import { approveTodo, cancelTodo, closeTodo, retryTodo, setQueuePaused, setTodoP
 import type { CapacityMonitor } from "../capacity.js";
 import { loadBasicAuthCredentials } from "../preview-config.js";
 import { loadTodosTolerant } from "../preview-lifecycle.js";
+import { DEFAULT_SKILL } from "../todos/types.js";
 import { PREVIEW_LOG_MAX_BYTES, previewLogPath, readTailLog } from "../preview-redact.js";
 import type { PreviewStatsCollector } from "../preview-stats.js";
 import {
   buildExtendedCapacityPayload, buildQueuePayload, buildTodosPayload, serializeTodoDetail, stripUrlCredentials,
 } from "../preview-view.js";
 import {
-  listOrcaRepos, loadRegistry, setProjectModelConfig,
+  listOrcaRepos, loadRegistry, REVIEW_REMOVED_MESSAGE, setProjectModelConfig,
   type OrcaRun, type ProjectAgentModelPatch, type ProjectModelField, type ProjectModelPatch,
   type ProjectRegistry,
 } from "../projects.js";
@@ -28,6 +29,8 @@ import {
   renderStateMarkdown,
 } from "./markdown.js";
 import { loadModels, type ModelCache, type ModelRun } from "./models.js";
+import { explicitPiAgentDir, loadSkillsAsync, type SkillRunAsync } from "./skills.js";
+import { expandHome } from "../paths.js";
 import { authorize, hostAllowedFor, hostAllowedIn, isLoopbackAddress, isProxyForwarded, originAllowedIn } from "./origin.js";
 import { bearerOf, createToken, listTokens, revokeToken, verifyToken } from "../mcp-tokens.js";
 import { handleMessage, spawnCli, type Rpc } from "../mcp.js";
@@ -35,41 +38,45 @@ import { addProjectFromOrca, addProjectFromPath, removeProject, type GitRun } fr
 import { clearRun } from "./runs.js";
 import { runTodoSend, type TodoSendSettings } from "./runner.js";
 import {
-  attachStream, safeJsonParse, settingsPatch, snapshotFrame,
+  attachStream, safeJsonParse, settingsPatch, snapshotFrame, SNAPSHOT_SCHEMA_VERSION,
   type JsonBody, type Log, type Snapshot,
 } from "./snapshot.js";
 import type { SseClient } from "./sse.js";
 
 const MAX_BODY_BYTES = 1024 * 1024;
-const PROJECT_MODEL_FIELDS: readonly ProjectModelField[] = ['agent', 'model', 'effort'];
+const PROJECT_MODEL_FIELDS: readonly ProjectModelField[] = ['agent', 'model', 'effort', 'skill'];
 
-/** Parses the browser's partial patch; absent keys stay absent and null/blank clears a field. */
+/**
+ * Parses the browser's partial `runner:` patch; absent keys stay absent and null/blank clears a
+ * field. A `review` key is refused, as `/api/settings` refuses `defaults.review`.
+ */
 function projectModelConfigBody(body: JsonBody): { name: string; patch: ProjectModelPatch } {
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   if (!name) throw new Error('name is required');
+  if (Object.hasOwn(body, 'review')) throw new Error(`review: ${REVIEW_REMOVED_MESSAGE}`);
   const patch: ProjectModelPatch = {};
-  for (const block of ['runner', 'review'] as const) {
-    if (!(block in body) || body[block] === undefined) continue;
-    const raw = body[block];
-    if (raw === null) {
-      patch[block] = null;
-      continue;
-    }
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new Error(`${block} must be an object or null`);
-    }
-    const source = raw as Record<string, unknown>;
-    const blockPatch: ProjectAgentModelPatch = {};
-    for (const field of PROJECT_MODEL_FIELDS) {
-      if (!(field in source) || source[field] === undefined) continue;
-      const value = source[field];
-      if (value !== null && typeof value !== 'string') {
-        throw new Error(`${block}.${field} must be a string or null`);
-      }
-      blockPatch[field] = value;
-    }
-    patch[block] = blockPatch;
+  if (!('runner' in body) || body.runner === undefined) return { name, patch };
+  const raw = body.runner;
+  if (raw === null) return { name, patch: { runner: null } };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('runner must be an object or null');
   }
+  const source = raw as Record<string, unknown>;
+  for (const key of Object.keys(source)) {
+    if (!PROJECT_MODEL_FIELDS.includes(key as ProjectModelField)) {
+      throw new Error(`runner.${key} is not supported (expected ${PROJECT_MODEL_FIELDS.join(', ')})`);
+    }
+  }
+  const runner: ProjectAgentModelPatch = {};
+  for (const field of PROJECT_MODEL_FIELDS) {
+    if (!(field in source) || source[field] === undefined) continue;
+    const value = source[field];
+    if (value !== null && typeof value !== 'string') {
+      throw new Error(`runner.${field} must be a string or null`);
+    }
+    runner[field] = value;
+  }
+  patch.runner = runner;
   return { name, patch };
 }
 
@@ -223,6 +230,7 @@ export interface RouterContext {
   piCommand: string;
   run?: OrcaRun;
   modelRun?: ModelRun;
+  skillRun?: SkillRunAsync;
   git?: GitRun;
   todoSend?: TodoSendSettings;
   now: () => number;
@@ -643,7 +651,9 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
         const snap = ctx.snapshot();
         const view = url.searchParams.get("view");
         if (view === "todos") {
-          sendJson(res, 200, { generatedAt: snap.generatedAt, todos: snap.todos.map(slimTodo) });
+          sendJson(res, 200, {
+            schemaVersion: SNAPSHOT_SCHEMA_VERSION, generatedAt: snap.generatedAt, todos: snap.todos.map(slimTodo),
+          });
         } else if (url.searchParams.has("fields")) {
           const fields = parseFields(url.searchParams.get("fields"));
           if (fields.length === 0) {
@@ -777,6 +787,41 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
       return;
     }
 
+    if ((req.method ?? "GET") === "GET" && url.pathname === "/api/skills") {
+      // pi lists skills per directory (`<cwd>/.pi/skills`), so the catalogue is read in a project.
+      let cwd = ctx.home;
+      const project = url.searchParams.get("project");
+      try {
+        const reg = loadRegistry(ctx.home);
+        const entry = project ? reg?.sessions.find((s) => s.name === project) : reg?.sessions[0];
+        if (project && !entry) {
+          sendApiError(res, 404, "NOT_FOUND", `project "${project}" is not in the registry`);
+          return;
+        }
+        if (entry) cwd = path.resolve(expandHome(entry.cwd, ctx.home));
+      } catch (e) {
+        if (project) {
+          sendApiError(res, 500, "INTERNAL_ERROR", e instanceof Error ? e.message : String(e));
+          return;
+        }
+      }
+      // pi takes seconds to answer; the request waits on a child, never on the event loop.
+      const catalogue = await loadSkillsAsync({
+        home: ctx.home, cwd, command: ctx.piCommand, run: ctx.skillRun, agentDir: explicitPiAgentDir(ctx.home),
+        refresh: url.searchParams.get("refresh") === "1",
+      });
+      // The web shows what a blank skill field falls back to; the server owns both values.
+      let configured: unknown;
+      try {
+        configured = loadTodosTolerant(ctx.home).defaults?.skill;
+      } catch {
+        configured = undefined;
+      }
+      const defaultSkill = typeof configured === "string" && configured.trim() ? configured.trim() : DEFAULT_SKILL;
+      sendJson(res, 200, { ...catalogue, defaultSkill, builtinSkill: DEFAULT_SKILL });
+      return;
+    }
+
     const todoPreviewAccess = /^\/api\/todos\/([^/]+)\/preview-access$/.exec(url.pathname);
     if (req.method === "POST" && todoPreviewAccess) {
       const rawId = todoPreviewAccess[1];
@@ -897,6 +942,7 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
         const query = readTodoQuery(url.searchParams);
         if (format === "json") {
           sendJson(res, 200, {
+            schemaVersion: SNAPSHOT_SCHEMA_VERSION,
             generatedAt: snap.generatedAt,
             todos: selectTodos(snap.todos, query).map(slimTodo),
           });

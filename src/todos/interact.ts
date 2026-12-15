@@ -4,7 +4,7 @@ import { resumeCommand } from "../agent-resume.js";
 import { clearRun, resetWorkerRun } from "../dashboard/runs.js";
 import { execOrca, orcaCommand, stopPolicyOf, type OrcaRun, type ProjectRegistry } from "../projects.js";
 import {
-  RESUME_READY_POLL_MS, RESUME_READY_TIMEOUT_MS, type Admission, type RunOptions, type TodoItem, type TodoQueue,
+  CONTINUE_SKILL, RESUME_READY_POLL_MS, RESUME_READY_TIMEOUT_MS, type Admission, type RunOptions, type TodoItem, type TodoQueue,
 } from "./types.js";
 import {
   acquireLock, acquireTodoLock, asRecord, clearNeedsInput, clearVerifyResult, errorMessageOf,
@@ -16,6 +16,7 @@ import {
   launchWithReplay, liveAgentMemoryMb, liveTerminals, ownAgentTerminals, requireDelivered,
   typeInto, type CapacityContext, type TerminalRow,
 } from "./orca.js";
+import { skillCommandLine } from "./skill-spec.js";
 
 export interface ReplyResult {
   item: TodoItem;
@@ -61,10 +62,13 @@ export function replyTodo(home: string, id: number, answer: string, options: Run
   }
 }
 
-/** `/ak-cook`, the unattended note, then the previous brief and the new request on the same branch. */
+/**
+ * `/skill:ak-cook` whatever skill started the todo (a follow-up is more work on the same branch),
+ * the unattended note, then the previous brief and the new request.
+ */
 export function buildContinuePrompt(item: TodoItem, request: string): string {
   return [
-    '/ak-cook', '',
+    skillCommandLine(CONTINUE_SKILL), '',
     UNATTENDED_NOTE, '',
     `Đây là lượt làm tiếp của todo #${item.id} trên worktree đã có (branch ${item.branch ?? 'hiện tại'}).`
     + ' Phiên trước đã kết thúc; đọc git log, git status và báo cáo trong plans/reports/ trước khi sửa, không làm lại từ đầu.',
@@ -135,15 +139,6 @@ function recordSend(item: TodoItem, text: string, via: 'terminal' | 'launch' | '
   clearVerifyResult(item);
   clearNeedsInput(item);
   item.followUps = [...(item.followUps ?? []), { at: new Date(now).toISOString(), text, via }];
-}
-
-/**
- * Records that a follow-up answers a blocked review, so the next pass may open a new attempt. The
- * attempt, mail and log stay: they are the history the next reviewer resumes from.
- */
-function reopenBlockedReview(item: TodoItem): void {
-  if (item.review?.state !== 'blocked') return;
-  item.review.reopen = true;
 }
 
 /**
@@ -298,7 +293,6 @@ export function deliverSend(
   if (own.length === 1) {
     typeInto(item, own[0], text, ctx.cmd, ctx.run, 'the request');
     recordSend(item, text, 'terminal', ctx.now);
-    reopenBlockedReview(item);
     // The old conclusion is not this turn's answer: a stale `done`/report would read as finished
     // on the very next status tick, before the worker has done anything at all.
     resetWorkerRun(home, item.id, ctx.now);
@@ -308,7 +302,7 @@ export function deliverSend(
     return { via: 'terminal', terminal: own[0], agentHandle: own[0] };
   }
 
-  warnLegacyModelFields(home, item, ctx.log, 'runner');
+  warnLegacyModelFields(home, item, ctx.log);
   const effective = resolveRunner(ctx.registry, item, queue);
   const model = effective.model;
 
@@ -322,8 +316,7 @@ export function deliverSend(
       item.model = model;
       item.effort = effective.effort;
       recordSend(item, text, 'resume', ctx.now);
-      reopenBlockedReview(item);
-      // The old conclusion is not this turn's answer; the recorded session stays untouched.
+        // The old conclusion is not this turn's answer; the recorded session stays untouched.
       resetWorkerRun(home, item.id, ctx.now);
       delete item.stoppedAt;
       item.pendingSend = undefined;
@@ -348,7 +341,6 @@ export function deliverSend(
   item.orcaSessionId = launched.orcaSessionId;
   item.operationId = launched.operationId;
   recordSend(item, text, 'launch', ctx.now);
-  reopenBlockedReview(item);
   // A fresh session starts its own record; the concluded one must not be shown against it.
   clearRun(home, item.id);
   item.pendingSend = undefined;

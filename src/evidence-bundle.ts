@@ -3,8 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { TodoItemWithPreview } from './preview-lifecycle.js';
 import { parseVerdict, VERDICT_FILE, type TestVerdict } from './preview-verify-spec.js';
-import { summarizeReviewForBundle, type ReviewBundleSummary } from './todos/review-mail.js';
-import { reviewEnabled } from './todos/store.js';
 import type { TodoItem, TodoQueue } from './todos/types.js';
 
 export const EVIDENCE_BUNDLE_CHANGED_FILES_LIMIT = 100;
@@ -32,7 +30,6 @@ export interface EvidenceBundle {
     maxRounds: number | null;
     acSummary: EvidenceAcSummary[];
   };
-  reviewSummary: ReviewBundleSummary;
   changedFiles: string[];
   totalChangedFiles: number;
 }
@@ -92,14 +89,11 @@ export function buildEvidenceBundle(opts: {
   home?: string;
   item: TodoItemWithPreview;
   queue?: TodoQueue;
-  reviewSummary?: ReviewBundleSummary;
   gitDiffFiles?: readonly string[];
   now?: number;
 }): EvidenceBundle {
   const { item } = opts;
   const now = opts.now ?? Date.now();
-  const revEnabled = opts.queue ? reviewEnabled(item, opts.queue) : Boolean(item.review || item.reviewConfig?.enabled);
-  const reviewSummary = opts.reviewSummary ?? summarizeReviewForBundle(item.review, revEnabled);
 
   let verdictOverall: TestVerdict | null = item.preview?.lastTest?.verdict ?? null;
   let acSummary: EvidenceAcSummary[] = [];
@@ -140,7 +134,6 @@ export function buildEvidenceBundle(opts: {
       maxRounds: item.preview?.maxRounds ?? null,
       acSummary,
     },
-    reviewSummary,
     changedFiles,
     totalChangedFiles: allFiles.length,
   };
@@ -176,10 +169,12 @@ export function loadEvidenceBundle(home: string, todoId: number): EvidenceBundle
   const file = evidenceBundlePath(home, todoId);
   if (!fs.existsSync(file)) return null;
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf-8')) as Partial<EvidenceBundle>;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf-8')) as Partial<EvidenceBundle> & { reviewSummary?: unknown };
     if (parsed.schemaVersion !== '1' || parsed.todoId !== todoId) return null;
+    // A bundle written while intec still reviewed todos carries a review summary nobody reads now.
+    const { reviewSummary: _legacy, ...rest } = parsed;
     return {
-      ...parsed,
+      ...rest,
       previewUrl: stripUrlCreds(parsed.previewUrl),
     } as EvidenceBundle;
   } catch {
@@ -190,7 +185,6 @@ export function loadEvidenceBundle(home: string, todoId: number): EvidenceBundle
 export function renderEvidenceBundleMarkdown(bundle: EvidenceBundle): string {
   const safePreview = stripUrlCreds(bundle.previewUrl);
   const v = bundle.verifyOutcome;
-  const r = bundle.reviewSummary;
   const lines = [
     `## Evidence Bundle (#${bundle.todoId})`,
     '',
@@ -202,7 +196,6 @@ export function renderEvidenceBundleMarkdown(bundle: EvidenceBundle): string {
     `- Context digest: ${bundle.contextDigest ?? '-'}`,
     `- Verify L1: ${v.l1State ?? '-'}`,
     `- AI Verdict: ${v.verdictOverall ?? '-'}${v.round !== null ? ` (vòng ${v.round}${v.maxRounds ? `/${v.maxRounds}` : ''})` : ''}`,
-    `- Review: ${r.enabled ? `${r.state} (attempt ${r.attempt}, ${r.rounds} vòng) — ${r.summary}` : 'off'}`,
     `- File thay đổi: ${bundle.totalChangedFiles}${bundle.totalChangedFiles > bundle.changedFiles.length ? ` (hiển thị ${bundle.changedFiles.length} file đầu)` : ''}`,
   ];
   if (v.acSummary.length > 0) {
@@ -226,8 +219,7 @@ export function renderEvidenceBundleNotifyLines(bundle: EvidenceBundle): string[
     || Boolean(safePreview)
     || Boolean(bundle.imageDigest)
     || Boolean(bundle.verifyOutcome.l1State)
-    || Boolean(bundle.verifyOutcome.verdictOverall)
-    || bundle.reviewSummary.enabled;
+    || Boolean(bundle.verifyOutcome.verdictOverall);
   if (!hasEvidence) return [];
 
   const lines: string[] = [];
@@ -240,9 +232,6 @@ export function renderEvidenceBundleNotifyLines(bundle: EvidenceBundle): string[
   if (bundle.verifyOutcome.l1State) verifyParts.push(`verify=${bundle.verifyOutcome.l1State}`);
   if (bundle.verifyOutcome.verdictOverall) verifyParts.push(`verdict=${bundle.verifyOutcome.verdictOverall}`);
   if (verifyParts.length > 0) lines.push(`  checks: ${verifyParts.join(', ')}`);
-  if (bundle.reviewSummary.enabled) {
-    lines.push(`  review: ${bundle.reviewSummary.summary}`);
-  }
   return lines;
 }
 
@@ -250,7 +239,6 @@ export function tryPersistEvidenceBundle(opts: {
   home: string;
   item: TodoItem;
   queue?: TodoQueue;
-  reviewSummary?: ReviewBundleSummary;
   gitDiffFiles?: readonly string[];
   now?: number;
 }): EvidenceBundle | null {
@@ -259,7 +247,6 @@ export function tryPersistEvidenceBundle(opts: {
       home: opts.home,
       item: opts.item as TodoItemWithPreview,
       queue: opts.queue,
-      reviewSummary: opts.reviewSummary,
       gitDiffFiles: opts.gitDiffFiles,
       now: opts.now,
     });
@@ -279,7 +266,6 @@ export function persistBundlesForCompleted(
   for (const id of completedIds) {
     const item = queue.items.find((entry) => entry.id === id);
     if (!item || item.state !== 'done') continue;
-    if (reviewEnabled(item, queue) && item.review?.state !== 'agreed') continue;
     tryPersistEvidenceBundle({ home, item, queue, now });
   }
 }

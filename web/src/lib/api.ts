@@ -3,6 +3,7 @@ import type {
   ModelCache,
   QueuePauseResponse,
   QueuePayload,
+  SkillCatalogue,
   Snapshot,
   TodoPreviewAccessResponse,
   TodoPreviewLogResponse,
@@ -140,6 +141,14 @@ export const api = {
   state: () => request<Snapshot>('/api/state'),
   stateMarkdown: () => requestText('/api/state.md'),
   models: (refresh = false) => request<ModelCache>(`/api/models${refresh ? '?refresh=1' : ''}`),
+  /** Skills pi would load for `project` (the first registered project when absent). */
+  skills: (opts: { project?: string; refresh?: boolean } = {}) => {
+    const params = new URLSearchParams();
+    if (opts.project) params.set('project', opts.project);
+    if (opts.refresh) params.set('refresh', '1');
+    const query = params.toString();
+    return request<SkillCatalogue>(`/api/skills${query ? `?${query}` : ''}`);
+  },
   approve: (id: number) => request<{ ok: true; item: unknown; unlocked: { id: number; name: string }[] }>(`/api/todos/${id}/approve`, { method: 'POST', body: '{}' }),
   cancel: (id: number) => request<{ ok: true; item: unknown }>(`/api/todos/${id}/cancel`, { method: 'POST', body: '{}' }),
   close: (id: number, opts: { force?: boolean; keepBranch?: boolean } = {}) =>

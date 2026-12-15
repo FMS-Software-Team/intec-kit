@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { FolderGit2, MoreHorizontal, Plus, Search, Trash2, TriangleAlert, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { effortOptions } from '../lib/efforts';
+import { composeSkillSpec, splitSkillSpec } from '../lib/settings-draft';
 import { filterSuggestions } from '../lib/projects-filter';
-import type { ModelCache, ProjectAgentConfig, ProjectView, Snapshot } from '../lib/types';
+import type { ModelCache, ProjectAgentConfig, ProjectView, SkillCatalogue, Snapshot } from '../lib/types';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Combobox } from '../components/ui/combobox';
@@ -21,37 +22,20 @@ interface ProjectModelFields {
 function projectModelSummary(project: ProjectView, defaults: Snapshot['settings']['defaults']): {
   overridden: boolean;
   workerModel: string | null;
-  reviewModel: string | null;
   workerInherited: ProjectModelFields;
-  reviewInherited: ProjectModelFields;
 } {
   const workerInherited: ProjectModelFields = {
     agent: defaults.agent?.trim() || null,
     model: defaults.model?.trim() || null,
     effort: defaults.effort?.trim() || null,
   };
-  const workerEffective: ProjectModelFields = {
-    agent: project.runner?.agent?.trim() || workerInherited.agent,
-    model: project.runner?.model?.trim() || workerInherited.model,
-    effort: project.runner?.effort?.trim() || workerInherited.effort,
-  };
-  const sharedReview = defaults.review ?? {};
-  const reviewInherited: ProjectModelFields = {
-    agent: sharedReview.agent?.trim() || workerEffective.agent,
-    model: sharedReview.model?.trim() || workerEffective.model,
-    effort: sharedReview.effort?.trim() || workerEffective.effort,
-  };
   const workerModel = project.runner?.model?.trim() || null;
-  const reviewModel = project.review?.model?.trim() || null;
   return {
     overridden: Boolean(
-      workerModel || reviewModel || project.runner?.agent?.trim() || project.runner?.effort?.trim()
-      || project.review?.agent?.trim() || project.review?.effort?.trim(),
+      workerModel || project.runner?.agent?.trim() || project.runner?.effort?.trim() || project.runner?.skill?.trim(),
     ),
     workerModel: workerModel ?? workerInherited.model,
-    reviewModel,
     workerInherited,
-    reviewInherited,
   };
 }
 
@@ -92,7 +76,7 @@ function ProjectActionsMenu({ projectName, onConfigure }: { projectName: string;
             }}
             className="w-full cursor-pointer rounded px-2.5 py-1.5 text-left text-xs text-ink-dim transition-colors hover:bg-panel-2 hover:text-ink"
           >
-            Cấu hình model
+            Cấu hình runner
           </button>
         </div>
       ) : null}
@@ -165,22 +149,25 @@ function ModelGroup({ idPrefix, title, inherited, values, onChange, onReset, opt
 
 function buildModelPatch(
   initial: ProjectAgentConfig | undefined,
-  next: { agent: string; model: string | null; effort: string },
+  next: { agent: string; model: string | null; effort: string; skill: string },
 ): Record<string, string | null> | undefined {
   const before = {
     agent: initial?.agent?.trim() ?? '',
     model: initial?.model?.trim() ?? '',
     effort: initial?.effort?.trim() ?? '',
+    skill: initial?.skill?.trim() ?? '',
   };
   const after = {
     agent: next.agent.trim(),
     model: next.model?.trim() ?? '',
     effort: next.effort.trim(),
+    skill: next.skill.trim(),
   };
   const patch: Record<string, string | null> = {};
   if (after.agent !== before.agent) patch.agent = after.agent || null;
   if (after.model !== before.model) patch.model = after.model || null;
   if (after.effort !== before.effort) patch.effort = after.effort || null;
+  if (after.skill !== before.skill) patch.skill = after.skill || null;
   return Object.keys(patch).length ? patch : undefined;
 }
 
@@ -197,9 +184,10 @@ function ProjectModelDialog({ project, defaults, onClose, onSaved }: ProjectMode
   const [workerAgent, setWorkerAgent] = useState(project.runner?.agent ?? '');
   const [workerModel, setWorkerModel] = useState<string | null>(project.runner?.model ?? null);
   const [workerEffort, setWorkerEffort] = useState(project.runner?.effort ?? '');
-  const [reviewAgent, setReviewAgent] = useState(project.review?.agent ?? '');
-  const [reviewModel, setReviewModel] = useState<string | null>(project.review?.model ?? null);
-  const [reviewEffort, setReviewEffort] = useState(project.review?.effort ?? '');
+  const [skillName, setSkillName] = useState<string | null>(() => splitSkillSpec(project.runner?.skill).name);
+  const [skillArgs, setSkillArgs] = useState(() => splitSkillSpec(project.runner?.skill).args);
+  const [skillCatalogue, setSkillCatalogue] = useState<SkillCatalogue | null>(null);
+  const [loadingSkills, setLoadingSkills] = useState(true);
   const [catalogue, setCatalogue] = useState<ModelCache | null>(null);
   const [loadingModels, setLoadingModels] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -223,6 +211,38 @@ function ProjectModelDialog({ project, defaults, onClose, onSaved }: ProjectMode
     };
   }, []);
 
+  // pi lists skills per directory (`<cwd>/.pi/skills`), so the catalogue is read in this project.
+  useEffect(() => {
+    let alive = true;
+    setLoadingSkills(true);
+    api.skills({ project: project.name })
+      .then((next) => {
+        if (alive) setSkillCatalogue(next);
+      })
+      .catch((e: unknown) => {
+        const msg = e instanceof ApiError ? e.message : String(e);
+        if (alive) {
+          setSkillCatalogue({ cwd: '', fetchedAt: new Date(0).toISOString(), error: `Không đọc được /api/skills: ${msg}`, skills: [] });
+        }
+      })
+      .finally(() => {
+        if (alive) setLoadingSkills(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [project.name]);
+
+  const skill = composeSkillSpec(skillName, skillArgs);
+  // What a blank field falls back to (Settings, then the built-in default) is resolved by the server.
+  const skillInherited = skillCatalogue?.defaultSkill ?? (defaults.skill?.trim() || null);
+  const skillOptions = (skillCatalogue?.skills ?? []).map((entry) => ({
+    value: entry.name,
+    label: entry.name,
+    provider: entry.scope,
+    hint: entry.description,
+  }));
+
   const options = (catalogue?.models ?? []).map((entry) => ({
     value: entry.ref,
     label: entry.ref,
@@ -234,20 +254,15 @@ function ProjectModelDialog({ project, defaults, onClose, onSaved }: ProjectMode
 
   async function save(): Promise<void> {
     setError(null);
-    const runner = buildModelPatch(project.runner, { agent: workerAgent, model: workerModel, effort: workerEffort });
-    const review = buildModelPatch(project.review, { agent: reviewAgent, model: reviewModel, effort: reviewEffort });
-    if (!runner && !review) {
+    const runner = buildModelPatch(project.runner, { agent: workerAgent, model: workerModel, effort: workerEffort, skill });
+    if (!runner) {
       onClose();
       return;
     }
     setBusy(true);
     try {
-      await api.saveProjectConfig({
-        name: project.name,
-        ...(runner ? { runner } : {}),
-        ...(review ? { review } : {}),
-      });
-      toast.push(`Đã lưu cấu hình model cho "${project.name}"`, 'success');
+      await api.saveProjectConfig({ name: project.name, runner });
+      toast.push(`Đã lưu cấu hình runner cho "${project.name}"`, 'success');
       await onSaved();
       onClose();
     } catch (e) {
@@ -263,7 +278,7 @@ function ProjectModelDialog({ project, defaults, onClose, onSaved }: ProjectMode
     <Dialog
       open
       onClose={onClose}
-      title={`Cấu hình model cho ${project.name}`}
+      title={`Cấu hình runner cho ${project.name}`}
       description="Ghi vào projects.yaml; giữ nguyên comment và các khoá khác của dự án."
       width="min(600px, 94vw)"
       footer={
@@ -291,28 +306,42 @@ function ProjectModelDialog({ project, defaults, onClose, onSaved }: ProjectMode
             setWorkerAgent('');
             setWorkerModel(null);
             setWorkerEffort('');
+            setSkillName(null);
+            setSkillArgs('');
           }}
           options={options}
           loadingModels={loadingModels}
         />
-        <ModelGroup
-          idPrefix="project-review"
-          title="Reviewer (review:)"
-          inherited={summary.reviewInherited}
-          values={{ agent: reviewAgent, model: reviewModel, effort: reviewEffort }}
-          onChange={(next) => {
-            if (next.agent !== undefined) setReviewAgent(next.agent);
-            if (next.model !== undefined) setReviewModel(next.model);
-            if (next.effort !== undefined) setReviewEffort(next.effort);
-          }}
-          onReset={() => {
-            setReviewAgent('');
-            setReviewModel(null);
-            setReviewEffort('');
-          }}
-          options={options}
-          loadingModels={loadingModels}
-        />
+        <section className="space-y-2 rounded-lg border border-line bg-sunken/60 p-3.5">
+          <label htmlFor="project-runner-skill" className="block text-xs font-medium text-ink">Skill (runner.skill)</label>
+          <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,0.8fr)]">
+            <Combobox
+              id="project-runner-skill"
+              value={skillName}
+              options={skillOptions}
+              onChange={setSkillName}
+              loading={loadingSkills}
+              ariaDescribedBy="project-runner-skill-help"
+              placeholder={loadingSkills ? 'Đang đọc danh sách skill…' : `Kế thừa: ${skillInherited ?? 'skill mặc định'}`}
+              emptyLabel="Không có skill nào khớp"
+              clearLabel="Dùng mặc định (xoá skill)"
+            />
+            <Input
+              id="project-runner-skill-args"
+              aria-label="Đối số của skill"
+              value={skillArgs}
+              onChange={(event) => setSkillArgs(event.target.value)}
+              placeholder="--beta"
+              disabled={!skillName}
+              className="font-mono"
+            />
+          </div>
+          {skillCatalogue?.error ? <p className="text-xs text-attention">{skillCatalogue.error}</p> : null}
+          <p id="project-runner-skill-help" className="text-xs text-ink-faint">
+            Worker mở đầu bằng <code className="font-mono">/skill:{skill || skillInherited || '<skill mặc định>'}</code>. Để trống thì kế thừa
+            skill mặc định ở Cài đặt; <code className="font-mono">--skill</code> của todo vẫn ghi đè.
+          </p>
+        </section>
         {catalogue?.error ? <p className="text-xs text-attention">{catalogue.error}</p> : null}
         {error ? <p className="rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">{error}</p> : null}
       </div>
@@ -409,8 +438,8 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
                         <button
                           type="button"
                           onClick={() => setConfiguring(project)}
-                          aria-label={`Cấu hình model cho ${project.name}`}
-                          title="Bấm để cấu hình model"
+                          aria-label={`Cấu hình runner cho ${project.name}`}
+                          title="Bấm để cấu hình runner (model, effort, skill)"
                           className="flex w-full cursor-pointer flex-col gap-1 rounded text-left transition-colors hover:bg-panel-2/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
                         >
                           {project.runner?.model ? (
@@ -422,9 +451,9 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
                               mặc định{modelInfo.workerModel ? ` · ${modelInfo.workerModel}` : ''}
                             </span>
                           )}
-                          {modelInfo.reviewModel ? (
-                            <span className="truncate font-mono text-xs text-ink-dim" title={`Ghim review.model trong projects.yaml: ${modelInfo.reviewModel}`}>
-                              review: {modelInfo.reviewModel}
+                          {project.runner?.skill ? (
+                            <span className="truncate font-mono text-xs text-ink-dim" title={`Ghim runner.skill trong projects.yaml: ${project.runner.skill}`}>
+                              skill: {project.runner.skill}
                             </span>
                           ) : null}
                         </button>
@@ -476,14 +505,14 @@ export function ProjectsPage({ snapshot, onAdd, onChanged }: ProjectsPageProps) 
                       <button
                         type="button"
                         onClick={() => setConfiguring(project)}
-                        aria-label={`Cấu hình model cho ${project.name}`}
-                        title="Bấm để cấu hình model"
+                        aria-label={`Cấu hình runner cho ${project.name}`}
+                        title="Bấm để cấu hình runner (model, effort, skill)"
                         className="mt-1 block w-full cursor-pointer break-all rounded text-left font-mono text-xs text-ink-faint transition-colors hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
                       >
                         {project.runner?.model
                           ? <span className="text-attention">ghim runner: {project.runner.model}</span>
                           : `mặc định${modelInfo.workerModel ? ` · ${modelInfo.workerModel}` : ''}`}
-                        {modelInfo.reviewModel ? ` · review: ${modelInfo.reviewModel}` : ''}
+                        {project.runner?.skill ? ` · skill: ${project.runner.skill}` : ''}
                       </button>
                     </div>
                     <div className="flex items-center gap-0.5">

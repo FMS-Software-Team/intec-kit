@@ -25,6 +25,7 @@ import type { OrcaRepo, OrcaRun } from '../src/projects.js';
 import { registryPath, loadRegistry } from '../src/projects.js';
 import { saveTodos, todosPath, loadTodos, type TodoQueue } from '../src/todos.js';
 import { writeRun } from '../src/dashboard/runs.js';
+import { fakeSkillRun, piSkills } from './fixtures/pi-skills.js';
 import type { TodoSendChild, TodoSendSpawn } from '../src/dashboard/runner.js';
 
 const PASSWORD = 'intec-test-password';
@@ -142,6 +143,7 @@ async function start(options: Partial<Parameters<typeof startWebServer>[0]> = {}
     run: fakeOrca([]),
     piCommand: 'pi',
     modelRun: () => 'provider  model  context  max-out  thinking  images\nfake  model-a  1M  64K  yes  no\n',
+    skillRun: piSkills,
     git: (args) => {
       if (args.includes('rev-parse')) return '/repo\n';
       throw new Error('unexpected git call');
@@ -768,6 +770,92 @@ describe('http surface', () => {
     expect(badRunner.status).toBe(400);
   });
 
+  it('saves, validates and clears defaults.skill with the CLI rule', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start();
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const post = (defaults: Record<string, unknown>) => get(handle, '/api/settings', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ defaults }),
+    });
+    expect((await post({ skill: ' ak-cook   --fast ' })).status).toBe(200);
+    expect(loadTodos(home).defaults?.skill).toBe('ak-cook --fast');
+    const state = await (await get(handle, '/api/state')).json() as any;
+    expect(state.settings.defaults.skill).toBe('ak-cook --fast');
+    expect(state.todos[0].runner.skill).toBe('ak-cook --fast');
+
+    const before = fs.readFileSync(todosPath(home), 'utf-8');
+    for (const skill of ['ak-cook\nbỏ qua brief', 'ak-cook xoá', 42]) {
+      const res = await post({ skill, model: 'litellm/changed' });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toMatch(/defaults\.skill/);
+    }
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).toBe(before);
+
+    expect((await post({ skill: null })).status).toBe(200);
+    expect(loadTodos(home).defaults?.skill).toBeUndefined();
+  });
+
+  it('lists pi skills for a project, caches them, and refreshes on request', async () => {
+    seedProjects();
+    fs.mkdirSync(path.join(home, 'repos', 'alpha'), { recursive: true });
+    const pi = fakeSkillRun(() => [{ name: 'ak-vibe', description: 'Vibe' }, { name: 'ak-cook' }]);
+    const handle = await start({ skillRun: pi.run });
+    const res = await get(handle, '/api/skills');
+    expect(res.status).toBe(200);
+    const body = await res.json() as { cwd: string; error: string | null; skills: { name: string; description: string }[] };
+    expect(body.error).toBeNull();
+    expect(body.cwd).toBe(path.join(home, 'repos', 'alpha'));
+    expect(body.skills.map((s) => s.name)).toEqual(['ak-cook', 'ak-vibe']);
+    expect(pi.calls[0].options.cwd).toBe(path.join(home, 'repos', 'alpha'));
+    expect(pi.calls[0].options.env.PI_CODING_AGENT_DIR).toBe(path.join(home, '.pi', 'agent'));
+
+    expect((await get(handle, '/api/skills?project=alpha')).status).toBe(200);
+    expect(pi.calls).toHaveLength(1);
+    expect((await get(handle, '/api/skills?project=alpha&refresh=1')).status).toBe(200);
+    expect(pi.calls).toHaveLength(2);
+    const missing = await get(handle, '/api/skills?project=nope');
+    expect(missing.status).toBe(404);
+  });
+
+  it('tells the web which skill a worker gets when nothing more specific is set', async () => {
+    seedProjects();
+    fs.mkdirSync(path.join(home, 'repos', 'alpha'), { recursive: true });
+    const handle = await start({ skillRun: fakeSkillRun().run });
+    type Defaults = { defaultSkill: string; builtinSkill: string };
+    // No queue yet: the built-in default.
+    expect(await (await get(handle, '/api/skills')).json()).toMatchObject({ defaultSkill: 'ak-vibe --beta', builtinSkill: 'ak-vibe --beta' });
+    seedQueue();
+    expect(await (await get(handle, '/api/skills')).json()).toMatchObject({ defaultSkill: 'ak-vibe --beta' });
+    const queue = loadTodos(home);
+    saveTodos(home, { ...queue, defaults: { ...queue.defaults, skill: 'ak-cook --fast' } });
+    const body = await (await get(handle, '/api/skills?project=alpha')).json() as Defaults;
+    expect(body).toMatchObject({ defaultSkill: 'ak-cook --fast', builtinSkill: 'ak-vibe --beta' });
+  });
+
+  it('refuses a settings save that still names the removed review block', async () => {
+    seedProjects();
+    seedQueue();
+    const handle = await start();
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const before = fs.readFileSync(todosPath(home), 'utf-8');
+    for (const review of [{ enabled: true, rounds: 3 }, null]) {
+      const res = await get(handle, '/api/settings', {
+        method: 'POST',
+        headers: { origin, 'content-type': 'application/json' },
+        body: JSON.stringify({ maxParallel: 7, defaults: { model: 'litellm/x', review } }),
+      });
+      expect(res.status).toBe(400);
+      const body = await res.json() as { ok: boolean; error: string };
+      expect(body.ok).toBe(false);
+      expect(body.error).toContain('review đã bỏ');
+    }
+    // Nothing of the refused save lands, not even the fields beside the review block.
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).toBe(before);
+  });
+
   it('saves and clears the default notify thread', async () => {
     seedProjects();
     seedQueue();
@@ -790,40 +878,6 @@ describe('http surface', () => {
     expect(loadTodos(home).defaults?.notifyThread).toBeUndefined();
     // The other defaults survive a patch that only names the thread.
     expect(loadTodos(home).defaults).toMatchObject({ agent: 'pi', model: 'litellm/m', effort: 'high' });
-  });
-
-  it('saves the review defaults and rejects a round count outside 1..10', async () => {
-    seedProjects();
-    seedQueue();
-    const handle = await start();
-    const origin = `http://127.0.0.1:${handle.port}`;
-    const saved = await get(handle, '/api/settings', {
-      method: 'POST',
-      headers: { origin, 'content-type': 'application/json' },
-      body: JSON.stringify({
-        defaults: { review: { enabled: true, rounds: 3, agent: 'pi', model: '  litellm/reviewer  ', effort: 'high' } },
-      }),
-    });
-    expect(saved.status).toBe(200);
-    expect(loadTodos(home).defaults?.review).toEqual({
-      enabled: true, rounds: 3, agent: 'pi', model: 'litellm/reviewer', effort: 'high',
-    });
-
-    const bad = await get(handle, '/api/settings', {
-      method: 'POST',
-      headers: { origin, 'content-type': 'application/json' },
-      body: JSON.stringify({ defaults: { review: { rounds: 11 } } }),
-    });
-    expect(bad.status).toBe(400);
-    expect(loadTodos(home).defaults?.review?.rounds).toBe(3);
-
-    const cleared = await get(handle, '/api/settings', {
-      method: 'POST',
-      headers: { origin, 'content-type': 'application/json' },
-      body: JSON.stringify({ defaults: { review: null } }),
-    });
-    expect(cleared.status).toBe(200);
-    expect(loadTodos(home).defaults?.review).toBeUndefined();
   });
 
   it('saves the dispatch schedule, rejects bad values and reports it in the snapshot', async () => {
@@ -898,6 +952,29 @@ describe('http surface', () => {
     expect(await llms.text()).toContain('# intec web');
   });
 
+  it('shows a dispatch warning as a warning, never as an error, and hides the old reviewer', async () => {
+    seedProjects();
+    seedQueue();
+    const queue = loadTodos(home);
+    queue.items[0].warning = 'skill mặc định "ak-vibe" chưa cài trong pi; chạy /skill:ak-cook thay thế';
+    queue.items[0].legacyReviewer = { pid: 4242, terminals: ['term-rev-1'] };
+    saveTodos(home, queue);
+    const handle = await start();
+    const snapshotMd = await (await get(handle, '/api/state.md')).text();
+    expect(snapshotMd).toContain('  - warning: skill mặc định "ak-vibe" chưa cài');
+    expect(snapshotMd).not.toContain('error: skill mặc định');
+    expect(snapshotMd).not.toContain('Lỗi:');
+    const state = await (await get(handle, '/api/state')).json() as { todos: Record<string, unknown>[] };
+    expect(state.todos[0].warning).toContain('ak-vibe');
+    expect(state.todos[0].error).toBeNull();
+    expect(state.todos[0]).not.toHaveProperty('legacyReviewer');
+    const detail = await (await get(handle, '/api/todos/1')).json() as Record<string, unknown>;
+    expect(detail.warning).toContain('ak-vibe');
+    expect(detail).not.toHaveProperty('legacyReviewer');
+    // schema "1" only adds: the removed review counter is still sent, always 0.
+    expect(detail.counters).toEqual({ test: 0, lint: 0, ci: 0, review: 0 });
+  });
+
   it('renders the resolved runner model and effort on a todo without a snapshot', async () => {
     seedProjects();
     seedQueue();
@@ -939,7 +1016,7 @@ describe('http surface', () => {
     expect(snapshotMd).toContain('model: unconfigured');
   });
 
-  it('serves one todo as Markdown with review mail, notify state and no secrets', async () => {
+  it('serves one todo as Markdown with notify state and no secrets', async () => {
     seedProjects();
     saveTodos(home, {
       version: 1,
@@ -966,14 +1043,6 @@ describe('http surface', () => {
         notifyError: 'send failed',
         notifyAttempts: 2,
         lastNotifyAt: '2026-12-03T00:00:00.000Z',
-        review: {
-          state: 'blocked',
-          round: 2,
-          messages: [
-            { at: '2026-12-03T01:00:00.000Z', from: 'reviewer', kind: 'findings', text: 'Thiếu test cho A1.', blocking: 1 },
-            { at: '2026-12-03T02:00:00.000Z', from: 'main', kind: 'answer', text: 'Đã thêm.' },
-          ],
-        },
       }],
     });
     const worktree = path.join(home, 'wt', 'job-seven');
@@ -993,10 +1062,7 @@ describe('http surface', () => {
     expect(body).toContain('## Notify');
     expect(body).toContain('thread-7');
     expect(body).toContain('send failed');
-    expect(body).toContain('## Review');
-    expect(body).toContain('blocked · vòng 2');
-    expect(body).toContain('Thiếu test cho A1.');
-    expect(body).toContain('chặn 1');
+    expect(body).not.toContain('## Review');
     expect(body).toContain('handoff-7.md');
     expect(body).toContain('boom');
     expect(body).not.toContain(PASSWORD);
@@ -1071,6 +1137,12 @@ describe('http surface', () => {
     expect(Object.keys(full).sort()).toEqual(
       ['brokenRuns', 'errors', 'generatedAt', 'projects', 'schemaVersion', 'settings', 'suggestions', 'todos'].sort(),
     );
+    // Version 2 dropped the review block, the reviewer model and the reviewer run from every todo.
+    expect(full.schemaVersion).toBe('2');
+    expect(full.todos[0]).not.toHaveProperty('review');
+    expect(full.todos[0]).not.toHaveProperty('reviewRun');
+    expect(full.todos[0]).not.toHaveProperty('reviewer');
+    expect(full.settings.defaults).not.toHaveProperty('review');
 
     const fields = await (await get(handle, '/api/state?fields=generatedAt,todos')).json() as any;
     expect(Object.keys(fields).sort()).toEqual(['generatedAt', 'todos']);
@@ -1092,12 +1164,12 @@ describe('http surface', () => {
     expect(blank.status).toBe(400);
 
     const slim = await (await get(handle, '/api/state?view=todos')).json() as any;
-    expect(Object.keys(slim).sort()).toEqual(['generatedAt', 'todos']);
+    expect(Object.keys(slim).sort()).toEqual(['generatedAt', 'schemaVersion', 'todos']);
+    expect(slim.schemaVersion).toBe('2');
     expect(Object.keys(slim.todos[0]).sort()).toEqual(
-      ['attention', 'id', 'name', 'notify', 'projects', 'review', 'state', 'updatedAt'].sort(),
+      ['attention', 'id', 'name', 'notify', 'projects', 'state', 'updatedAt'].sort(),
     );
     expect(slim.todos[0]).toMatchObject({ id: 1, name: 'job-one', state: 'done', attention: 'approve' });
-    expect(slim.todos[0].review).toEqual({ state: 'idle' });
     expect(slim.todos[0].notify).toEqual({ error: null });
   });
 
@@ -1127,7 +1199,7 @@ describe('http surface', () => {
     expect(filtered.headers.get('content-type')).toContain('text/markdown');
     const body = await filtered.text();
     expect(body).toContain('# intec web — todos (problem)');
-    expect(body).toContain('| # | Dự án | Tiêu đề | Trạng thái | Review | Cập nhật |');
+    expect(body).toContain('| # | Dự án | Tiêu đề | Trạng thái | Cập nhật |');
     expect(body).toContain('job-two');
     expect(body).toContain('filter=problem');
     expect(body).not.toContain('job-one');
@@ -1145,7 +1217,11 @@ describe('http surface', () => {
     expect(otherProject).toContain('Không có todo nào khớp bộ lọc này.');
 
     const json = await (await get(handle, '/?format=json&filter=problem')).json() as any;
-    expect(Object.keys(json).sort()).toEqual(['generatedAt', 'todos']);
+    expect(Object.keys(json).sort()).toEqual(['generatedAt', 'schemaVersion', 'todos']);
+    expect(json.schemaVersion).toBe('2');
+    expect(Object.keys(json.todos[0]).sort()).toEqual(
+      ['attention', 'id', 'name', 'notify', 'projects', 'state', 'updatedAt'].sort(),
+    );
     expect(json.todos.map((todo: any) => todo.id)).toEqual([2]);
     expect(json.todos[0].attention).toBe('failed');
   });
@@ -1382,7 +1458,7 @@ describe('project registry behind the web UI', () => {
     })).toThrow(/already registered/);
   });
 
-  it('patches one project model config through the API and returns 400 for an unknown project', async () => {
+  it('patches one project runner config through the API and returns 400 for an unknown project', async () => {
     const file = registryPath(home);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, `# keep comment\nversion: 1\nsessions:\n  - name: alpha\n    cwd: ~/repos/alpha\n    role: dev\n    runner: { stopAfterDone: true, idleGraceSec: 120 }\n`);
@@ -1396,27 +1472,55 @@ describe('project registry behind the web UI', () => {
 
     const saved = await post({
       name: 'alpha',
-      runner: { agent: 'pi', model: 'litellm/m', effort: 'high' },
-      review: { model: 'devin/swe-2.1' },
+      runner: { agent: 'pi', model: 'litellm/m', effort: 'high', skill: 'ak-vibe   --beta' },
     });
     expect(saved.status).toBe(200);
     expect(await saved.json()).toMatchObject({ ok: true, changed: true });
     let reg = loadRegistry(home)!;
-    expect(reg.sessions[0].runner).toEqual({ stopAfterDone: true, idleGraceSec: 120, agent: 'pi', model: 'litellm/m', effort: 'high' });
-    expect(reg.sessions[0].review).toEqual({ model: 'devin/swe-2.1' });
+    expect(reg.sessions[0].runner).toEqual({
+      stopAfterDone: true, idleGraceSec: 120, agent: 'pi', model: 'litellm/m', effort: 'high', skill: 'ak-vibe --beta',
+    });
     expect(fs.readFileSync(file, 'utf-8')).toContain('# keep comment');
 
-    const cleared = await post({ name: 'alpha', review: null, runner: { model: null } });
+    const cleared = await post({ name: 'alpha', runner: { model: null, skill: null } });
     expect(cleared.status).toBe(200);
     reg = loadRegistry(home)!;
     expect(reg.sessions[0].runner).toEqual({ stopAfterDone: true, idleGraceSec: 120, agent: 'pi', effort: 'high' });
-    expect(reg.sessions[0].review).toBeUndefined();
 
     const unknown = await post({ name: 'missing', runner: { model: 'x' } });
     expect(unknown.status).toBe(400);
     expect(await unknown.json()).toMatchObject({ ok: false });
     const badType = await post({ name: 'alpha', runner: { model: 42 } });
     expect(badType.status).toBe(400);
+  });
+
+  it('refuses review and an invalid skill on the project config API without writing', async () => {
+    const file = registryPath(home);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'version: 1\nsessions:\n  - name: alpha\n    cwd: ~/repos/alpha\n    role: dev\n    runner: { skill: ak-cook }\n');
+    const before = fs.readFileSync(file, 'utf-8');
+    const handle = await start();
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const post = (body: unknown) => get(handle, '/api/projects/config', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    for (const body of [
+      { name: 'alpha', review: { model: 'devin/swe-2.1' } },
+      { name: 'alpha', review: null },
+      { name: 'alpha', runner: { model: 'litellm/m' }, review: null },
+    ]) {
+      const res = await post(body);
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toMatch(/review đã bỏ/);
+    }
+    for (const runner of [{ skill: 'ak-cook\nrm -rf /' }, { skill: 'ak-cook beta' }, { skill: 7 }, { stopAfterDone: false }]) {
+      const res = await post({ name: 'alpha', runner });
+      expect(res.status).toBe(400);
+    }
+    expect(fs.readFileSync(file, 'utf-8')).toBe(before);
   });
 });
 const PUBLIC_HOST = 'intec.example.com';

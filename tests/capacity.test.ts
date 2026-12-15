@@ -71,8 +71,11 @@ describe('capacity stats file', () => {
     const stat = fs.statSync(capacityStatsPath(home));
     expect(stat.mode & 0o777).toBe(0o600);
 
-    appendCapacitySample(home, sample(700, 'sampled', { ...workerKey, kind: 'reviewer' }));
-    expect(readCapacitySamples(home).filter((entry) => entry.key.kind === 'reviewer')).toHaveLength(1);
+    // A reviewer line an older intec wrote is skipped; the worker history is untouched.
+    appendCapacitySample(home, sample(700, 'sampled', { ...workerKey, kind: 'reviewer' } as unknown as typeof workerKey));
+    const after = readCapacitySamples(home);
+    expect(after.filter((entry) => (entry.key.kind as string) === 'reviewer')).toHaveLength(0);
+    expect(after).toHaveLength(CAPACITY_STATS_MAX_PER_KEY);
   });
 
   it('skips a torn or unknown line instead of failing the whole history', () => {

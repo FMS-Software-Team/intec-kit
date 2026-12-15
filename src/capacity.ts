@@ -6,7 +6,7 @@ import {
 } from './memory.js';
 import { defaultProcDeps, pidsForTerminal, rssMbOfPids } from './proc-tree.js';
 import {
-  resolveReviewer, resolveRunner, type TodoItem, type TodoQueue,
+  legacyReviewerOf, resolveRunner, type TodoItem, type TodoQueue,
 } from './todos.js';
 
 /**
@@ -71,13 +71,9 @@ export function listTerminalsVia(cmd: string, run: OrcaRun = execOrca, worktreeP
   return Array.isArray(rows) ? rows as TerminalRowLike[] : [];
 }
 
-function reviewerHandlesOf(item: TodoItem): string[] {
-  const review = item.review;
-  if (!review) return [];
-  return [...new Set([
-    ...(review.reviewerTerminals ?? []),
-    ...(review.reviewerTerminal ? [review.reviewerTerminal] : []),
-  ].filter((handle): handle is string => typeof handle === 'string' && handle.length > 0))];
+/** Terminals an older intec opened for its reviewer in the same worktree; never the worker's. */
+function legacyReviewerHandlesOf(item: TodoItem): string[] {
+  return legacyReviewerOf(item)?.terminals ?? [];
 }
 
 function isLiveItem(item: TodoItem): boolean {
@@ -138,14 +134,12 @@ export class CapacityMonitor {
     }
   }
 
-  private estimateFor(queue: TodoQueue, item: TodoItem, registry: ProjectRegistry | null, key: 'worker' | 'reviewer'): MemoryEstimate {
+  private estimateFor(queue: TodoQueue, item: TodoItem, registry: ProjectRegistry | null): MemoryEstimate {
     const project = item.projects[0] ?? null;
-    const resolved = key === 'reviewer'
-      ? resolveReviewer(registry, item, queue)
-      : resolveRunner(registry, item, queue);
+    const resolved = resolveRunner(registry, item, queue);
     const samples = readCapacitySamples(this.deps.home);
     return estimateAgentMemoryMb(samples, {
-      kind: key, agent: resolved.agent, model: resolved.model, project,
+      kind: 'worker', agent: resolved.agent, model: resolved.model, project,
     });
   }
 
@@ -178,43 +172,37 @@ export class CapacityMonitor {
     };
     const live = new Set<number>();
     for (const item of queue.items) {
-      const reviewerHandles = reviewerHandlesOf(item);
+      const reviewerHandles = legacyReviewerHandlesOf(item);
       const workerLive = isLiveItem(item);
-      const reviewLive = item.review?.state === 'running' || item.review?.state === 'queued';
       const stopped = Boolean(item.session) && !workerLive && (item.state === 'done' || item.state === 'failed');
-      if (!workerLive && !reviewLive && !stopped) continue;
+      if (!workerLive && !stopped) continue;
       const worktree = item.worktreePath ?? '';
       const rows = worktree ? rowsOf(worktree) : [];
       const liveHandles = rows
         .filter((row) => typeof row.handle === 'string' && row.connected !== false && row.writable !== false)
         .map((row) => row.handle as string);
       const workerHandles = liveHandles.filter((handle) => !reviewerHandles.includes(handle));
-      const reviewerLive = reviewerHandles.filter((handle) => liveHandles.includes(handle));
-      const pids = [
-        ...(workerLive ? workerHandles.flatMap((handle) => this.pidsOf(handle)) : []),
-        ...(reviewLive ? reviewerLive.flatMap((handle) => this.pidsOf(handle)) : []),
-      ];
+      const pids = workerLive ? workerHandles.flatMap((handle) => this.pidsOf(handle)) : [];
       const rssMb = pids.length ? this.rssMb(pids) : 0;
-      const kind: 'worker' | 'reviewer' = workerLive || !reviewLive ? 'worker' : 'reviewer';
-      const estimate = this.estimateFor(queue, item, registry, kind);
+      const estimate = this.estimateFor(queue, item, registry);
       agents.push({
         todoId: item.id,
-        agent: kind === 'reviewer' ? resolveReviewer(registry, item, queue).agent : item.agent,
-        model: kind === 'reviewer' ? resolveReviewer(registry, item, queue).model : item.model,
+        agent: item.agent,
+        model: item.model,
         rssMb,
         estimateMb: estimate.mb,
         source: estimate.source,
-        state: stopped && !workerLive && !reviewLive ? 'stopped' : 'running',
+        state: workerLive ? 'running' : 'stopped',
       });
-      if (workerLive || reviewLive) {
+      if (workerLive) {
         live.add(item.id);
         const current = this.peaks.get(item.id);
         const peakMb = Math.max(current?.peakMb ?? 0, rssMb);
         this.peaks.set(item.id, {
           key: {
-            kind,
-            agent: kind === 'reviewer' ? resolveReviewer(registry, item, queue).agent : item.agent,
-            model: kind === 'reviewer' ? resolveReviewer(registry, item, queue).model : item.model,
+            kind: 'worker',
+            agent: item.agent,
+            model: item.model,
             project: item.projects[0] ?? null,
           },
           peakMb,
@@ -241,7 +229,7 @@ export class CapacityMonitor {
       this.peaks.delete(todoId);
       if (peak.peakMb <= 0) continue;
       const item = queue.items.find((entry) => entry.id === todoId);
-      const before = this.estimateFor(queue, item ?? starterItem(todoId), registry, peak.key.kind);
+      const before = this.estimateFor(queue, item ?? starterItem(todoId), registry);
       if (isEstimateMiss(peak.peakMb, before.mb)) {
         this.deps.log?.(`todo #${todoId}: estimate-miss ${peak.key.kind} ${peak.key.agent}`
           + ` — peak ${peak.peakMb}MB > ước tính ${before.mb}MB +30%, dùng số thật lần tới`);

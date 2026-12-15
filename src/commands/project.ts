@@ -3,59 +3,60 @@ import fs from 'node:fs';
 import { csvFlag } from '../args.js';
 import { renderTable } from '../table.js';
 import {
-  listOrcaRepos, loadRegistry, registryPath, resolveProjects, saveRegistry, setProjectModelConfig, validateName,
+  listOrcaRepos, loadRegistry, registryPath, resolveProjects, REVIEW_REMOVED_MESSAGE, saveRegistry, setProjectModelConfig,
+  validateName,
   type ProjectAgentModelPatch, type ProjectModelField, type ProjectModelPatch, type ProjectRegistry,
 } from '../projects.js';
 import { expandHome } from '../paths.js';
 
-const PROJECT_USAGE = 'usage: intec project list|add <name> --cwd <path> [--role dev]|set <name> [--agent <id>] [--model <id>] [--effort <level>] [--review-agent <id>] [--review-model <id>] [--review-effort <level>] [--unset <field,...>] [--dry-run]|remove <name>|resolve <name[,name]> [--json]';
+const PROJECT_USAGE = 'usage: intec project list|add <name> --cwd <path> [--role dev]|set <name> [--agent <id>] [--model <id>] [--effort <level>] [--skill "<name> [--arg]"] [--unset <field,...>] [--dry-run]|remove <name>|resolve <name[,name]> [--json]';
 
-const MODEL_FIELDS: readonly ProjectModelField[] = ['agent', 'model', 'effort'];
+/** `project set` flag → `runner:` field it writes. */
+const RUNNER_FLAGS: readonly [flag: string, field: ProjectModelField][] = [
+  ['agent', 'agent'], ['model', 'model'], ['effort', 'effort'], ['skill', 'skill'],
+];
 
-/** Parses `--agent/--model/...` and `--unset model,review.effort` into one model patch. */
+/** Flags of the per-project reviewer intec no longer runs; refused so a script never believes they apply. */
+const REMOVED_REVIEW_FLAGS: readonly string[] = ['review-agent', 'review-model', 'review-effort'];
+
+/** Parses `--agent/--model/--effort/--skill` and `--unset model,skill` into one `runner:` patch. */
 function modelPatchFromFlags(flags: Record<string, string | boolean>): ProjectModelPatch {
-  const patch: ProjectModelPatch = {};
-  const touched = new Set<string>();
-  const set = (block: 'runner' | 'review', field: ProjectModelField, flagName: string): void => {
-    if (!(flagName in flags)) return;
+  const removed = REMOVED_REVIEW_FLAGS.filter((key) => flags[key] !== undefined);
+  if (removed.length > 0) {
+    throw new Error(`intec project set không còn nhận ${removed.map((key) => `--${key}`).join(', ')}: ${REVIEW_REMOVED_MESSAGE}`);
+  }
+  const runner: ProjectAgentModelPatch = {};
+  const touched = new Set<ProjectModelField>();
+  for (const [flagName, field] of RUNNER_FLAGS) {
+    if (!(flagName in flags)) continue;
     const value = flags[flagName];
     if (typeof value !== 'string') throw new Error(`--${flagName} requires a value`);
-    const id = `${block}.${field}`;
-    if (touched.has(`unset:${id}`)) throw new Error(`cannot both set and unset ${id}`);
-    const blockPatch: ProjectAgentModelPatch = patch[block] ?? {};
-    blockPatch[field] = value;
-    patch[block] = blockPatch;
-    touched.add(`set:${id}`);
-  };
-  set('runner', 'agent', 'agent');
-  set('runner', 'model', 'model');
-  set('runner', 'effort', 'effort');
-  set('review', 'agent', 'review-agent');
-  set('review', 'model', 'review-model');
-  set('review', 'effort', 'review-effort');
+    runner[field] = value;
+    touched.add(field);
+  }
   for (const raw of csvFlag(flags.unset) ?? []) {
-    let block: 'runner' | 'review' = 'runner';
-    let field = raw;
-    if (raw.startsWith('runner.')) {
-      field = raw.slice('runner.'.length);
-    } else if (raw.startsWith('review.')) {
-      block = 'review';
-      field = raw.slice('review.'.length);
+    if (raw.startsWith('review.')) throw new Error(`--unset ${raw}: ${REVIEW_REMOVED_MESSAGE}`);
+    const field = (raw.startsWith('runner.') ? raw.slice('runner.'.length) : raw) as ProjectModelField;
+    if (!RUNNER_FLAGS.some(([, known]) => known === field)) {
+      throw new Error(`--unset: unknown field "${raw}" (expected agent, model, effort or skill)`);
     }
-    if (!MODEL_FIELDS.includes(field as ProjectModelField)) {
-      throw new Error(`--unset: unknown field "${raw}" (expected agent, model, effort, review.agent, review.model or review.effort)`);
-    }
-    const id = `${block}.${field}`;
-    if (touched.has(`set:${id}`)) throw new Error(`cannot both set and unset ${id}`);
-    const blockPatch: ProjectAgentModelPatch = patch[block] ?? {};
-    blockPatch[field as ProjectModelField] = null;
-    patch[block] = blockPatch;
-    touched.add(`unset:${id}`);
+    if (touched.has(field)) throw new Error(`cannot both set and unset runner.${field}`);
+    runner[field] = null;
+    touched.add(field);
+  }
+  const known = new Set(['home', 'help', 'dry-run', 'unset', ...RUNNER_FLAGS.map(([flag]) => flag)]);
+  const unknown = Object.keys(flags).filter((key) => !known.has(key));
+  if (unknown.length > 0) {
+    // Usually an unquoted skill: `--skill ak-vibe --beta` leaves `--beta` as a flag of its own.
+    const hint = typeof flags.skill === 'string'
+      ? `; nếu đó là đối số của skill, đặt cả skill trong ngoặc kép: --skill "${[flags.skill, ...unknown.map((key) => `--${key}`)].join(' ')}"`
+      : '';
+    throw new Error(`intec project set không nhận ${unknown.map((key) => `--${key}`).join(', ')}${hint}`);
   }
   if (touched.size === 0) {
-    throw new Error('intec project set requires at least one of --agent, --model, --effort, --review-agent, --review-model, --review-effort or --unset');
+    throw new Error('intec project set requires at least one of --agent, --model, --effort, --skill or --unset');
   }
-  return patch;
+  return { runner };
 }
 
 /** Registry commands are per-machine and work from any directory, not only the kit repo. */
@@ -75,11 +76,11 @@ export function project(home: string, flags: Record<string, string | boolean>, p
         return;
       }
       const rows = reg.sessions.map((e) => [
-        e.name, e.cwd, e.role, e.runner?.model ?? '-', e.review?.model ?? '-',
+        e.name, e.cwd, e.role, e.runner?.model ?? '-', e.runner?.skill ?? '-',
         fs.existsSync(expandHome(e.cwd, home)) ? 'ok' : 'MISSING',
       ]);
       console.log(file);
-      console.log(renderTable(['name', 'cwd', 'role', 'runner model', 'review model', 'cwd state'], rows));
+      console.log(renderTable(['name', 'cwd', 'role', 'runner model', 'runner skill', 'cwd state'], rows));
       return;
     }
     case 'add': {

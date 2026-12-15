@@ -10,7 +10,7 @@
 
 - **Direct host builds from `git archive <head-sha>`:** Previews are built locally via `docker buildx` inside a dedicated, resource-capped `docker-container` builder (`intec-preview-builder`) from a clean commit archive rather than pushing drafts to a remote build server.
 - **Single local HTTPS reverse proxy (Caddy):** One `intec-preview-proxy` container serves all active previews over TLS (`tls internal`) on `proxyPort` (default `9543`) with shared basic auth (`0600` credentials) and `x-intec-image-digest` response headers.
-- **No webhooks, no `pr-draft`, no `gh pr ready`:** Removed external webhook listeners, remote deployment UUID polling, and external connection settings UI. A PR is opened in **Ready** state once (after AI verification and 2-session worktree review both pass, rebase succeeds, and `pr-in-use` passes).
+- **No webhooks, no `pr-draft` phase:** Removed external webhook listeners, remote deployment UUID polling, and external connection settings UI. The PR reaches **Ready** once the AI tester passes, rebase succeeds, and `pr-in-use` passes. There is no separate intec review step: the worker skill (default `ak-vibe`) reviews its own work and may already have opened a draft PR on the branch, which intec reuses and turns ready instead of opening a second one.
 - **4-tier capacity & 13-state lifecycle:** Unified resource limits (`intec-preview.slice` 10 GB RAM ceiling → `cpu_budget` → `build` → `run`), host pre-build lint gate, explicit `` ```yaml verify `` brief contracts, and append-only `preview-journal.jsonl`.
 
 ---
@@ -154,7 +154,7 @@ Worker-authored code (application code, `Dockerfile`, scripts) is treated as **u
 | `building` | Old container `rm -f` before new run | Building new tag; previous kept | Writing | Old until swap or none | Previous kept | `slots.previewBuild` + `cpu_budget` |
 | `starting` | Newly created (health + seed + smoke) | Current + previous | Complete | Single route swapped/created | Seed runs after up, before smoke | `previewBuild` released |
 | `testing` | Running | Current + previous | Kept | Active | In use | `testBackend` (tester slot) |
-| `reviewing` | Running (kept after PASS) | Current + previous | Kept | Active | Kept | Review slot (if enabled) |
+| `reviewing` | Running (kept after PASS) | Current + previous | Kept | Active | Kept | None (rebase, push, PR) |
 | `pr_open` | Running | Current + previous | Kept | Active | Kept | None (waiting CI) |
 | `ready` | Kept until PR merge or close | Current + previous | Kept | Active | Kept | None |
 | `blocked` | Kept `previewKeepHours` (4h), then reaped (`pr-closed` reaps immediately) | Kept until TTL 4h, then cleaned | Kept until cleanup | Kept until cleanup | Kept until cleanup | None (all slots released) |
@@ -206,9 +206,11 @@ On the first `intec todo run` pass after a restart, `reconcilePreviewContainers`
 4. **Start, Seed & Smoke (`starting`):** `docker rm -f` previous-round container before `docker run`; attach single Caddy route `<tenant>.t<todo>.<previewBaseDomain>`; verify backend DNS/connectivity, `/healthz` (if `apiOnly`), seed (`ik<todo>r<round>-`), and smoke probe.
    - Exit `!== 0` within first 60s (non-OOM/non-daemon) → `starting → fixing` (consumes 1 test round; at round 3 → `blocked · test-fail`). OOM (`137`) or daemon error → `blocked · infrastructure` (0 rounds).
 5. **AI Tester (`testing`):** Acquire `testBackend` slot (wait excluded from `previewTimeoutMin`), run `api` & `ui` checks, enforce `x-intec-image-digest` and evidence rules, write `plans/reports/verdict.md`. `FAIL` < max rounds → `fixing`; `FAIL` at max rounds → `blocked · test-fail`; `inconclusive` → 0 rounds consumed.
-6. **Review, Rebase, Push/PR & CI (`reviewing → pr_open → ready`):** Run 2-session review on worktree diff (cap 4 review rounds). On `agreed`, rebase onto `base`: no diff change skips smoke; diff change re-runs smoke; conflict → `blocked · rebase`. Check `pr-in-use`, push, create/reuse single Ready PR (`gh pr create` called at most once). Poll CI (cap 4 CI rounds) and PR merge/close (`pollOpenPrStates`, default 5m; 3 consecutive `gh` errors warn without deleting preview).
+6. **Rebase, Push/PR & CI (`reviewing → pr_open → ready`):** Right after the tester passes, rebase onto `base`: no diff change skips smoke; diff change re-runs smoke; conflict → `blocked · rebase`. Check `pr-in-use`, then push with `--force-with-lease` pinned to the remote head fetched in this pass, so commits on the remote that the worktree lacks are never overwritten (→ `blocked · push`). Reuse the branch's open PR only when it lives in the same repo (fork → `blocked · pr-foreign`) and targets `base` (→ `blocked · pr-base-mismatch`); a draft PR is turned ready with `gh pr ready`; with no PR, create one Ready PR (`gh pr create` called at most once). The owning code is `rebaseAndPush` in [src/preview.ts](../src/preview.ts) and `ensureReadyPr` in [src/preview-runner.ts](../src/preview-runner.ts). Poll CI (cap 4 CI rounds) and PR merge/close (`pollOpenPrStates`, default 5m; 3 consecutive `gh` errors warn without deleting preview).
 
-### Canonical 15 `blocked_reason` Codes
+### Canonical `blocked_reason` Codes
+
+The list is owned by `BLOCKED_REASONS` in [src/preview-lifecycle.ts](../src/preview-lifecycle.ts).
 
 | # | `blocked_reason` | Trigger | Resources retained | How to recover (`retry`/`unblock`) | Counter consumed? |
 | --- | --- | --- | --- | --- | --- |
@@ -220,9 +222,11 @@ On the first `intec todo run` pass after a restart, `reconcilePreviewContainers`
 | 6 | `rebase` | `git rebase` conflict against base branch | Preview + log kept 4h | Resolve conflicts manually then `retry` | None (`0`) |
 | 7 | `ci` | PR CI fails for code reasons 4 times (infra CI failures cost `0`) | Preview + log kept 4h | Fix CI issue then `retry` | CI counter only (cap `4`) |
 | 8 | `test-fail` | AI tester `FAIL` (or downgraded missing-evidence `PASS`, or `<60s` crash) on round `3/3` | Preview + log + `verdict.md` + `evidence/` kept 4h | Inspect `verdict.md`, fix brief/code then `retry` | Test counter only (cap `3`) |
-| 9 | `review` | 2-session worktree review hits 4-round cap without agreement | Preview + log kept 4h | Address findings then `retry` | Review counter only (cap `4`) |
+| 9 | `review` | Legacy only: the removed two-session review had blocked this todo before the upgrade; nothing sets it any more | Preview + log kept 4h | Address the old findings, then `unblock` | None (`0`) |
 | 10 | `pr-closed` | Open PR closed externally without merging | **Container & route reaped immediately** | Reopen PR or open new todo/branch | None (`0`) |
 | 11 | `pr-in-use` | Branch or PR already owned by another todo at push time | Preview + log kept 4h; no push overwrite | Close/release other todo or rename branch then `retry` | None (`0`) |
+| 11a | `pr-foreign` | The branch's open PR comes from a fork, so intec cannot push to it | Preview + log kept 4h | Close that PR, then `unblock` so intec opens one in the repo | None (`0`) |
+| 11b | `pr-base-mismatch` | The branch's open PR targets another base than the project's `base` | Preview + log kept 4h | `gh pr edit <n> --base <base>`, then `unblock` | None (`0`) |
 | 12 | `capacity` | Static job requirements exceed host ceilings (e.g. `build.cpu > cpu_budget`) or `previewBuildQueueTimeoutMin` exceeded | Slots released; no build started | Adjust capacity/load then `retry` | None (`0`) |
 | 13 | `disk` | `DockerRootDir` free space below floor even after idle build-cache prune | **`0` `docker build` calls** | Free disk on `DockerRootDir` (`>= 25 GB`) then `retry` | None (`0`) |
 | 14 | `verify-spec` | Missing, malformed, or incomplete `` ```yaml verify `` block (`id`/`type`/`api\|ui` fields) | **`0` `docker build` calls** | Fix `` ```yaml verify `` block in brief then `retry` | None (`0`) |
@@ -345,7 +349,7 @@ Two commands back the real-host pilot (runbook: [pilots/ik-26-tms-web.md](pilots
 - Single-container preview per todo; multi-service `docker-compose` previews and multi-repo coordinated previews are out of scope.
 - Local Docker daemon on Linux (`systemd` cgroup driver) is required for full `intec-preview.slice` enforcement; hosts without the slice operate in `degraded` mode (per-container caps still apply, `verdict.md` records `degraded`).
 - Shared test databases are never reset between runs; tests must stay strictly isolated behind `ik<todo>r<round>-`.
-- Tester model resolves from project `review:` configuration, falling back to `todos.yaml` `defaults`.
+- Tester model resolves from the project's `runner.model`, falling back to the model the todo last ran with.
 
 ---
 
@@ -361,7 +365,7 @@ Two commands back the real-host pilot (runbook: [pilots/ik-26-tms-web.md](pilots
 
 ## 14. Lifecycle (13 States, Journal & Precedence)
 
-`PreviewState` is a pure projection `projectPreviewState(item, queue)` derived from `todos.yaml` (`state`, `preview.phase`, `review.state`, `worktreePath`) — there is **no** second state store:
+`PreviewState` is a pure projection `projectPreviewState(item, queue)` derived from `todos.yaml` (`state`, `preview.phase`) — there is **no** second state store:
 
 ```text
 queued | running | linting | fixing | building | starting | testing | reviewing | pr_open | ready | blocked | merged | cancelled
@@ -386,8 +390,7 @@ queued | running | linting | fixing | building | starting | testing | reviewing 
 | `work-done` | `preview.phase === 'building'` | `building` |
 | `work-done` | `preview.phase === 'starting'` | `starting` |
 | `work-done` | `preview.phase === 'testing'` | `testing` |
-| `done` | `review.state === 'blocked'` | `blocked` (`blockedReason: 'review'`) |
-| `done` | `preview.phase === 'reviewing'` or pending review | `reviewing` |
+| `done` | `preview.phase === 'reviewing'` | `reviewing` |
 | `done` | `preview.phase === 'pr_open'` | `pr_open` |
 | `done` | `preview.phase === 'ready'` or non-preview `done` | `ready` |
 | `done` | `preview.phase === 'merged'` | `merged` |
@@ -454,19 +457,18 @@ TasksMax=2048
 ### Pipeline Order
 
 ```text
-worker (clean commit) → lint → build → start → seed → smoke → test → review → rebase → push/PR → CI
+worker (clean commit) → lint → build → start → seed → smoke → test → rebase → push/PR → CI
 ```
 
 - **`verify:` (L1) vs `lint` (pre-build gate):** `verify:` executes a project's 5 declared harness commands (`up/health/seed/test/down`) using `port_band`. `lint` runs the target repo's `lint` and `typecheck` scripts on the host worktree **before** `docker build` so syntax/type errors fail in seconds instead of wasting a 20–30 minute image build.
 - **Execution rules:** Ensures lockfile dependencies exist on host, runs `lint`/`typecheck` **without `--fix`** (10-minute timeout → `blocked · lint`), asserts `git diff` remains empty (`inconclusive` if modified), and skips cleanly with `lint: none` in `verdict.md` if the repo declares neither script.
 - **On lint failure:** Makes **`0` `docker build` calls**, increments `counters.lint`, and sends the first N error lines back to the worker (`fixing`).
 
-### 4 Independent Counters
+### Independent Counters
 
 | Counter | Cap | Reset condition | On cap reached | Notes |
 | --- | --- | --- | --- | --- |
-| `counters.test` | `3` | Manual `retry` / `unblock` | `blocked · test-fail` | Never incremented by lint, review, CI, or infra errors |
-| `counters.review` | `4` | Review `agreed` or manual `retry` / `unblock` | `blocked · review` | Never incremented by test, lint, CI, or infra errors |
+| `counters.test` | `3` | Manual `retry` / `unblock` | `blocked · test-fail` | Never incremented by lint, CI, or infra errors |
 | `counters.lint` | `5` | `lint` passes (`linting → building`) or manual `retry` / `unblock` | `blocked · lint` | Tracks consecutive lint fix failures |
 | `counters.ci` | `4` | CI passes (`pr_open → ready`) or manual `retry` / `unblock` | `blocked · ci` | Infra CI failures consume `0` |
 

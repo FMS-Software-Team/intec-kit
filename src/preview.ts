@@ -82,7 +82,6 @@ export interface PreviewOptions {
   sendFix?: (item: TodoItemWithPreview, text: string) => void;
   pidAlive?: (pid: number) => boolean;
   configOf?: (item: TodoItemWithPreview) => PreviewProjectConfig | null;
-  reviewEnabled?: (item: TodoItemWithPreview) => boolean;
   homeForRead?: string;
   now?: () => number;
   log?: (line: string) => void;
@@ -179,6 +178,14 @@ function backendReadyFor(item: TodoItemWithPreview, queue: TodoQueueWithPreview,
   return true;
 }
 
+/** The commit `origin/<branch>` points at after a fresh fetch; null when the remote has no such branch. */
+function remoteBranchSha(git: GitRun, worktree: string, branch: string): string | null {
+  const ref = `refs/remotes/origin/${branch}`;
+  if (git(worktree, ['fetch', 'origin', `+refs/heads/${branch}:${ref}`]).status !== 0) return null;
+  const sha = git(worktree, ['rev-parse', '--verify', '--quiet', ref]).stdout.trim();
+  return /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha) ? sha : null;
+}
+
 export async function rebaseAndPush(input: {
   home: string; item: TodoItemWithPreview; queue: TodoQueueWithPreview; config: PreviewProjectConfig;
   git: GitRun; gh: GhRun; health: HealthProbe; now: number; log: (line: string) => void;
@@ -189,6 +196,15 @@ export async function rebaseAndPush(input: {
   if (!worktree || !branch) return { ok: false, blockedReason: 'preview-config', reason: 'thiếu worktree hoặc branch để rebase/push' };
 
   const preTree = git(worktree, ['rev-parse', 'HEAD^{tree}']).stdout.trim();
+  const remote = remoteBranchSha(git, worktree, branch);
+  if (remote && git(worktree, ['merge-base', '--is-ancestor', remote, 'HEAD']).status !== 0) {
+    // Someone pushed commits the worktree does not have; rewriting the branch would drop them.
+    return {
+      ok: false,
+      blockedReason: 'push',
+      reason: `origin/${branch} có commit không nằm trong worktree (${remote.slice(0, 12)}); kéo về rồi intec todo unblock <id>`,
+    };
+  }
   git(worktree, ['fetch', 'origin', config.base]);
   const baseTarget = git(worktree, ['rev-parse', `origin/${config.base}`]).status === 0 ? `origin/${config.base}` : config.base;
   const rebase = git(worktree, ['rebase', baseTarget]);
@@ -217,7 +233,11 @@ export async function rebaseAndPush(input: {
     const prOwner = queue.items.find((o) => o.id !== item.id && o.preview?.prNumber === viewed.pr?.number);
     if (prOwner) return { ok: false, blockedReason: 'pr-in-use', reason: `PR #${viewed.pr.number} đã thuộc todo #${prOwner.id}` };
   }
-  const pushed = git(worktree, ['push', '-u', 'origin', branch]);
+  // The rebase rewrote commits the remote may already hold, so an existing branch is replaced, but
+  // only while it still points where it did when this pass fetched it.
+  const pushed = git(worktree, remote
+    ? ['push', '-u', `--force-with-lease=${branch}:${remote}`, 'origin', branch]
+    : ['push', '-u', 'origin', branch]);
   if (pushed.status !== 0) {
     return { ok: false, blockedReason: 'push', reason: `git push thất bại: ${(pushed.stderr || pushed.stdout).trim().slice(0, 240)}` };
   }
@@ -635,18 +655,6 @@ export async function drivePreview(store: PreviewStore, options: PreviewOptions 
   }
 
   if (state === 'reviewing') {
-    const revOn = options.reviewEnabled ? options.reviewEnabled(item) : false;
-    if (revOn && item.review?.state === 'blocked') {
-      const nextCount = (item.preview?.counters.review ?? 0) + 1;
-      if (nextCount >= PREVIEW_COUNTER_CAPS.review) {
-        store.update((c) => { if (c.preview) { c.preview.counters.review = nextCount; c.preview.blockedReason = 'review'; } c.state = 'blocked'; });
-        return { item: store.read(), action: 'blocked-review' };
-      }
-      store.update((c) => { if (c.preview) { c.preview.counters.review = nextCount; c.preview.phase = 'fixing'; } });
-      options.sendFix?.(item, item.review.error ?? 'review findings');
-      return { item: store.read(), action: 'review-fix' };
-    }
-    if (revOn && item.review?.state !== 'agreed') return { item, action: 'review-pending' };
     const rebase = await rebaseAndPush({ home, item, queue, config, git, gh, health: options.health ?? httpsProbe(), now: now(), log });
     if (!rebase.ok) {
       store.update((c) => {
@@ -660,7 +668,10 @@ export async function drivePreview(store: PreviewStore, options: PreviewOptions 
       base: config.base, title: item.name, body: `Todo #${item.id} (${item.projects.join(', ')})`, existingPrNumber: item.preview?.prNumber,
     });
     if (!pr.ok) {
-      store.update((c) => { if (c.preview) c.preview.blockedReason = pr.blockedReason; c.state = 'blocked'; c.error = pr.reason; });
+      store.update((c) => {
+        if (c.preview) { c.preview.blockedReason = pr.blockedReason; c.preview.blockedMessage = pr.reason; }
+        c.state = 'blocked'; c.error = pr.reason;
+      });
       if (pr.blockedReason === 'pr-closed') cleanupPreviewResources(home, item, options.docker, log, (o) => removeProxyRoute(o));
       return { item: store.read(), action: `blocked-${pr.blockedReason}` };
     }
@@ -669,12 +680,11 @@ export async function drivePreview(store: PreviewStore, options: PreviewOptions 
       c.preview.prNumber = pr.pr.number;
       if (pr.pr.url) c.preview.prUrl = pr.pr.url;
       c.preview.baseSha = rebase.baseSha;
-      c.preview.counters.review = 0;
       c.preview.phase = 'pr_open';
       c.state = 'done';
     });
     const fresh = store.read();
-    if (fresh && fresh.state === 'done' && (!revOn || fresh.review?.state === 'agreed')) {
+    if (fresh && fresh.state === 'done') {
       tryPersistEvidenceBundle({ home, item: fresh, queue: store.snapshot() as TodoQueue, now: now() });
     }
     return { item: fresh, action: 'pr-open' };
@@ -756,38 +766,25 @@ export function runPreviewPass(home: string, options: PreviewOptions = {}): Prev
       continue;
     }
     if (pState === 'reviewing') {
-      if (item.review?.state === 'blocked') {
+      // Tests passed: the PR is opened (or the worker's own PR reused) without waiting for anyone.
+      const branch = branchOf(git, item);
+      if (branch && item.worktreePath) {
+        const pr = ensureReadyPr({
+          gh, cwd: item.worktreePath, branch, base: cfg.base, title: item.name,
+          body: `Todo #${item.id} (${item.projects.join(', ')})`, existingPrNumber: item.preview.prNumber,
+        });
         mutatePreviewTodo(home, item.id, (it) => {
           if (!it.preview) return;
-          it.preview.counters.review += 1;
-          if (it.preview.counters.review >= PREVIEW_COUNTER_CAPS.review) {
-            blockWithJournal(home, it, 'review', it.review?.error ?? 'review blocked', now);
+          if (!pr.ok) {
+            blockWithJournal(home, it, pr.blockedReason, pr.reason, now);
+            if (pr.blockedReason === 'pr-closed') cleanupPreviewResources(home, it, docker, log, (o) => removeProxyRoute(o));
             result.blocked.push(it.id);
           } else {
-            transitionPreviewState({ home, item: it, to: 'fixing', actor: 'queue', reason: 'review-findings', now });
-            sendFixToWorker(home, it, it.review?.error ?? 'Sửa các findings từ review.', options);
+            it.preview.prNumber = pr.pr.number;
+            if (pr.pr.url) it.preview.prUrl = pr.pr.url;
+            transitionPreviewState({ home, item: it, to: 'pr_open', actor: 'queue', reason: 'pr-created', now });
           }
         });
-      } else if (!item.review || item.review.state === 'agreed') {
-        const branch = branchOf(git, item);
-        if (branch && item.worktreePath) {
-          const pr = ensureReadyPr({
-            gh, cwd: item.worktreePath, branch, base: cfg.base, title: item.name,
-            body: `Todo #${item.id} (${item.projects.join(', ')})`, existingPrNumber: item.preview.prNumber,
-          });
-          mutatePreviewTodo(home, item.id, (it) => {
-            if (!it.preview) return;
-            if (!pr.ok) {
-              blockWithJournal(home, it, pr.blockedReason, pr.reason, now);
-              if (pr.blockedReason === 'pr-closed') cleanupPreviewResources(home, it, docker, log, (o) => removeProxyRoute(o));
-              result.blocked.push(it.id);
-            } else {
-              it.preview.prNumber = pr.pr.number;
-              if (pr.pr.url) it.preview.prUrl = pr.pr.url;
-              transitionPreviewState({ home, item: it, to: 'pr_open', actor: 'queue', reason: 'pr-created', now });
-            }
-          });
-        }
       }
       continue;
     }

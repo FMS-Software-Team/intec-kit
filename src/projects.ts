@@ -8,16 +8,19 @@ import {
   assertNoLegacyProviderKey, loadPreviewGlobalConfig, parsePreviewConfig, type PreviewProjectConfig,
 } from './preview-config.js';
 import { parseCapacity, parseVerifyConfig, type Capacity, type VerifyConfig } from './verify.js';
+import { parseSkillSpec } from './todos/skill-spec.js';
 
 /**
- * How one project runs an agent: `runner:` for the worker, `review:` for the reviewer that
- * checks the worker's result. Every field is optional, so a project only names what it pins.
+ * How one project runs its worker agent (`runner:`). Every field is optional, so a project only
+ * names what it pins.
  */
 export interface AgentModelConfig {
   agent?: string;
   model?: string;
   effort?: string;
-  /** Worker only: stop the agent once its work and review have concluded. Absent means off. */
+  /** Skill the worker starts with (`<name> [--arg …]`); absent falls back to `defaults.skill`. */
+  skill?: string;
+  /** Stop the agent once its work has concluded. Absent means off. */
   stopAfterDone?: boolean;
   /** Seconds a finished agent is left alone before it is stopped; defaults to 120. */
   idleGraceSec?: number;
@@ -49,8 +52,6 @@ export interface ProjectEntry {
   role: string;
   /** Worker agent/model/effort for this project; absent falls back to `todos.yaml defaults`. */
   runner?: AgentModelConfig;
-  /** Reviewer agent/model/effort; absent falls back to `defaults.review`, then to the runner. */
-  review?: AgentModelConfig;
   /** How this project proves a change works; absent means the verify step is skipped entirely. */
   verify?: VerifyConfig;
   /** Docker self-hosted preview & AI verification configuration. */
@@ -80,6 +81,9 @@ export interface ResolvedProject {
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
 
+/** Why a per-project `review:` setting is refused: intec no longer runs a second review session. */
+export const REVIEW_REMOVED_MESSAGE = 'review đã bỏ — worker tự review bằng skill của nó rồi mở PR; chỉ cấu hình được runner';
+
 /** Only the fields the YAML actually carries; a blank string is a typo, not "unset". */
 function parseAgentModelConfig(raw: unknown, where: string): AgentModelConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${where} must be a mapping`);
@@ -93,6 +97,7 @@ function parseAgentModelConfig(raw: unknown, where: string): AgentModelConfig {
     }
     out[key] = value.trim();
   }
+  if (o.skill !== undefined) out.skill = parseSkillSpec(o.skill, `${where}.skill`).text;
   if (o.stopAfterDone !== undefined) {
     if (typeof o.stopAfterDone !== 'boolean') throw new Error(`${where}.stopAfterDone must be true or false`);
     out.stopAfterDone = o.stopAfterDone;
@@ -107,19 +112,20 @@ function parseAgentModelConfig(raw: unknown, where: string): AgentModelConfig {
   return out;
 }
 
-/** Model fields a project can pin for its worker or reviewer; lifecycle keys live beside them. */
-export type ProjectModelField = 'agent' | 'model' | 'effort';
+/** Fields a project can pin for its worker; lifecycle keys (`stopAfterDone`, …) live beside them. */
+export type ProjectModelField = 'agent' | 'model' | 'effort' | 'skill';
 
 export interface ProjectAgentModelPatch {
   agent?: string | null;
   model?: string | null;
   effort?: string | null;
+  /** `<name> [--arg …]`, validated by `parseSkillSpec`; null/blank falls back to `defaults.skill`. */
+  skill?: string | null;
 }
 
 export interface ProjectModelPatch {
-  /** Absent leaves `runner:` alone; null clears the model keys (and drops an empty block). */
+  /** Absent leaves `runner:` alone; null clears the pinned fields (and drops an empty block). */
   runner?: ProjectAgentModelPatch | null;
-  review?: ProjectAgentModelPatch | null;
 }
 
 export interface ProjectModelConfigResult {
@@ -130,7 +136,7 @@ export interface ProjectModelConfigResult {
   text: string;
 }
 
-const MODEL_FIELDS: readonly ProjectModelField[] = ['agent', 'model', 'effort'];
+const MODEL_FIELDS: readonly ProjectModelField[] = ['agent', 'model', 'effort', 'skill'];
 
 /** Per-machine registry; it holds personal paths, so it never lives in the kit repo. */
 export function registryPath(home: string): string {
@@ -172,9 +178,8 @@ export function loadRegistry(home: string): ProjectRegistry | null {
     if (e.runner !== undefined && e.runner !== null) {
       entry.runner = parseAgentModelConfig(e.runner, `${where}.runner`);
     }
-    if (e.review !== undefined && e.review !== null) {
-      entry.review = parseAgentModelConfig(e.review, `${where}.review`);
-    }
+    // `review:` belonged to the two-session review intec no longer runs; it is ignored here and
+    // dropped by the next `saveRegistry`.
     if (e.verify !== undefined && e.verify !== null) {
       entry.verify = parseVerifyConfig(e.verify, `${where}.verify`, e.name);
     }
@@ -188,8 +193,9 @@ export function loadRegistry(home: string): ProjectRegistry | null {
 
 /**
  * Writes the registry back without losing anything the reader does not own: `capacity:` and every
- * session's `runner:`/`review:`/`verify:` blocks (plus any other key a person added) survive
- * `project add`/`remove`. Only the keys `name`, `cwd` and `role` are rewritten.
+ * session's `runner:`/`verify:` blocks (plus any other key a person added) survive
+ * `project add`/`remove`. Only the keys `name`, `cwd` and `role` are rewritten, and the retired
+ * `review:` block is removed.
  */
 export function saveRegistry(home: string, reg: ProjectRegistry): string {
   const file = registryPath(home);
@@ -218,6 +224,7 @@ export function saveRegistry(home: string, reg: ProjectRegistry): string {
     if (node) {
       node.set('cwd', entry.cwd);
       node.set('role', entry.role);
+      node.delete('review');
       if (entry.preview && !node.has('preview')) {
         node.set('preview', doc.createNode(entry.preview));
       }
@@ -236,11 +243,10 @@ export function saveRegistry(home: string, reg: ProjectRegistry): string {
   return file;
 }
 
-/** Edits one `runner:`/`review:` mapping in place so comments, flow style and every other key survive. */
-function applyModelBlockPatch(
+/** Edits the `runner:` mapping in place so comments, flow style and every other key survive. */
+function applyRunnerPatch(
   doc: YAML.Document,
   session: YAML.YAMLMap,
-  block: 'runner' | 'review',
   patch: ProjectAgentModelPatch | null | undefined,
   where: string,
 ): void {
@@ -251,11 +257,11 @@ function applyModelBlockPatch(
   if (patch !== null) {
     for (const key of Object.keys(patch)) {
       if (!MODEL_FIELDS.includes(key as ProjectModelField)) {
-        throw new Error(`${where}.${key} is not supported (expected agent, model or effort)`);
+        throw new Error(`${where}.${key} is not supported (expected agent, model, effort or skill)`);
       }
     }
   }
-  const existing = session.get(block, true);
+  const existing = session.get('runner', true);
   if (existing !== undefined && existing !== null && !YAML.isMap(existing)) {
     throw new Error(`${where} must be a mapping`);
   }
@@ -271,7 +277,8 @@ function applyModelBlockPatch(
       if (raw === null || (typeof raw === 'string' && raw.trim() === '')) {
         value = null;
       } else if (typeof raw === 'string') {
-        value = raw.trim();
+        // The skill becomes the first prompt line, so it is normalised by the one validator.
+        value = field === 'skill' ? parseSkillSpec(raw, `${where}.skill`).text : raw.trim();
       } else {
         throw new Error(`${where}.${field} must be a non-empty string or null`);
       }
@@ -286,13 +293,13 @@ function applyModelBlockPatch(
   const hasSet = [...changes.values()].some((value) => value !== null);
   if (!hasSet && !map) return;
   const node = map ?? (doc.createNode({}) as YAML.YAMLMap);
-  if (!map) session.set(block, node);
+  if (!map) session.set('runner', node);
   for (const [field, value] of changes) {
     if (value === null) node.delete(field);
     else node.set(field, value);
   }
   if (node.items.length === 0) {
-    session.delete(block);
+    session.delete('runner');
     return;
   }
   // Validate the edited block through the same reader that loads projects.yaml.
@@ -300,10 +307,11 @@ function applyModelBlockPatch(
 }
 
 /**
- * The single writer for per-project `runner:`/`review:` model settings, shared by the dashboard
- * route and `intec project set`. It edits the YAML document directly, keeps comments and every
- * key it does not own (`stopAfterDone`, `idleGraceSec`, `verify`, `preview`, `capacity`), and
- * leaves the file byte-for-byte unchanged when the patch changes nothing.
+ * The single writer for per-project `runner:` settings (agent, model, effort, skill), shared by the
+ * dashboard route and `intec project set`. It edits the YAML document directly, keeps comments and
+ * every key it does not own (`stopAfterDone`, `idleGraceSec`, `verify`, `preview`, `capacity`), and
+ * leaves the file byte-for-byte unchanged when the patch changes nothing. A write that does change
+ * the session also drops its retired `review:` block, as `saveRegistry` does.
  */
 export function setProjectModelConfig(
   home: string,
@@ -328,9 +336,11 @@ export function setProjectModelConfig(
     }
   }
   if (!session) throw new Error(`"${name}" is not in ${file}`);
-  for (const block of ['runner', 'review'] as const) {
-    applyModelBlockPatch(doc, session, block, patch[block], `${file}: ${name}.${block}`);
+  if (Object.hasOwn(patch, 'review')) {
+    throw new Error(REVIEW_REMOVED_MESSAGE);
   }
+  applyRunnerPatch(doc, session, patch.runner, `${file}: ${name}.runner`);
+  if (doc.toString({ lineWidth: 0 }) !== original) session.delete('review');
   const text = doc.toString({ lineWidth: 0 });
   const changed = text !== original;
   if (changed && options.dryRun !== true) fs.writeFileSync(file, text);

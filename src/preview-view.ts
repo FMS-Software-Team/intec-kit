@@ -133,9 +133,20 @@ export interface VerdictSummaryView {
   failedCount: number;
 }
 
+/**
+ * The detail counters. `review` belonged to the two-session review intec no longer runs; schema "1"
+ * only ever adds fields, so it is still sent, always 0, and never stored.
+ */
+export type TodoDetailCounters = PreviewCounters & {
+  /** @deprecated always 0: intec no longer runs its own review. */
+  review: 0;
+};
+
 export interface TodoDetailPayload extends TodoSummaryItem {
   schemaVersion: '1';
   generatedAt: string;
+  /** What the last dispatch looked twice at without stopping; null when nothing. */
+  warning: string | null;
   preview: {
     image_digest: string | null;
     context_digest: string | null;
@@ -148,7 +159,7 @@ export interface TodoDetailPayload extends TodoSummaryItem {
     lint: 'pass' | 'none' | null;
     degraded: boolean;
   };
-  counters: PreviewCounters;
+  counters: TodoDetailCounters;
   phases: Record<string, PreviewPhaseTiming>;
   verdictSummary: VerdictSummaryView | null;
   journalTail: PreviewJournalEntry[];
@@ -210,7 +221,7 @@ export function serializeTodoSummary(opts: {
   const lifecycleState = projectPreviewState(item, queue);
   const hasPreview = Boolean(item.preview || cfg);
   const blockedReason: BlockedReason | null = item.preview?.blockedReason
-    ?? (lifecycleState === 'blocked' ? (item.review?.state === 'blocked' ? 'review' : 'infrastructure') : null);
+    ?? (lifecycleState === 'blocked' ? 'infrastructure' : null);
 
   return {
     id: item.id,
@@ -259,6 +270,7 @@ export function serializeTodoDetail(opts: {
     schemaVersion: '1',
     generatedAt: new Date(now).toISOString(),
     ...summary,
+    warning: opts.item.warning ?? null,
     preview: {
       image_digest: p?.imageDigest ?? null,
       context_digest: p?.contextDigest ?? null,
@@ -271,7 +283,7 @@ export function serializeTodoDetail(opts: {
       lint: p?.lint ?? null,
       degraded: p?.sliceStatus === 'none',
     },
-    counters: p?.counters ? { ...p.counters } : defaultPreviewCounters(),
+    counters: { ...(p?.counters ?? defaultPreviewCounters()), review: 0 },
     phases: p?.phases ? { ...p.phases } : {},
     verdictSummary: readVerdictSummary(opts.item),
     journalTail: readJournalTail(opts.home, { todoId: opts.item.id, limit: 20 }),

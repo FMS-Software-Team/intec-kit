@@ -30,7 +30,7 @@ interface BulkActionsProps {
 }
 
 function describe(action: BulkAction | null): string {
-  if (action === 'approve') return 'Duyệt chỉ đánh dấu đã review và merge; worktree vẫn xoá bằng Orca.';
+  if (action === 'approve') return 'Duyệt chỉ đánh dấu todo đã xong và đã merge; worktree vẫn xoá bằng Orca.';
   if (action === 'cancel') return 'Các todo này chuyển sang cancelled; todo phụ thuộc sẽ bị chặn.';
   return 'Todo thất bại được đưa về hàng đợi để chạy lại.';
 }

@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { memoryEstimator, type AgentMemoryKey, type MemoryEstimate } from "../memory.js";
 import {
-  execOrca, listOrcaRepos, loadRegistry, orcaCommand, registryPath, 
+  execOrca, listOrcaRepos, loadRegistry, orcaCommand, registryPath, resolvePiExecutable,
   type OrcaRepo, type OrcaRun, type ProjectRegistry,
 } from "../projects.js";
 import {
@@ -13,12 +13,15 @@ import {
   type VerifyConfig, type VerifyCost,
 } from "../verify.js";
 import {
-  DELIVERED_OUTCOMES, SEND_GRACE_MS, type Admission, type AdmissionSnapshot, type RunOptions,
+  DEFAULT_SKILL, DELIVERED_OUTCOMES, SEND_GRACE_MS, type Admission, type AdmissionSnapshot, type RunOptions,
   type TodoItem, type TodoQueue,
 } from "./types.js";
 import {
-  asRecord, errorMessageOf, errorText, obj, resolveReviewer, resolveRunner, saveTodos, text,
+  asRecord, errorMessageOf, errorText, obj, resolveRunner, saveTodos, text,
 } from "./store.js";
+import { legacyReviewerOf } from "./legacy-review.js";
+import { explicitPiAgentDir, loadSkills, type SkillCatalogue } from "../dashboard/skills.js";
+import { skillCommandLine } from "./skill-spec.js";
 
 export interface AgentRow {
   orcaSessionId?: string | null;
@@ -238,11 +241,48 @@ export const UNATTENDED_NOTE = [
   'Khi phải hỏi, viết một câu hỏi ngắn kèm đủ ngữ cảnh và các lựa chọn để người đọc trả lời được mà không cần xem lại phiên.',
 ].join('\n');
 
-/** `/ak-cook` first, the unattended-run note, then the brief and the extra worktrees the agent may edit. */
-export function buildStartPrompt(brief: string, extras: ExtraRepo[], marker?: string): string {
-  const parts = ['/ak-cook', '', UNATTENDED_NOTE];
+export interface StartPromptOptions {
+  /** `<name> [--arg …]` the worker starts with; the built-in default when absent. */
+  skill?: string;
+  /**
+   * Base branch of the project's preview PR; set only when the project runs intec's preview,
+   * which turns a draft PR ready once the preview passes.
+   */
+  previewBase?: string;
+}
+
+/**
+ * Where the worker works and how it may go faster, whatever skill it runs. The worktree line
+ * exists because a skill that sets up its own worktree would leave intec watching an empty one.
+ */
+export function workerContextLines(options: { previewBase?: string } = {}): string[] {
+  return [
+    'Ngữ cảnh worker:',
+    '- Dùng worktree và branch hiện tại mà intec đã tạo cho todo này; không tạo worktree hay branch mới.',
+    ...(options.previewBase
+      ? [`- Nếu mở PR thì mở PR dạng draft nhắm vào \`${options.previewBase}\`; intec chuyển PR sang ready sau khi preview pass.`]
+      : []),
+    '- pi-subagents: dùng subagent `scout` dò code trước khi sửa; tách việc độc lập cho subagent `worker` khi các file không chồng nhau;',
+    '  chạy subagent `reviewer` (ngữ cảnh mới) soát thay đổi trước khi báo xong.',
+  ];
+}
+
+/**
+ * The skill command first (`/skill:<name> [args]`, the only form pi loads a skill from), the
+ * unattended-run note and the worker context, then the brief and the extra worktrees it may edit.
+ */
+export function buildStartPrompt(
+  brief: string,
+  extras: ExtraRepo[],
+  marker?: string,
+  options: StartPromptOptions = {},
+): string {
+  const parts = [
+    skillCommandLine(options.skill ?? DEFAULT_SKILL), '', UNATTENDED_NOTE, '',
+    ...workerContextLines({ previewBase: options.previewBase }),
+  ];
   // Only a project that stops finished workers needs a marker: it is how the worker's own session
-  // is later told apart from every reviewer and fixer that shares the worktree.
+  // is later told apart from every subagent and fixer that shares the worktree.
   if (marker) parts.push('', marker);
   parts.push('', brief.trim());
   if (extras.length) {
@@ -270,24 +310,39 @@ export function sessionMarkerOf(item: Pick<TodoItem, 'id' | 'createdAt'>): strin
   return `[intec todo ${item.id} nonce ${sessionNonceOf(item)}]`;
 }
 
+/** The skill catalogue of one project directory, already in memory. */
+/** The catalogue read for `cwd` before the lock, or null when this pass did not read that directory. */
+export type SkillLookup = (cwd: string) => SkillCatalogue | null;
+
 export interface DispatchContext {
   home: string;
   cmd: string;
   run: OrcaRun;
   registry: ProjectRegistry;
   repos: OrcaRepo[];
+  /** The skills pi would load in `cwd`, read before the queue lock was taken. */
+  skills: SkillLookup;
 }
 
+/**
+ * Reads the skills pi would load in `cwd`: cached, or asked of pi when `refresh` is set or the
+ * cache is stale. It may start pi for seconds, so it is only called while no queue lock is held.
+ */
+export function skillCatalogueLoader(home: string, options: RunOptions): (cwd: string, refresh: boolean) => SkillCatalogue {
+  return (cwd, refresh) => loadSkills({
+    home, cwd, refresh, run: options.skillRun, agentDir: explicitPiAgentDir(home),
+    command: options.piCommand || process.env.INTEC_PI_COMMAND || resolvePiExecutable() || 'pi',
+  });
+}
 
-
-export function makeContext(home: string, options: RunOptions): DispatchContext {
+export function makeContext(home: string, options: RunOptions, skills: SkillLookup): DispatchContext {
   const registry = loadRegistry(home);
   if (!registry) {
     throw new Error(`no project registry at ${registryPath(home)} — add projects with: intec project add <name> --cwd <path>`);
   }
   const cmd = options.cmd ?? orcaCommand();
   const run = options.run ?? execOrca;
-  return { home, cmd, run, registry, repos: listOrcaRepos(cmd, run) };
+  return { home, cmd, run, registry, repos: listOrcaRepos(cmd, run), skills };
 }
 
 
@@ -341,11 +396,10 @@ export function admissionFor(
   queue: Pick<TodoQueue, 'maxParallel' | 'items'> & Partial<Pick<TodoQueue, 'defaults'>>,
   item: TodoItem,
   mode: 'dispatch' | 'verify' = 'dispatch',
-  kind: 'worker' | 'reviewer' = 'worker',
 ): Admission {
   const needMb = mode === 'verify'
     ? 0
-    : estimateForAgent(queue, item, capacity.registry, capacity.estimate, kind).mb;
+    : estimateForAgent(queue, item, capacity.registry, capacity.estimate).mb;
   const config = capacity.configOf(item);
   if (!config) {
     return canDispatch(queue, capacity.capacity, {
@@ -440,21 +494,16 @@ export interface CapacityContext {
 }
 
 /**
- * The memory an agent of this todo is expected to peak at: the worker when dispatching a worker,
- * the reviewer when a review starts. A verify starts no agent and therefore needs nothing.
+ * The memory the worker of this todo is expected to peak at. A verify starts no agent and therefore
+ * needs nothing.
  */
 export function estimateForAgent(
   queue: Pick<TodoQueue, 'items'> & Partial<Pick<TodoQueue, 'defaults'>>,
   item: TodoItem,
   registry: ProjectRegistry | null,
   estimate: (key: AgentMemoryKey) => MemoryEstimate,
-  kind: 'worker' | 'reviewer' = 'worker',
 ): MemoryEstimate {
   const project = item.projects[0] ?? null;
-  if (kind === 'reviewer') {
-    const reviewer = resolveReviewer(registry, item, queue);
-    return estimate({ kind: 'reviewer', agent: reviewer.agent, model: reviewer.model, project });
-  }
   const runner = resolveRunner(registry, item, queue);
   return estimate({ kind: 'worker', agent: runner.agent, model: runner.model, project });
 }
@@ -471,10 +520,7 @@ export function liveAgentMemoryMb(
   for (const item of queue.items) {
     if (excludeId !== undefined && item.id === excludeId) continue;
     if (item.state === 'running' || item.state === 'dispatching') {
-      total += estimateForAgent(queue, item, registry, estimator, 'worker').mb;
-    }
-    if (item.review?.state === 'running' || item.review?.state === 'queued') {
-      total += estimateForAgent(queue, item, registry, estimator, 'reviewer').mb;
+      total += estimateForAgent(queue, item, registry, estimator).mb;
     }
   }
   return total;
@@ -615,17 +661,11 @@ export function ownAgentTerminals(item: TodoItem, cmd: string, run: OrcaRun): st
 }
 
 /**
- * Terminals the review already claimed. A reviewer opens a terminal of the same agent in the same
- * worktree, so every handle it ever used must never be mistaken for the worker, whether or not the
- * review was reused; a record written before the list existed names only one.
+ * Terminals an older intec opened for its reviewer: the same agent in the same worktree, so until
+ * the next `todo run` closes them they must never be mistaken for the worker.
  */
-export function reviewerHandles(item: TodoItem): string[] {
-  const review = item.review;
-  if (!review) return [];
-  return [...new Set([
-    ...(review.reviewerTerminals ?? []),
-    ...(review.reviewerTerminal ? [review.reviewerTerminal] : []),
-  ].filter((handle): handle is string => typeof handle === 'string' && handle.length > 0))];
+function reviewerHandles(item: TodoItem): string[] {
+  return legacyReviewerOf(item)?.terminals ?? [];
 }
 
 /** The live, writable terminal of the todo's agent in its main worktree. */

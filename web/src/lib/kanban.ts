@@ -85,7 +85,6 @@ export function projectTodoPreviewState(todo: TodoView): PreviewState {
         return 'ready';
     }
   }
-  if (todo.review?.state === 'running' || todo.review?.state === 'queued') return 'reviewing';
   if (todo.state === 'done') return 'ready';
   if (todo.state === 'running' || todo.state === 'dispatching') return 'running';
   return 'queued';

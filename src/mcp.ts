@@ -6,6 +6,7 @@
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { parseOptionalSkillSpec } from './todos/skill-spec.js';
 
 export const PROTOCOL_VERSION = '2025-06-18';
 
@@ -58,7 +59,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'todo_show',
-    description: 'Chi tiết một todo: state, branch, worktree, review mail.',
+    description: 'Chi tiết một todo: state, branch, worktree, verify, preview.',
     inputSchema: idSchema,
     readOnly: true,
     build: (i) => ({ args: ['todo', 'show', todoId(i), '--json'] }),
@@ -79,8 +80,11 @@ export const TOOLS: ToolDef[] = [
         brief: { type: 'string', description: 'Nội dung handoff brief' },
         projects: { type: 'array', items: { type: 'string' }, minItems: 1 },
         name: { type: 'string' },
+        skill: {
+          type: 'string',
+          description: 'Skill worker chạy: "<tên> [--đối-số]", ví dụ "ak-cook". Bỏ trống thì dùng runner.skill/defaults.skill (mặc định ak-vibe --beta).',
+        },
         after: { type: 'array', items: { type: 'integer' } },
-        review: { type: 'boolean' },
         verify: { type: 'boolean' },
         now: { type: 'boolean' },
       },
@@ -95,11 +99,15 @@ export const TOOLS: ToolDef[] = [
       const args = ['todo', 'add', '--brief-file', '-', '--project', projects.join(',')];
       const name = str(i, 'name', false);
       if (name) args.push('--name', name);
+      // Blank or null means "not set", as the description promises: the configured skill applies.
+      const skill = parseOptionalSkillSpec(i.skill, '"skill"');
+      if (skill) args.push('--skill', skill);
       if (Array.isArray(i.after) && i.after.length > 0) {
         if (i.after.some((n) => !Number.isInteger(n) || (n as number) < 1)) throw new Error('"after" phải là các id nguyên dương');
         args.push('--after', i.after.join(','));
       }
-      if (i.review === true) args.push('--review');
+      // The two-session review is gone; a caller still asking for it is told so instead of ignored.
+      if (i.review !== undefined) throw new Error('"review" không còn được hỗ trợ: intec đã bỏ review hai phiên');
       if (i.verify === true) args.push('--verify');
       if (i.now === true) args.push('--now');
       return { args, stdin: str(i, 'brief') };

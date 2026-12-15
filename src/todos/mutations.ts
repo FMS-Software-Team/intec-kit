@@ -8,15 +8,16 @@ import { cleanupPreviewResources, killPreviewWorker } from "../preview-runner.js
 import type { DockerPreviewRunner } from "../docker-preview.js";
 import { execOrca, loadRegistry, orcaCommand, registryPath, type OrcaRun } from "../projects.js";
 import { removeWorktree, worktreeRemovalArgs } from "./orca.js";
+import { parseOptionalSkillSpec, parseSkillSpec } from "./skill-spec.js";
 import {
   ALLOWED_RUNNERS, DEFAULT_DEFAULTS, 
-  type ReviewConfig, type TimerPatch, type TodoClosedWorktree, type TodoDefaults, type TodoItem,
+  type TimerPatch, type TodoClosedWorktree, type TodoDefaults, type TodoItem,
   type TodoQueue, type TodoState, type TodoTimer,
 } from "./types.js";
 import {
   assertDependencies, clearVerifyResult, isEligible, loadTodos, normalizeNotifyPrompt,
-  normalizeOptional, parseMaxParallelReviews, parseReviewRounds, parseTimerInterval,
-  parseTimerWindow, parseTurnTimeoutSeconds, requireTodo, saveTodos, settleOpenReview, withLock,
+  normalizeOptional, parseTimerInterval,
+  parseTimerWindow, requireTodo, saveTodos, withLock,
 } from "./store.js";
 
 export function nextId(items: TodoItem[]): number {
@@ -94,30 +95,14 @@ export interface AddTodoInput {
   after?: number[];
   /** Chat thread to report this todo to; empty text is rejected instead of silently dropped. */
   notifyThread?: string | null;
-  /** Review flags from `intec todo add`; only the keys the caller names are stored. */
-  review?: ReviewConfig | null;
-}
-
-/** Keeps only the values a caller passed, and rejects a round count outside 1..10. */
-function buildReviewConfig(input: ReviewConfig | null | undefined): ReviewConfig | null {
-  if (!input) return null;
-  const out: ReviewConfig = {};
-  if (input.enabled !== undefined) out.enabled = input.enabled;
-  if (input.rounds !== undefined) out.rounds = parseReviewRounds(input.rounds, '--review-rounds');
-  const agent = normalizeOptional(input.agent);
-  if (agent) out.agent = agent;
-  const model = normalizeOptional(input.model);
-  if (model) out.model = model;
-  const effort = normalizeOptional(input.effort);
-  if (effort) out.effort = effort;
-  return Object.keys(out).length ? out : null;
+  /** Skill pinned on this todo (`<name> [--arg …]`); absent resolves from the project and defaults. */
+  skill?: string | null;
 }
 
 /** Settings the web UI edits; every field is optional so a partial update keeps the rest. */
 export interface QueueSettings {
   maxParallel?: number;
-  /** `review: null` removes the review block from the defaults. */
-  defaults?: Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread' | 'notifyPrompt'>> & { review?: ReviewConfig | null };
+  defaults?: Partial<Pick<TodoDefaults, 'agent' | 'model' | 'effort' | 'notifyThread' | 'notifyPrompt' | 'skill'>>;
   /** `timer: null` removes the block; a field set to `null` clears just that field. */
   timer?: TimerPatch | null;
 }
@@ -137,41 +122,6 @@ function mergeTimer(current: TodoTimer | undefined, patch: TimerPatch | null): T
       if (window) next.window = window;
       else delete next.window;
     }
-  }
-  return Object.keys(next).length ? next : undefined;
-}
-
-/** Only the keys a settings patch actually names survive, so a partial save keeps the rest. */
-function mergeReviewConfig(current: ReviewConfig | undefined, patch: ReviewConfig | null): ReviewConfig | undefined {
-  if (patch === null) return undefined;
-  const next: ReviewConfig = { ...(current ?? {}) };
-  if ('enabled' in patch) {
-    if (typeof patch.enabled !== 'boolean') throw new Error('review.enabled must be true or false');
-    next.enabled = patch.enabled;
-  }
-  if ('rounds' in patch && patch.rounds !== undefined) {
-    next.rounds = parseReviewRounds(patch.rounds, 'review.rounds');
-  }
-  if ('agent' in patch) {
-    const agent = normalizeOptional(patch.agent);
-    if (agent) next.agent = agent;
-    else delete next.agent;
-  }
-  if ('model' in patch) {
-    const model = normalizeOptional(patch.model);
-    if (model) next.model = model;
-    else delete next.model;
-  }
-  if ('effort' in patch) {
-    const effort = normalizeOptional(patch.effort);
-    if (effort) next.effort = effort;
-    else delete next.effort;
-  }
-  if ('turnTimeoutSeconds' in patch && patch.turnTimeoutSeconds !== undefined) {
-    next.turnTimeoutSeconds = parseTurnTimeoutSeconds(patch.turnTimeoutSeconds, 'review.turnTimeoutSeconds');
-  }
-  if ('maxParallel' in patch && patch.maxParallel !== undefined) {
-    next.maxParallel = parseMaxParallelReviews(patch.maxParallel, 'review.maxParallel');
   }
   return Object.keys(next).length ? next : undefined;
 }
@@ -211,10 +161,11 @@ export function updateQueueSettings(home: string, patch: QueueSettings): TodoQue
         } else if (prompt === null || prompt === undefined) delete next.notifyPrompt;
         else throw new Error('defaults.notifyPrompt must be a string');
       }
-      if ('review' in patch.defaults) {
-        const review = mergeReviewConfig(current.review, patch.defaults.review ?? null);
-        if (review) next.review = review;
-        else delete next.review;
+      if ('skill' in patch.defaults) {
+        // Blank or null clears it, so the built-in default applies again.
+        const skill = parseOptionalSkillSpec(patch.defaults.skill, 'defaults.skill');
+        if (skill) next.skill = skill;
+        else delete next.skill;
       }
       if (!ALLOWED_RUNNERS.includes(next.agent)) {
         throw new Error(`runner "${next.agent}" is not supported (expected: ${ALLOWED_RUNNERS.join(', ')})`);
@@ -263,10 +214,12 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
     const notifyThread = input.notifyThread === undefined
       ? normalizeOptional(defaults.notifyThread)
       : requireNotifyThread(input.notifyThread);
+    const skill = input.skill === undefined || input.skill === null
+      ? undefined
+      : parseSkillSpec(input.skill, '--skill').text;
     const id = nextId(queue.items);
     // The effective agent/model/effort is resolved at dispatch time from projects.yaml and
     // defaults; nothing is frozen onto the todo, so editing either file changes the next run.
-    const reviewConfig = buildReviewConfig(input.review);
     const item: TodoItem = {
       id,
       projects,
@@ -285,7 +238,7 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
       branch: null,
       error: null,
       ...(notifyThread ? { notifyThread } : {}),
-      ...(reviewConfig ? { reviewConfig } : {}),
+      ...(skill ? { skill } : {}),
     };
     const items = [...queue.items, item];
     assertDependencies(items);
@@ -306,8 +259,6 @@ export function approveTodo(home: string, id: number): { item: TodoItem; unlocke
     item.error = null;
     // The approval is the newer decision; a request typed before it must not revive the todo.
     item.pendingSend = undefined;
-    // A review still marked open is history now, not a conversation anybody is waiting for.
-    settleOpenReview(item);
     const unlocked = queue.items.filter((i) => i.state === 'ready' && i.after.includes(id) && isEligible(i, queue.items));
     saveTodos(home, queue);
     return { item, unlocked };
@@ -409,7 +360,6 @@ export function closeTodo(home: string, id: number, opts: CloseTodoOptions = {})
       item.closedAt ??= new Date().toISOString();
       item.worktreePath = null;
       item.worktrees = [];
-      settleOpenReview(item);
     } else {
       item.error = `close: ${failed.length}/${targets.length} worktree chưa xoá — ${failed.map((f) => `${f.path}: ${f.error}`).join('; ')}`;
     }
@@ -447,7 +397,6 @@ export function cancelTodo(
       }
       item.state = 'cancelled';
       item.pendingSend = undefined;
-      settleOpenReview(item);
       saveTodos(home, queue);
       return item;
     }
@@ -464,7 +413,6 @@ export function cancelTodo(
       reason: 'cancel',
     });
     item.pendingSend = undefined;
-    settleOpenReview(item);
     saveTodos(home, queue);
     return item;
   });

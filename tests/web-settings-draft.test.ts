@@ -1,16 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { isSettingsDirty, saveBarLabel, saveBarState, type SettingsDraft } from '../web/src/lib/settings-draft.js';
+import {
+  composeSkillSpec, isSettingsDirty, saveBarLabel, saveBarState, splitSkillSpec, type SettingsDraft,
+} from '../web/src/lib/settings-draft.js';
 
 const saved: SettingsDraft = {
   maxParallel: '4',
   model: 'litellm/deepseek-v4.1',
+  skill: 'ak-vibe --beta',
   effort: 'high',
   notifyThread: 'thread-1',
-  reviewEnabled: true,
-  reviewRounds: '4',
-  reviewAgent: 'pi',
-  reviewModel: null,
-  reviewEffort: '',
   intervalSeconds: '90',
   runWindow: '08:00-18:00',
 };
@@ -23,13 +21,9 @@ describe('isSettingsDirty', () => {
   it.each<[keyof SettingsDraft, SettingsDraft[keyof SettingsDraft]]>([
     ['maxParallel', '5'],
     ['model', null],
+    ['skill', 'ak-cook'],
     ['effort', 'low'],
     ['notifyThread', ''],
-    ['reviewEnabled', false],
-    ['reviewRounds', '6'],
-    ['reviewAgent', ''],
-    ['reviewModel', 'litellm/gpt-5'],
-    ['reviewEffort', 'medium'],
     ['intervalSeconds', '120'],
     ['runWindow', ''],
   ])('notices a changed %s', (field, value) => {
@@ -39,6 +33,17 @@ describe('isSettingsDirty', () => {
   it('treats a cleared model as a change even when the rest is untouched', () => {
     expect(isSettingsDirty(saved, { ...saved, model: null })).toBe(true);
     expect(isSettingsDirty({ ...saved, model: null }, { ...saved, model: null })).toBe(false);
+  });
+});
+
+describe('skill spec fields', () => {
+  it('joins the picked skill and its typed arguments, and splits a saved value back', () => {
+    expect(composeSkillSpec('ak-vibe', '  --beta   --base=dev ')).toBe('ak-vibe --beta --base=dev');
+    expect(composeSkillSpec('ak-cook', '')).toBe('ak-cook');
+    expect(composeSkillSpec(null, '--beta')).toBe('');
+    expect(splitSkillSpec('ak-vibe --beta --base=dev')).toEqual({ name: 'ak-vibe', args: '--beta --base=dev' });
+    expect(splitSkillSpec('')).toEqual({ name: null, args: '' });
+    expect(splitSkillSpec(null)).toEqual({ name: null, args: '' });
   });
 });
 
