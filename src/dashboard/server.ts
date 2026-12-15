@@ -194,6 +194,7 @@ export async function startWebServer(options: ServerOptions): Promise<WebServerH
     piCommand,
     run,
     modelRun: options.modelRun,
+    skillRun: options.skillRun,
     git: options.git,
     todoSend: options.todoSend,
     now,

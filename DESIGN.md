@@ -23,9 +23,9 @@ Loopback agent control room for local Orca worktrees, queued briefs, and strict 
 | Text Subtle | `--color-ink-faint` | `oklch(66% 0.012 250)` | Micro-labels, timestamps (>= 4.5:1 on panel) |
 | Accent (Mint) | `--color-accent` | `oklch(76% 0.13 158)` | Primary CTA, focus ring, ready/approved state |
 | On Accent | `--color-on-accent` | `oklch(15% 0.02 158)` | Text on solid accent primary buttons |
-| Attention | `--color-attention` | `oklch(80% 0.13 78)` | Pending approval, waiting agent, drift warning |
+| Attention | `--color-attention` | `oklch(80% 0.13 78)` | Pending approval, waiting agent |
 | Progress | `--color-progress` | `oklch(74% 0.13 248)` | Active running / syncing state |
-| Danger | `--color-danger` | `oklch(70% 0.16 22)` | Failed, blocked, unconfigured model error |
+| Danger | `--color-danger` | `oklch(70% 0.16 22)` | Failed, blocked |
 
 ## Typography
 - **UI Sans:** `"Inter", "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, sans-serif`

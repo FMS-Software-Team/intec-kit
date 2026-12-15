@@ -158,28 +158,3 @@ export function jiraKey(todo: Pick<TodoView, 'name' | 'branch'>): string | null 
   const match = `${todo.name} ${todo.branch ?? ''}`.match(/\b[A-Z][A-Z0-9]+-\d+\b/);
   return match ? match[0] : null;
 }
-
-export interface ReviewMark {
-  label: string;
-  tone: 'accent' | 'danger' | 'progress';
-  title: string;
-}
-
-/** Compact review verdict for the table; null when the todo never ran a review. */
-export function reviewLabelOf(todo: Pick<TodoView, 'review'>): ReviewMark | null {
-  const review = todo.review;
-  if (!review) return null;
-  if (review.state === 'agreed') {
-    return { label: 'Đã chốt', tone: 'accent', title: `Review đồng ý sau ${review.round} lượt (attempt ${review.attempt})` };
-  }
-  if (review.state === 'blocked') {
-    return { label: 'Chặn', tone: 'danger', title: review.error ?? `Review dừng sau ${review.round} lượt (attempt ${review.attempt})` };
-  }
-  if (review.state === 'queued') {
-    return { label: 'Chờ review', tone: 'progress', title: `Đã xếp review attempt ${review.attempt}` };
-  }
-  if (review.state === 'running') {
-    return { label: 'Đang review', tone: 'progress', title: `Vòng ${review.round} · attempt ${review.attempt}` };
-  }
-  return null;
-}

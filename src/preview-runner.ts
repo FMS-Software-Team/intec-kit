@@ -58,6 +58,11 @@ export interface PrState {
   state: 'OPEN' | 'CLOSED' | 'MERGED' | 'UNKNOWN';
   headSha: string | null;
   mergedAt?: string | null;
+  /** Branch the PR merges into; null when gh did not say. */
+  baseRefName?: string | null;
+  /** The head lives in a fork: intec cannot push to it, so it never adopts such a PR. */
+  isCrossRepository?: boolean;
+  isDraft?: boolean;
 }
 
 export const PREVIEW_CANCEL_MAX_MS = 30_000;
@@ -109,7 +114,9 @@ function parseGhJson(out: string): Record<string, unknown> | null {
 }
 
 export function viewPr(gh: GhRun, cwd: string, branch: string): { pr: PrState | null; error: string | null } {
-  const out = gh(cwd, ['pr', 'view', branch, '--json', 'number,url,state,mergedAt,headRefOid']);
+  const out = gh(cwd, [
+    'pr', 'view', branch, '--json', 'number,url,state,mergedAt,headRefOid,baseRefName,isCrossRepository,isDraft',
+  ]);
   if (out.status !== 0) {
     const msg = (out.stderr || out.stdout).trim();
     if (/no pull requests found/i.test(msg)) return { pr: null, error: null };
@@ -125,11 +132,19 @@ export function viewPr(gh: GhRun, cwd: string, branch: string): { pr: PrState | 
       state,
       headSha: typeof json.headRefOid === 'string' ? json.headRefOid : null,
       mergedAt: typeof json.mergedAt === 'string' ? json.mergedAt : null,
+      baseRefName: typeof json.baseRefName === 'string' && json.baseRefName ? json.baseRefName : null,
+      isCrossRepository: json.isCrossRepository === true,
+      isDraft: json.isDraft === true,
     },
     error: null,
   };
 }
 
+/**
+ * Opens the PR for a branch that passed its tests, or adopts the one the worker already opened.
+ * An adopted PR must target `base` from this repository; a draft is marked ready, because reaching
+ * this point means the work is ready for a person to read.
+ */
 export function ensureReadyPr(input: {
   gh: GhRun;
   cwd: string;
@@ -141,10 +156,38 @@ export function ensureReadyPr(input: {
 }): { ok: true; pr: PrState; created: boolean } | { ok: false; blockedReason: BlockedReason; reason: string } {
   const viewed = viewPr(input.gh, input.cwd, input.branch);
   if (viewed.pr) {
-    if (viewed.pr.state === 'CLOSED') {
-      return { ok: false, blockedReason: 'pr-closed', reason: `PR #${viewed.pr.number} đã đóng` };
+    const pr = viewed.pr;
+    if (pr.state === 'CLOSED') {
+      return { ok: false, blockedReason: 'pr-closed', reason: `PR #${pr.number} đã đóng` };
     }
-    return { ok: true, pr: viewed.pr, created: false };
+    if (pr.isCrossRepository) {
+      return {
+        ok: false,
+        blockedReason: 'pr-foreign',
+        reason: `PR #${pr.number} mở từ một fork, intec không đẩy được lên nhánh đó; đóng PR này rồi `
+          + `intec todo unblock <id> để intec tự mở PR trong repo`,
+      };
+    }
+    if (pr.baseRefName && pr.baseRefName !== input.base) {
+      return {
+        ok: false,
+        blockedReason: 'pr-base-mismatch',
+        reason: `PR #${pr.number} nhắm vào ${pr.baseRefName}, dự án cấu hình base ${input.base}; `
+          + `đổi base bằng gh pr edit ${pr.number} --base ${input.base} rồi intec todo unblock <id>`,
+      };
+    }
+    if (pr.state === 'OPEN' && pr.isDraft) {
+      const ready = input.gh(input.cwd, ['pr', 'ready', String(pr.number)]);
+      if (ready.status !== 0) {
+        return {
+          ok: false,
+          blockedReason: 'push',
+          reason: `gh pr ready ${pr.number} thất bại: ${(ready.stderr || ready.stdout).trim().slice(0, 240)}`,
+        };
+      }
+      return { ok: true, pr: { ...pr, isDraft: false }, created: false };
+    }
+    return { ok: true, pr, created: false };
   }
   if (input.existingPrNumber) {
     return {

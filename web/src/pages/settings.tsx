@@ -4,31 +4,24 @@ import {
 } from 'lucide-react';
 import { api, ApiError, createMcpToken, fetchMcpTokens, revokeMcpToken, type McpTokenInfo } from '../lib/api';
 import { usePwaInstall } from '../lib/pwa';
-import type { ModelCache, Snapshot } from '../lib/types';
+import type { ModelCache, SkillCatalogue, Snapshot } from '../lib/types';
 import { relative } from '../lib/format';
-import { isSettingsDirty, saveBarLabel, saveBarState, type SettingsDraft } from '../lib/settings-draft';
+import { EFFORTS, type Effort } from '../lib/efforts';
+import {
+  composeSkillSpec, isSettingsDirty, saveBarLabel, saveBarState, splitSkillSpec, type SettingsDraft,
+} from '../lib/settings-draft';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Combobox } from '../components/ui/combobox';
 import { Input } from '../components/ui/input';
 import { Segmented } from '../components/ui/segmented';
-import { Switch } from '../components/ui/switch';
 import { useToast } from '../components/ui/toast';
 import { SectionHead } from './overview';
-
-const EFFORTS = [
-  { value: '', label: 'Mặc định' },
-  { value: 'low', label: 'low' },
-  { value: 'medium', label: 'medium' },
-  { value: 'high', label: 'high' },
-] as const;
-
-type Effort = (typeof EFFORTS)[number]['value'];
 
 /** In-page shortcuts, so a long form never hides where a setting lives. */
 const SECTIONS = [
   { id: 'settings-model', label: 'Model' },
-  { id: 'settings-review', label: 'Review' },
+  { id: 'settings-skill', label: 'Skill' },
   { id: 'settings-schedule', label: 'Lịch chạy' },
   { id: 'settings-runner', label: 'Runner' },
   { id: 'settings-mcp', label: 'MCP' },
@@ -54,10 +47,6 @@ function statusLine(dirty: boolean, savedNotice: boolean): React.ReactNode {
   return <span className="text-ink-faint">{saveBarLabel(state)}</span>;
 }
 
-const REVIEW_ROUNDS_MIN = 1;
-const REVIEW_ROUNDS_MAX = 10;
-const REVIEW_ROUNDS_DEFAULT = 4;
-
 /** Mirrors the bounds `src/todos.ts` enforces, so a typo is caught before the POST. */
 const TIMER_INTERVAL_MIN = 30;
 const TIMER_INTERVAL_MAX = 900;
@@ -66,27 +55,22 @@ const TIMER_WINDOW_RE = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/;
 export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSaved: () => Promise<void> | void }) {
   const toast = useToast();
   const savedModel = snapshot.settings.defaults.model ?? null;
+  const savedSkill = snapshot.settings.defaults.skill ?? '';
   const savedEffort = ((snapshot.settings.defaults.effort as Effort) ?? '');
   const savedNotifyThread = snapshot.settings.defaults.notifyThread ?? '';
   const savedParallel = String(snapshot.settings.maxParallel);
-  const savedReview = snapshot.settings.defaults.review ?? {};
-  const savedReviewEnabled = savedReview.enabled === true;
-  const savedReviewRounds = String(savedReview.rounds ?? REVIEW_ROUNDS_DEFAULT);
-  const savedReviewAgent = savedReview.agent ?? '';
-  const savedReviewModel = savedReview.model ?? null;
-  const savedReviewEffort = ((savedReview.effort as Effort) ?? '');
   const savedIntervalSeconds = String(snapshot.settings.timer?.intervalSeconds ?? 90);
   const savedRunWindow = snapshot.settings.timer?.window ?? '';
 
   const [maxParallel, setMaxParallel] = useState(savedParallel);
   const [model, setModel] = useState<string | null>(savedModel);
+  const [skillName, setSkillName] = useState<string | null>(() => splitSkillSpec(savedSkill).name);
+  const [skillArgs, setSkillArgs] = useState(() => splitSkillSpec(savedSkill).args);
+  const skill = composeSkillSpec(skillName, skillArgs);
+  const [skillCatalogue, setSkillCatalogue] = useState<SkillCatalogue | null>(null);
+  const [loadingSkills, setLoadingSkills] = useState(false);
   const [effort, setEffort] = useState<Effort>(savedEffort);
   const [notifyThread, setNotifyThread] = useState(savedNotifyThread);
-  const [reviewEnabled, setReviewEnabled] = useState(savedReviewEnabled);
-  const [reviewRounds, setReviewRounds] = useState(savedReviewRounds);
-  const [reviewAgent, setReviewAgent] = useState(savedReviewAgent);
-  const [reviewModel, setReviewModel] = useState<string | null>(savedReviewModel);
-  const [reviewEffort, setReviewEffort] = useState<Effort>(savedReviewEffort);
   const [intervalSeconds, setIntervalSeconds] = useState(savedIntervalSeconds);
   const [runWindow, setRunWindow] = useState(savedRunWindow);
   const [catalogue, setCatalogue] = useState<ModelCache | null>(null);
@@ -102,13 +86,9 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     return {
       maxParallel: savedParallel,
       model: savedModel,
+      skill: savedSkill,
       effort: savedEffort,
       notifyThread: savedNotifyThread,
-      reviewEnabled: savedReviewEnabled,
-      reviewRounds: savedReviewRounds,
-      reviewAgent: savedReviewAgent,
-      reviewModel: savedReviewModel,
-      reviewEffort: savedReviewEffort,
       intervalSeconds: savedIntervalSeconds,
       runWindow: savedRunWindow,
     };
@@ -117,29 +97,27 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
   const draft: SettingsDraft = {
     maxParallel,
     model,
+    skill,
     effort,
     notifyThread,
-    reviewEnabled,
-    reviewRounds,
-    reviewAgent,
-    reviewModel,
-    reviewEffort,
     intervalSeconds,
     runWindow,
   };
 
   const isDirty = isSettingsDirty(savedDraft(), draft);
 
+  function applySkill(spec: string): void {
+    const parts = splitSkillSpec(spec);
+    setSkillName(parts.name);
+    setSkillArgs(parts.args);
+  }
+
   function applyDraft(next: SettingsDraft): void {
     setMaxParallel(next.maxParallel);
     setModel(next.model);
+    applySkill(next.skill);
     setEffort(next.effort);
     setNotifyThread(next.notifyThread);
-    setReviewEnabled(next.reviewEnabled);
-    setReviewRounds(next.reviewRounds);
-    setReviewAgent(next.reviewAgent);
-    setReviewModel(next.reviewModel);
-    setReviewEffort(next.reviewEffort);
     setIntervalSeconds(next.intervalSeconds);
     setRunWindow(next.runWindow);
   }
@@ -149,18 +127,13 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     if (isDirty) return;
     setMaxParallel(savedParallel);
     setModel(savedModel);
+    applySkill(savedSkill);
     setEffort(savedEffort);
     setNotifyThread(savedNotifyThread);
-    setReviewEnabled(savedReviewEnabled);
-    setReviewRounds(savedReviewRounds);
-    setReviewAgent(savedReviewAgent);
-    setReviewModel(savedReviewModel);
-    setReviewEffort(savedReviewEffort);
     setIntervalSeconds(savedIntervalSeconds);
     setRunWindow(savedRunWindow);
   }, [
-    isDirty, savedParallel, savedModel, savedEffort, savedNotifyThread, savedReviewEnabled, savedReviewRounds,
-    savedReviewAgent, savedReviewModel, savedReviewEffort, savedIntervalSeconds, savedRunWindow,
+    isDirty, savedParallel, savedModel, savedSkill, savedEffort, savedNotifyThread, savedIntervalSeconds, savedRunWindow,
   ]);
 
   useEffect(() => {
@@ -197,6 +170,24 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     }
   }, [toast]);
 
+  const loadSkillCatalogue = useCallback(async (refresh: boolean) => {
+    setLoadingSkills(true);
+    try {
+      const next = await api.skills({ refresh });
+      setSkillCatalogue(next);
+      if (refresh) toast.push(`Đã làm mới ${next.skills.length} skill từ pi`, 'info');
+    } catch (e) {
+      const msg = e instanceof ApiError ? e.message : String(e);
+      setSkillCatalogue({ cwd: '', fetchedAt: new Date(0).toISOString(), error: `Không đọc được /api/skills: ${msg}`, skills: [] });
+    } finally {
+      setLoadingSkills(false);
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    void loadSkillCatalogue(false);
+  }, [loadSkillCatalogue]);
+
   const save = useCallback(async () => {
     setBusy(true);
     setError(null);
@@ -206,10 +197,6 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
       const parallel = Number(maxParallel);
       if (!Number.isInteger(parallel) || parallel < 1) {
         throw new Error('Số agent chạy song song phải là số nguyên dương');
-      }
-      const rounds = Number(reviewRounds);
-      if (!Number.isInteger(rounds) || rounds < REVIEW_ROUNDS_MIN || rounds > REVIEW_ROUNDS_MAX) {
-        throw new Error(`Số vòng review phải là số nguyên ${REVIEW_ROUNDS_MIN}..${REVIEW_ROUNDS_MAX}`);
       }
       const interval = Number(intervalSeconds);
       if (!Number.isInteger(interval) || interval < TIMER_INTERVAL_MIN || interval > TIMER_INTERVAL_MAX) {
@@ -226,15 +213,9 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
         ...(timerChanged ? { timer: { intervalSeconds: interval, window: window || null } } : {}),
         defaults: {
           model: model ?? null,
+          skill: skill || null,
           effort: effort === '' ? null : effort,
           notifyThread: notifyThread.trim() || null,
-          review: {
-            enabled: reviewEnabled,
-            rounds,
-            agent: reviewAgent.trim() || undefined,
-            model: reviewModel ?? null,
-            effort: reviewEffort === '' ? null : reviewEffort,
-          },
         },
       });
       await onSaved();
@@ -252,8 +233,8 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
     } finally {
       setBusy(false);
     }
-  }, [effort, intervalSeconds, maxParallel, model, notifyThread, onSaved, reviewAgent, reviewEffort,
-    reviewEnabled, reviewModel, reviewRounds, runWindow, savedIntervalSeconds, savedRunWindow, toast]);
+  }, [effort, intervalSeconds, maxParallel, model, notifyThread, onSaved, runWindow, savedIntervalSeconds,
+    savedRunWindow, skill, toast]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's' && isDirty && !busy) {
@@ -268,13 +249,9 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
   function resetDraft(): void {
     setMaxParallel(savedParallel);
     setModel(savedModel);
+    applySkill(savedSkill);
     setEffort(savedEffort);
     setNotifyThread(savedNotifyThread);
-    setReviewEnabled(savedReviewEnabled);
-    setReviewRounds(savedReviewRounds);
-    setReviewAgent(savedReviewAgent);
-    setReviewModel(savedReviewModel);
-    setReviewEffort(savedReviewEffort);
     setIntervalSeconds(savedIntervalSeconds);
     setRunWindow(savedRunWindow);
     setError(null);
@@ -296,7 +273,17 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
       .join(' · '),
   }));
 
-  const pinnedProjects = snapshot.projects.filter((p) => Boolean(p.runner?.model || p.review?.model));
+  const skillOptions = (skillCatalogue?.skills ?? []).map((entry) => ({
+    value: entry.name,
+    label: entry.name,
+    provider: entry.scope,
+    hint: entry.description,
+  }));
+  const skillProjects = snapshot.projects.filter((p) => Boolean(p.runner?.skill));
+  // The built-in default is the server's; a blank field here falls back to it.
+  const builtinSkill = skillCatalogue?.builtinSkill ?? null;
+
+  const pinnedProjects = snapshot.projects.filter((p) => Boolean(p.runner?.model));
   const singleAllowedRunner = snapshot.settings.allowedRunners.length <= 1;
 
   return (
@@ -305,32 +292,32 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
         className={
           savedModel
             ? 'flex items-start gap-3 rounded-lg border border-accent/35 bg-accent/10 px-4 py-3'
-            : 'flex items-start gap-3 rounded-lg border border-danger/45 bg-danger/10 px-4 py-3'
+            : 'flex items-start gap-3 rounded-lg border border-line bg-sunken px-4 py-3'
         }
       >
         {savedModel ? (
           <ShieldCheck size={18} className="mt-0.5 shrink-0 text-accent" />
         ) : (
-          <AlertTriangle size={18} className="mt-0.5 shrink-0 text-danger" />
+          <AlertTriangle size={18} className="mt-0.5 shrink-0 text-ink-faint" />
         )}
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className={savedModel ? 'text-[13px] font-semibold text-accent' : 'text-[13px] font-semibold text-danger'}>
-              {savedModel ? 'Sẵn sàng chạy agent theo model đã cấu hình' : 'Agent đang bị chặn: chưa có model mặc định'}
+            <span className={savedModel ? 'text-[13px] font-semibold text-accent' : 'text-[13px] font-semibold text-ink'}>
+              {savedModel ? 'Agent khởi động bằng model đã cấu hình' : 'Chưa đặt model mặc định: agent dùng model mặc định của chính nó'}
             </span>
-            <Badge tone={savedModel ? 'accent' : 'danger'}>
-              {savedModel ? 'Enforced' : 'Blocked'}
+            <Badge tone={savedModel ? 'accent' : 'neutral'}>
+              {savedModel ? 'Mặc định' : 'Agent tự chọn'}
             </Badge>
           </div>
           <p className="mt-1 text-xs text-ink-dim">
             {savedModel ? (
               <>
-                Mọi todo không truyền <code className="font-mono text-ink">--model</code> sẽ tự kế thừa{' '}
-                <code className="rounded bg-sunken px-1.5 py-0.5 font-mono text-ink">{savedModel}</code> và luôn chạy đúng model này.
+                Mọi todo không truyền <code className="font-mono text-ink">--model</code> sẽ khởi động bằng{' '}
+                <code className="rounded bg-sunken px-1.5 py-0.5 font-mono text-ink">{savedModel}</code>; bạn vẫn đổi được model ngay trong agent.
               </>
             ) : (
               <>
-                Cần chọn một model mặc định bên dưới hoặc truyền <code className="font-mono text-ink">--model</code> cho từng todo; chưa cấu hình thì hệ thống từ chối spawn agent.
+                Có thể chọn một model mặc định bên dưới (hoặc khai <code className="font-mono text-ink">runner.model</code> cho dự án); không đặt thì agent dùng model mặc định của chính nó, và bạn vẫn đổi được model ngay trong agent.
               </>
             )}
           </p>
@@ -367,7 +354,6 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
                 <li key={p.name}>
                   <span className="font-medium text-ink">{p.name}</span>
                   {p.runner?.model ? ` · runner: ${p.runner.model}` : ''}
-                  {p.review?.model ? ` · review: ${p.review.model}` : ''}
                 </li>
               ))}
             </ul>
@@ -396,13 +382,72 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
               onChange={setModel}
               loading={loadingModels}
               ariaDescribedBy="model-help"
-              placeholder={loadingModels ? 'Đang đọc danh sách model…' : 'Chọn model mặc định (bắt buộc để chạy agent)'}
-              clearLabel="Chưa cấu hình (chặn chạy agent)"
+              placeholder={loadingModels ? 'Đang đọc danh sách model…' : 'Chọn model mặc định (tuỳ chọn)'}
+              clearLabel="Không đặt (dùng mặc định của agent)"
             />
             {catalogue?.error ? <p className="mt-1.5 text-xs text-attention">{catalogue.error}</p> : null}
             <p id="model-help" className="mt-1.5 text-xs text-ink-faint">
               Danh sách đọc từ <code className="font-mono">pi --list-models</code> và cache cục bộ. Hỗ trợ tìm nhiều từ khoá (vd: <code className="font-mono">litellm gpt</code>).
             </p>
+          </div>
+
+          <div id="settings-skill" className="scroll-mt-20">
+            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="skill-combobox" className="text-xs font-medium text-ink">
+                Skill mặc định của worker
+              </label>
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-ink-faint num">
+                  {skillCatalogue
+                    ? `${skillCatalogue.skills.length} skill · cập nhật ${relative(skillCatalogue.fetchedAt)}`
+                    : 'Đang tải danh sách'}
+                </span>
+                <Button size="sm" variant="ghost" disabled={loadingSkills} onClick={() => void loadSkillCatalogue(true)}>
+                  {loadingSkills ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />} Làm mới
+                </Button>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-start gap-2">
+              <div className="min-w-0 flex-1">
+                <Combobox
+                  id="skill-combobox"
+                  value={skillName}
+                  options={skillOptions}
+                  onChange={setSkillName}
+                  loading={loadingSkills}
+                  ariaDescribedBy="skill-help"
+                  placeholder={loadingSkills ? 'Đang đọc danh sách skill…' : 'Chọn skill (tuỳ chọn)'}
+                  emptyLabel="Không có skill nào khớp"
+                  clearLabel={`Không đặt (dùng ${builtinSkill ?? 'skill mặc định'})`}
+                />
+              </div>
+              <Input
+                id="skill-args"
+                aria-label="Đối số của skill"
+                value={skillArgs}
+                onChange={(event) => setSkillArgs(event.target.value)}
+                placeholder="--beta"
+                disabled={!skillName}
+                className="w-40 font-mono"
+              />
+            </div>
+            {skillCatalogue?.error ? <p className="mt-1.5 text-xs text-attention">{skillCatalogue.error}</p> : null}
+            <p id="skill-help" className="mt-1.5 text-xs text-ink-faint">
+              Worker mở đầu bằng <code className="font-mono">/skill:{skill || builtinSkill || '<skill mặc định>'}</code>. Thứ tự ưu tiên:{' '}
+              <code className="font-mono">--skill</code> của todo → <code className="font-mono">runner.skill</code> của dự án → giá trị ở đây →{' '}
+              <code className="font-mono">{builtinSkill ?? 'skill mặc định'}</code>. Đối số dạng <code className="font-mono">--cờ</code> hoặc{' '}
+              <code className="font-mono">--cờ=giá-trị</code>. Danh sách đọc từ pi (<code className="font-mono">get_commands</code>) trong dự án đầu tiên.
+              Skill riêng của từng dự án sửa ở trang Dự án → Cấu hình runner.
+            </p>
+            {skillProjects.length > 0 ? (
+              <ul className="mt-2 space-y-0.5 rounded-md border border-line bg-sunken px-3 py-2 font-mono text-xs text-ink-dim">
+                {skillProjects.map((p) => (
+                  <li key={p.name}>
+                    <span className="font-medium text-ink">{p.name}</span> · runner.skill: {p.runner?.skill}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
           </div>
 
           <div>
@@ -416,83 +461,6 @@ export function SettingsPage({ snapshot, onSaved }: { snapshot: Snapshot; onSave
             <p className="mt-1.5 text-xs text-ink-faint">
               Pi map effort sang <code className="font-mono">--thinking</code> khi khởi chạy worktree.
             </p>
-          </div>
-
-          <div id="settings-review" className="scroll-mt-20 space-y-3 rounded-md border border-line bg-sunken px-3 py-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-medium text-ink">Review sau khi worker xong</span>
-              <Switch
-                id="review-enabled"
-                label="Review sau khi worker xong"
-                checked={reviewEnabled}
-                onChange={setReviewEnabled}
-              />
-            </div>
-            <p className="text-xs text-ink-faint">
-              {reviewEnabled
-                ? 'Đang bật: mỗi todo xong được reviewer thứ hai trong cùng worktree đọc lại diff và trao đổi mail với worker tới khi cả hai chốt.'
-                : 'Đang tắt: todo xong sẽ vào thẳng danh sách chờ duyệt, không có vòng review thứ hai.'}{' '}
-              Xem kết quả ở drawer của todo hoặc <code className="font-mono">intec todo show &lt;id&gt;</code>.
-            </p>
-
-            <div>
-              <label htmlFor="review-rounds" className="mb-1.5 block text-xs font-medium text-ink">
-                Số vòng tối đa
-              </label>
-              <Input
-                id="review-rounds"
-                type="number"
-                min={REVIEW_ROUNDS_MIN}
-                max={REVIEW_ROUNDS_MAX}
-                value={reviewRounds}
-                onChange={(event) => setReviewRounds(event.target.value)}
-                className="w-20 text-center font-mono num"
-              />
-              <p className="mt-1.5 text-xs text-ink-faint">
-                {REVIEW_ROUNDS_MIN}–{REVIEW_ROUNDS_MAX}; chạm trần thì review dừng ở <code className="font-mono">blocked</code> để người xem.
-              </p>
-            </div>
-
-            <div>
-              <label htmlFor="review-agent" className="mb-1.5 block text-xs font-medium text-ink">
-                Agent review
-              </label>
-              <Input
-                id="review-agent"
-                value={reviewAgent}
-                onChange={(event) => setReviewAgent(event.target.value)}
-                placeholder="pi (mặc định theo agent của todo)"
-                className="font-mono"
-              />
-            </div>
-
-            <div>
-              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-                <label htmlFor="review-model-combobox" className="text-xs font-medium text-ink">
-                  Model review
-                </label>
-                <span className="text-xs text-ink-faint">Trống: dùng model của todo</span>
-              </div>
-              <Combobox
-                id="review-model-combobox"
-                value={reviewModel}
-                options={options}
-                onChange={setReviewModel}
-                loading={loadingModels}
-                placeholder="Chọn model cho reviewer"
-                clearLabel="Dùng model của todo"
-              />
-            </div>
-
-            <div>
-              <span className="mb-1.5 block text-xs font-medium text-ink">Effort review</span>
-              <Segmented
-                ariaLabel="Mức suy luận của reviewer"
-                value={reviewEffort}
-                options={EFFORTS.map((option) => ({ value: option.value, label: option.label }))}
-                onChange={setReviewEffort}
-              />
-            </div>
           </div>
 
           <div>

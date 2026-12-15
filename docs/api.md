@@ -1,4 +1,4 @@
-# `intec web` HTTP API Reference (`schemaVersion: "1"`)
+# `intec web` HTTP API Reference
 
 This document defines the HTTP API exposed by `intec web` (default `http://127.0.0.1:4317`) for the Dashboard Web UI, CLI parity (`intec todo show <id> --json`), and external consumer agents.
 
@@ -6,10 +6,11 @@ This document defines the HTTP API exposed by `intec web` (default `http://127.0
 
 ## 1. General Contract
 
-### Versioning & Compatibility (`schemaVersion: "1"`)
+### Versioning & Compatibility
 
-- All JSON snapshots and preview/queue/capacity responses include `"schemaVersion": "1"` at the root of a **flat JSON object** (no wrapping `data` envelope so existing clients reading `/api/state` and `/api/events` SSE frames remain unbroken).
-- **Additive-only compatibility:** Within `schemaVersion: "1"`, endpoints only **add** new fields. Existing field names, JSON types, and semantics are never renamed, retyped, or removed.
+- All JSON snapshots and preview/queue/capacity responses include `schemaVersion` at the root of a **flat JSON object** (no wrapping `data` envelope so existing clients reading `/api/state` and `/api/events` SSE frames remain unbroken).
+- **Additive-only compatibility:** Within one `schemaVersion`, endpoints only **add** new fields. Existing field names, JSON types, and semantics are never renamed, retyped, or removed; a removal bumps the version.
+- **Current versions:** the dashboard snapshot (`GET /api/state`, SSE `message` frames, `?view=todos`, `GET /?format=json`) is `"2"` because the two-session review was removed: todos no longer carry `review`, `reviewRun` or `reviewer`, and settings no longer carry `defaults.review` (see `SNAPSHOT_SCHEMA_VERSION` in [src/dashboard/snapshot.ts](../src/dashboard/snapshot.ts)). Preview, queue and capacity responses stay at `"1"`; the todo detail (`GET /api/todos/:id`, `intec todo show <id> --json`) stays at `"1"` too, so it keeps `counters.review` as a **deprecated** field that is always `0` and never stored.
 
 ### Authentication & Authorization
 
@@ -57,15 +58,15 @@ Supported error `code` values and HTTP status mapping:
 
 ### `GET /api/state`
 
-Full dashboard snapshot (also emitted as the opening `message` frame on `GET /api/events` SSE). Retains all 7 legacy fields and adds `schemaVersion: "1"` at root:
+Full dashboard snapshot (also emitted as the opening `message` frame on `GET /api/events` SSE). Retains all 7 legacy fields and adds `schemaVersion: "2"` at root:
 
 ```json
 {
-  "schemaVersion": "1",
+  "schemaVersion": "2",
   "generatedAt": "2026-12-10T07:00:00.000Z",
   "settings": {
     "maxParallel": 2,
-    "defaults": { "agent": "pi", "model": "litellm/opencode_go/deepseek-v4.1-flash", "effort": "high" },
+    "defaults": { "agent": "pi", "model": "litellm/opencode_go/deepseek-v4.1-flash", "effort": "high", "skill": "ak-vibe --beta" },
     "timer": { "intervalSeconds": 90, "window": null },
     "runner": "pi",
     "allowedRunners": ["pi"]
@@ -80,7 +81,7 @@ Full dashboard snapshot (also emitted as the opening `message` frame on `GET /ap
 
 Query modifiers:
 - `?fields=generatedAt,todos` — returns only requested fields (`generatedAt`, `settings`, `projects`, `suggestions`, `todos`, `brokenRuns`, `errors`, `runner`). Unknown field names return `400`.
-- `?view=todos` — returns `{ generatedAt, todos }` with slim items (`id`, `name`, `projects`, `state`, `attention`, `review`, `notify`, `updatedAt`). Takes precedence over `fields=`.
+- `?view=todos` — returns `{ schemaVersion, generatedAt, todos }` with slim items (`id`, `name`, `projects`, `state`, `attention`, `notify`, `updatedAt`). Takes precedence over `fields=`.
 
 ---
 
@@ -198,6 +199,7 @@ Returns full detail for a single todo using the **exact same serializer** (`seri
   "resources": null,
   "blockedReason": null,
   "blockedMessage": null,
+  "warning": null,
   "preview": {
     "image_digest": "sha256:...",
     "context_digest": "sha256:...",
@@ -212,9 +214,9 @@ Returns full detail for a single todo using the **exact same serializer** (`seri
   },
   "counters": {
     "test": 0,
-    "review": 0,
     "lint": 0,
-    "ci": 0
+    "ci": 0,
+    "review": 0
   },
   "phases": {
     "build": { "startedAt": "2026-12-10T06:30:00.000Z", "endedAt": "2026-12-10T06:42:25.000Z" }
@@ -228,6 +230,8 @@ Returns full detail for a single todo using the **exact same serializer** (`seri
   "journalTail": []
 }
 ```
+
+`warning` is what the last dispatch looked twice at without stopping the worker (skill catalogue unreadable, fallback skill, a project skill shadowing the installed one); `null` when nothing. It is also on every todo of `GET /api/state`. `counters.review` is deprecated and always `0`: intec no longer runs its own review.
 
 Returns `404` with the standard GAP-13 error JSON when `:id` does not exist.
 
@@ -287,6 +291,28 @@ Preserves all existing agent RAM fields (`schemaVersion`, `generatedAt`, `host`,
 
 ---
 
+### `GET /api/skills`
+
+The skills pi would load for a worker, read with `pi --mode rpc` (`get_commands`) in a project directory and cached per directory ([src/dashboard/skills.ts](../src/dashboard/skills.ts)):
+
+- Query params: optional `project=<alias>` (defaults to the first registry entry; an unknown alias returns `404`), optional `refresh=1` to bypass the cache.
+- `error` is non-null when pi could not be asked; `skills` is then empty or the last cached list.
+- `defaultSkill` is what a worker runs when neither the todo (`--skill`) nor the project (`runner.skill`) names a skill: `defaults.skill` from `todos.yaml`, else `builtinSkill` (the built-in default, `DEFAULT_SKILL` in [src/todos/types.ts](../src/todos/types.ts)). The web shows these instead of hard-coding them.
+
+```json
+{
+  "cwd": "/home/me/work/be",
+  "fetchedAt": "2026-12-15T02:00:00.000Z",
+  "error": null,
+  "skills": [{ "name": "ak-cook", "description": "…", "scope": "user", "path": "/home/me/.pi/agent/skills/ak-cook/SKILL.md" }],
+  "cached": true,
+  "defaultSkill": "ak-vibe --beta",
+  "builtinSkill": "ak-vibe --beta"
+}
+```
+
+---
+
 ### `GET /api/todos/:id/preview-log`
 
 Returns the secret-redacted build/lint log tail (max 2 MB) for a todo:
@@ -323,6 +349,29 @@ Used by the Dashboard **"Mở preview"** button. Reads the `0600` basic auth cre
 ```
 
 Returns `401` if unauthenticated, `404` if the todo or preview URL does not exist.
+
+---
+
+### `POST /api/projects/config`
+
+Partial update of one project's `runner:` config in `projects.yaml` (`agent`, `model`, `effort`, `skill`). Absent keys are untouched; `null` (or a blank string) clears that key, and a block left empty after clearing is removed. `skill` is `<name> [--flag | --flag=value …]` and goes through the same validator as `todo add --skill` ([src/todos/skill-spec.ts](../src/todos/skill-spec.ts)); clearing it falls back to `defaults.skill`. A write that changes the project also drops its retired `review:` block. Other keys (`stopAfterDone`, `idleGraceSec`, `verify`, `preview`, `capacity`) and YAML comments are preserved. The server broadcasts a fresh snapshot after a successful write.
+
+Request body:
+
+```json
+{
+  "name": "intec-kit",
+  "runner": { "agent": "pi", "model": "litellm/opencode_go/deepseek-v4.1-flash", "effort": "high", "skill": "ak-cook" }
+}
+```
+
+Response (`200`):
+
+```json
+{ "ok": true, "changed": true }
+```
+
+Returns `400` when the project is not in the registry, `name` is missing, a field has the wrong type/non-mapping block, `runner` carries an unknown key, `skill` is invalid, or the body carries `review` (the two-session review was removed, as `defaults.review` on `/api/settings`).
 
 ---
 
@@ -447,10 +496,10 @@ Partial failure (`409`): worktrees that were removed are already gone from the t
 `intec web` exposes deterministic, secret-free Markdown views for AI agents:
 
 - **`GET /api/state.md`** (and **`GET /index.md`**):
-  - Renders `# intec web snapshot` with `- Generated`, `- Runner`, `- Default model`, `- Default effort`, `- Review`, `- Max parallel`, `- Projects`, `- Todos`, followed by `## Todos` (one line per todo: `- #<id> [<state> (<phase>)] <name> | projects: ... | model: ...`) and `## Projects`.
+  - Renders `# intec web snapshot` with `- Generated`, `- Runner`, `- Default model`, `- Default effort`, `- Max parallel`, `- Projects`, `- Todos`, followed by `## Todos` (one line per todo: `- #<id> [<state> (<phase>)] <name> | projects: ... | model: ...`) and `## Projects`.
   - Existing lines and structure are strictly preserved; preview/lifecycle additions are additive only so snapshot tests stay intact.
 - **`GET /api/todos/:id.md`**:
-  - Renders `# #<id> <name>` with project, state, attention reason, branch, worktree, agent, model, effort, timestamps, handoff files, `## Notify`, `## Review`, and `## Lỗi` (plus additive preview summary/verdict fields without ever exposing cookies, passwords, or env values). Returns `404` when `:id` is missing.
+  - Renders `# #<id> <name>` with project, state, attention reason, branch, worktree, agent, model, effort, timestamps, handoff files, `## Notify`, `## Preview`, and `## Lỗi` (plus additive preview summary/verdict fields without ever exposing cookies, passwords, or env values). Returns `404` when `:id` is missing.
 - **`GET /?format=md`** and **`GET /?format=json`**:
   - Apply `filter`, `project`, `q`, `sort`, `dir` query parameters identically to the UI and `src/dashboard/ax.ts`.
 - **`GET /llms.txt`**:

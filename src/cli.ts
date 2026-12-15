@@ -22,22 +22,20 @@ commands:
   new <name>            scaffold a new skill and register it in the manifest
   project list          list projects in ~/.config/intec/projects.yaml (works from any dir)
   project add <name>    register a project: --cwd <path> [--role dev]
+  project set <name>    set per-project runner config: [--agent <id>] [--model <id>] [--effort <level>]
+                        [--skill "<tên> [--đối-số]"] [--unset <field,...>] [--dry-run]
   project remove <name> drop a project from the registry
   project resolve <a,b> map projects to absolute cwd + Orca repo id (--json)
   todo add              queue a settled brief (--brief-file <f>|- --project a[,b] [--after 1,2]
-                        [--notify-thread <chat-thread-id>] [--review] [--verify] [--now]);
-                        model/effort come from projects.yaml (runner:/review:) + defaults
+                        [--notify-thread <chat-thread-id>] [--verify] [--now]);
+                        model/effort come from projects.yaml (runner:) + defaults
   todo list             queued work (--json, --all)
-  todo show <id>        one todo as a tree: state, branch, worktree and its review mail [--json]
-  todo review <id>      run the two-session review now: one reviewer beside the worker in the
-                        same worktree, exchanging mail until both agree (--review-timeout <giây>,
-                        --attempt <n> to claim the attempt a detached child was spawned for)
+  todo show <id>        one todo as a tree: state, branch, worktree, verify and preview [--json]
   todo ask              running agents waiting for you, with their question (--json)
   todo reply <id>       answer a waiting agent in its terminal (--text-file <f>|-)
   todo send <id>        hand more work to a done/failed worker and run it again (--text-file <f>|-)
   todo run              one pass: fill free slots by dispatching queued work via Orca, then run
-                        each finished todo's declared verify commands; an enabled review is
-                        claimed and spawned detached, so the pass returns immediately
+                        each finished todo's declared verify commands
   todo verify <id>      run the project's up/health/seed/test/down in the worker's worktree and
                         record verify.state (passed/failed/blocked/queued); --dry-run prints the
                         plan without running anything
@@ -65,7 +63,7 @@ commands:
   web service install|uninstall|status cài service tự khởi động (systemd/Task Scheduler)
 
 options:
-  --agent pi,omp,...    limit to these agents
+  --agent pi,omp,...    limit to these agents (project set: runner.agent)
   --skill a,b           limit to these resources (dest names)
   --type skill|agent|rule   resource type for 'new' (default skill)
   --dry-run             show what would change without writing
@@ -80,15 +78,11 @@ options:
   --effort <level>      setup: default agent reasoning effort (todo add không nhận cờ này)
   --name <name>         todo add: worktree name (default: slug from the brief objective)
   --after 1,2           todo add: wait until these todos are approved
+  --skill "<tên> [--đối-số]"  todo add: skill pi cho worker (mặc định: runner.skill → defaults.skill → ak-vibe --beta);
+                        project set: runner.skill
   --notify-thread <id>  todo add: report done/failed/questions to this openmausbot chat thread
-  --review              todo add: review the result with a second session before approving
-  --review-rounds <n>   todo add: most review rounds to run (1-10, default 4)
-  --review-agent <id>   todo add: agent for the reviewer (default: project review.agent)
-  --review-model <id>   legacy, rejected: khai review.model trong projects.yaml
-  --review-effort <level>  legacy, rejected: khai review.effort trong projects.yaml
-  --attempt <n>         todo review: claim the attempt a detached child was spawned for
-  --review-timeout <giây>  todo review: ceiling of one review turn in seconds (60-7200, default 1800
-                        or defaults.review.turnTimeoutSeconds)
+  --review, --review-*  todo add: bị từ chối — intec không còn chạy review hai phiên
+  --unset <field,...>   project set: clear runner fields, e.g. model,skill (về kế thừa defaults)
   --label <tên>         mcp token create: nhãn để nhận ra token
   --thread <id>         todo notify-test: chat thread id to dry-run against
   --now                 todo add: xét trước hàng đợi (vẫn tôn trọng maxParallel và capacity)

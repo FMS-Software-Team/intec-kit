@@ -35,7 +35,7 @@ export function Combobox({
   onChange,
   placeholder = 'Chọn model mặc định',
   emptyLabel = 'Không có model nào khớp',
-  clearLabel = 'Chưa cấu hình (chặn chạy agent)',
+  clearLabel = 'Không đặt (dùng mặc định của agent)',
   allowClear = true,
   loading = false,
   ariaDescribedBy,
@@ -154,7 +154,7 @@ export function Combobox({
     }
   }
 
-  const displayText = selected ? selected.value : value ?? (loading ? 'Đang tải danh sách model…' : placeholder);
+  const displayText = selected ? selected.value : value ?? (loading ? 'Đang tải danh sách…' : placeholder);
   const missingFromList = Boolean(value && options.length > 0 && !selected);
 
   return (

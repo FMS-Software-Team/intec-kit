@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { registryPath, type OrcaRun } from '../src/projects.js';
+import { piSkills } from './fixtures/pi-skills.js';
 import {
-  canDispatch, dispatchNow, loadTodos, reviewTodo, runQueue, saveTodos, sendTodo, verifyTodo,
+  canDispatch, dispatchNow, loadTodos, runQueue, saveTodos, sendTodo, verifyTodo,
   SEND_GRACE_MS,
   type Admission, type RunOptions, type TodoItem, type TodoQueue, type TodoVerifyResult,
 } from '../src/todos.js';
@@ -168,7 +169,7 @@ function opts(extra: Partial<RunOptions> = {}): RunOptions {
   const docker = fakeDocker();
   return {
     cmd: 'orca-ide', run: fakeOrca(), log: (line) => logs.push(line),
-    docker: docker.run, statfs: twoDisks,
+    docker: docker.run, statfs: twoDisks, skillRun: piSkills,
     ...extra,
   };
 }
@@ -311,7 +312,8 @@ describe('admission ceiling', () => {
   it('dispatchNow runs the item when a slot is free, and logs where it came from', () => {
     writeRegistry();
     seed([item(1)], 2);
-    const dispatched = dispatchNow(home, 1, opts());
+    const { item: dispatched, deferred } = dispatchNow(home, 1, opts());
+    expect(deferred).toBeNull();
     expect(dispatched.state).toBe('running');
     expect(logs).toContain('dispatched #1 via --now');
   });
@@ -342,7 +344,8 @@ describe('admission ceiling', () => {
       item(3, { state: 'done', worktreePath: done }),
     ], 4);
 
-    const dispatch = dispatchNow(home, 2, opts());
+    const { item: dispatch, deferred } = dispatchNow(home, 2, opts());
+    expect(deferred).toContain('over-cpu');
     expect(dispatch.state).toBe('verify-queued');
     expect(dispatch.error).toContain('over-cpu');
 
@@ -707,11 +710,6 @@ describe('a queue pass with verify configured', () => {
     expect(logs.some((line) => line.startsWith('disk gate: '))).toBe(true);
   });
 
-  it('refuses a review while verify has not passed', () => {
-    writeRegistry({ verify: '    verify:\n      kind: none\n      test: test-cmd\n' });
-    seed([item(1, { state: 'work-done', worktreePath: makeWorktree('job-1') })], 2);
-    expect(() => reviewTodo(home, 1, opts())).toThrow(/verify/);
-  });
 });
 
 // ---------------------------------------------------------------------------

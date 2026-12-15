@@ -135,7 +135,6 @@ export interface SlimTodo {
   projects: string[];
   state: TodoView['state'];
   attention: AttentionReason | null;
-  review: { state: string };
   notify: { error: string | null };
   updatedAt: string;
 }
@@ -148,7 +147,6 @@ export function slimTodo(todo: TodoView): SlimTodo {
     projects: todo.projects,
     state: todo.state,
     attention: attentionReason(todo),
-    review: { state: todo.review?.state ?? 'idle' },
     notify: { error: todo.notifyError ?? null },
     updatedAt: updatedAt(todo),
   };
@@ -206,10 +204,6 @@ export function handoffFiles(worktreePath: string | null): string[] {
   }
 }
 
-function indented(text: string, prefix = '  > '): string[] {
-  return text.split(/\r?\n/).map((line) => `${prefix}${line}`);
-}
-
 /**
  * One todo as Markdown, for an agent that has the id and nothing else. Only queue/run
  * fields are printed: no cookie, no password and no environment ever reaches this text.
@@ -246,22 +240,6 @@ export function renderTodoMarkdown(todo: TodoView, home?: string): string {
     if (todo.notifyAttempts) lines.push(`- Số lần lỗi liên tiếp: ${todo.notifyAttempts}`);
     if (todo.notifyGaveUp) lines.push(`- Đã bỏ báo chat: ${todo.notifyGaveUp} (hết lượt thử, cần người xem)`);
     if (todo.lastNotifyAt) lines.push(`- Lần gửi cuối: ${todo.lastNotifyAt}`);
-  }
-
-  if (todo.review) {
-    const review = todo.review;
-    lines.push('', '## Review', '', `- Trạng thái: ${review.state} · vòng ${review.round}`);
-    if (review.error) lines.push(`- Lỗi review: ${clip(review.error)}`);
-    if (review.messages.length === 0) {
-      lines.push('- Chưa có mail nào.');
-    } else {
-      lines.push('', 'Mail:');
-      for (const mail of review.messages) {
-        const blocking = mail.blocking ? ` (chặn ${mail.blocking})` : '';
-        lines.push('', `- \`${mail.at}\` **${mail.from}** · ${mail.kind}${blocking}`);
-        lines.push(...indented(mail.text));
-      }
-    }
   }
 
   if (todo.preview) {

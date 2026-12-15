@@ -9,6 +9,8 @@ import {
   selectTodos as webSelectTodos,
   sortTodos as webSortTodos,
 } from '../web/src/lib/dashboard.js';
+import { BLOCKED_REASONS } from '../src/preview-lifecycle.js';
+import { BLOCKED_REASON_LABELS } from '../web/src/lib/status.js';
 import {
   KANBAN_COLUMNS as WEB_KANBAN_COLUMNS,
   kanbanColumnOf as webKanbanColumnOf,
@@ -204,5 +206,13 @@ describe('kanban 13-state to 7-column parity', () => {
     for (const s of states) {
       expect(webKanbanColumnOf(s)).toBe(kanbanColumnOf(s));
     }
+  });
+});
+
+describe('blocked reason parity', () => {
+  it('labels every reason the server can store, and nothing else', () => {
+    expect(Object.keys(BLOCKED_REASON_LABELS).sort()).toEqual([...BLOCKED_REASONS].sort());
+    expect(BLOCKED_REASON_LABELS['pr-foreign']).toBeTruthy();
+    expect(BLOCKED_REASON_LABELS['pr-base-mismatch']).toBeTruthy();
   });
 });

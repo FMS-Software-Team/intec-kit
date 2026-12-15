@@ -113,7 +113,7 @@ export function CommandPalette({
         id: 'nav-settings',
         group: 'Điều hướng',
         label: 'Cài đặt model mặc định',
-        hint: snapshot.settings.defaults.model ?? 'Chưa cấu hình model',
+        hint: snapshot.settings.defaults.model ?? 'Mặc định của agent',
         icon: Settings2,
         run: () => onNavigate('settings'),
       },

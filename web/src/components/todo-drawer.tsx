@@ -9,7 +9,7 @@ import {
   TONE_BG, TONE_CLASS, blockedReasonLabel, previewPhaseTone, previewStatusLabel, statusOf,
 } from '../lib/status';
 import type {
-  PreviewData, RunState, TodoPreviewAccessResponse, TodoPreviewLogResponse, TodoReview, TodoView,
+  PreviewData, RunState, TodoPreviewAccessResponse, TodoPreviewLogResponse, TodoView,
 } from '../lib/types';
 import { cn } from '../lib/cn';
 import { Badge } from './ui/badge';
@@ -256,6 +256,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
       ...(todo.branch ? [`- Branch: ${todo.branch}`] : []),
       ...(todo.worktreePath ? [`- Worktree: ${todo.worktreePath}`] : []),
       ...(todo.error ? [`- Error: ${todo.error}`] : []),
+      ...(todo.warning ? [`- Warning: ${todo.warning}`] : []),
       '',
       '## Brief',
       todo.brief,
@@ -272,8 +273,8 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
   }
 
   function modelBadge() {
-    if (!configuredModel) return <Badge tone="danger">Chưa cấu hình</Badge>;
-    if (modelDrift) return <Badge tone="attention">Lệch model</Badge>;
+    if (!configuredModel) return <Badge tone="neutral">Mặc định agent</Badge>;
+    if (modelDrift) return <Badge tone="neutral">Đã đổi model</Badge>;
     if (actualModel) return <Badge tone="accent">Khớp cấu hình</Badge>;
     return <Badge tone="neutral">Đã gán</Badge>;
   }
@@ -330,6 +331,19 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
               {todo.error ? <div className="mt-1 text-xs text-danger">{todo.error}</div> : null}
             </div>
           </section>
+
+          {todo.warning ? (
+            <section
+              className="rounded-lg border border-attention/40 bg-attention/10 px-3 py-2.5 text-xs"
+              data-testid="todo-warning"
+            >
+              <div className="flex items-center gap-1.5 font-semibold text-attention">
+                <AlertTriangle size={13} className="shrink-0" />
+                Cảnh báo khi giao
+              </div>
+              <p className="mt-1 break-words text-ink-dim">{todo.warning}</p>
+            </section>
+          ) : null}
 
           {todo.notifyError ? (
             <section className="rounded-lg border border-attention/40 bg-attention/10 px-3 py-2.5 text-xs">
@@ -398,7 +412,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
                 {configuredModel ? (
                   <ModelRef value={configuredModel} className="text-ink" />
                 ) : (
-                  <div className="truncate font-mono text-ink">Chưa cấu hình (sẽ bị chặn)</div>
+                  <div className="truncate font-mono text-ink">Chưa đặt (mặc định của agent)</div>
                 )}
               </div>
               <div>
@@ -563,13 +577,6 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
             <ReportBlock run={run} />
           </section>
 
-          {todo.review ? (
-            <section>
-              <SectionTitle>Trao đổi review ({todo.review.messages.length})</SectionTitle>
-              <ReviewBlock review={todo.review} reviewRun={todo.reviewRun} />
-            </section>
-          ) : null}
-
           {canSend ? (
             <section>
               <SectionTitle>Giao thêm việc</SectionTitle>
@@ -648,7 +655,7 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
         open={confirmApprove}
         onClose={() => setConfirmApprove(false)}
         title={`Duyệt todo #${todo.id}?`}
-        description="Duyệt chỉ đánh dấu todo đã review và merge; worktree vẫn được xoá bằng Orca."
+        description="Duyệt chỉ đánh dấu todo đã xong và đã merge; worktree vẫn được xoá bằng Orca."
         footer={
           <>
             <Button variant="ghost" size="sm" onClick={() => setConfirmApprove(false)}>
@@ -758,69 +765,6 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
         <p className="text-xs text-ink-dim">{todo.name}</p>
       </Dialog>
     </>
-  );
-}
-
-function reviewTone(state: TodoReview['state']): 'accent' | 'danger' | 'progress' | 'neutral' {
-  if (state === 'agreed') return 'accent';
-  if (state === 'blocked') return 'danger';
-  // `idle` is a review that is not happening: a settled todo, or one that never ran.
-  if (state === 'queued' || state === 'running') return 'progress';
-  return 'neutral';
-}
-
-function reviewLabel(state: TodoReview['state'], attempt: number): string {
-  if (state === 'agreed') return 'Đã thống nhất';
-  if (state === 'blocked') return 'Dừng, cần người xem';
-  if (state === 'running') return 'Đang trao đổi';
-  if (state === 'queued') return 'Chờ review';
-  return attempt > 0 ? 'Đã đóng' : 'Chưa chạy';
-}
-
-function ReviewBlock({ review, reviewRun }: { review: TodoReview; reviewRun?: RunState | null }) {
-  const tone = reviewTone(review.state);
-  const label = reviewLabel(review.state, review.attempt);
-  return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap items-center gap-2 text-xs">
-        <Badge tone={tone}>{label}</Badge>
-        <span className="text-ink-faint num">{review.round} lượt</span>
-        <span className="text-ink-faint num">attempt {review.attempt}</span>
-        {reviewRun?.configuredModel ? (
-          <span className="font-mono text-xs text-ink-faint">reviewer {reviewRun.configuredModel}</span>
-        ) : null}
-      </div>
-      {review.logPath ? (
-        <p className="truncate font-mono text-xs text-ink-faint" title={review.logPath}>
-          log {review.logPath}{review.pid === undefined ? '' : ` · pid ${review.pid}`}
-        </p>
-      ) : null}
-      {review.state === 'blocked' && review.error ? (
-        <p className="rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">{review.error}</p>
-      ) : null}
-      {review.messages.length === 0 ? (
-        <p className="text-xs text-ink-faint">Chưa có tin nào.</p>
-      ) : (
-        <ul className="space-y-1.5">
-          {review.messages.map((mail, index) => (
-            <li
-              key={`${mail.at}-${index}`}
-              className="rounded-md border border-line bg-sunken px-3 py-2 text-xs"
-            >
-              <div className="mb-1 flex flex-wrap items-center gap-2 text-xs text-ink-faint">
-                <Badge tone={mail.from === 'reviewer' ? 'progress' : 'neutral'}>{mail.from}</Badge>
-                <span className="font-mono text-accent">{mail.kind}</span>
-                {mail.blocking === undefined ? null : (
-                  <Badge tone={mail.blocking > 0 ? 'danger' : 'accent'}>{mail.blocking} blocking</Badge>
-                )}
-                <span className="num" title={mail.at}>{relative(mail.at)}</span>
-              </div>
-              <p className="whitespace-pre-wrap text-ink-dim">{mail.text}</p>
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
   );
 }
 
@@ -1079,7 +1023,7 @@ function PreviewSection({
       )}
 
       {preview ? (
-        <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
           <div className="rounded border border-line bg-panel px-2 py-1.5">
             <span className="text-ink-faint">Lint</span>
             <div className="font-mono text-ink-dim num">{preview.counters?.lint ?? 0}/5</div>
@@ -1087,10 +1031,6 @@ function PreviewSection({
           <div className="rounded border border-line bg-panel px-2 py-1.5">
             <span className="text-ink-faint">AI test</span>
             <div className="font-mono text-ink-dim num">{preview.counters?.test ?? 0}/3</div>
-          </div>
-          <div className="rounded border border-line bg-panel px-2 py-1.5">
-            <span className="text-ink-faint">Review</span>
-            <div className="font-mono text-ink-dim num">{preview.counters?.review ?? 0}/4</div>
           </div>
           <div className="rounded border border-line bg-panel px-2 py-1.5">
             <span className="text-ink-faint">CI</span>

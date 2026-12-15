@@ -6,21 +6,18 @@ import { expandHome } from "../paths.js";
 import { acquireFileLock } from "../flock.js";
 import { parsePreviewData, serializePreviewData, type QueuePausedState } from "../preview-lifecycle.js";
 import type { ProjectEntry, ProjectRegistry } from "../projects.js";
+import { migrateLegacyReview, parseLegacyReviewer } from "./legacy-review.js";
+import { parseOptionalSkillSpec } from "./skill-spec.js";
 import {
-  ALLOWED_RUNNERS, DEFAULT_AGENT, DEFAULT_DEFAULTS, DEFAULT_MAX_PARALLEL,
-  DEFAULT_NOTIFY_PROMPT, MISSING_MODEL_ERROR, NOTIFY_DEFAULT_MAX_ATTEMPTS,
+  ALLOWED_RUNNERS, DEFAULT_AGENT, DEFAULT_DEFAULTS, DEFAULT_MAX_PARALLEL, DEFAULT_SKILL,
+  DEFAULT_NOTIFY_PROMPT, NOTIFY_DEFAULT_MAX_ATTEMPTS,
   NOTIFY_LOCK_RETRY_INTERVAL_MS, NOTIFY_LOCK_RETRY_MS, NOTIFY_MAX_ATTEMPTS,
-  NOTIFY_MIN_ATTEMPTS, REVIEW_DEFAULT_ROUNDS,
-  REVIEW_DEFAULT_TURN_TIMEOUT_S, REVIEW_HARD_CAP_MS, REVIEW_MAX_MAX_PARALLEL,
-  REVIEW_MAX_ROUNDS, REVIEW_MAX_TURN_TIMEOUT_S, REVIEW_MIN_HARD_CAP_MS,
-  REVIEW_MIN_MAX_PARALLEL, REVIEW_MIN_ROUNDS, REVIEW_MIN_TURN_TIMEOUT_S,
-  REVIEW_STATES, REVIEW_TEXT_MAX, REVIEW_VIAS,
+  NOTIFY_MIN_ATTEMPTS,
   TIMER_INTERVAL_DEFAULT, TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
-  TODO_MAIL_KINDS, TODO_STATES, VERIFY_RUN_STATES,
-  type NotifyConfig, type ReviewChannel, type ReviewConfig, type ReviewState,
-  type ReviewVia, type TodoAgentSession, type TodoClosedWorktree, type TodoDefaults,
-  type TodoFollowUp, type TodoItem, type TodoMail, type TodoMailKind, type TodoQueue,
-  type TodoReview, type TodoState, type TodoTimer, type TodoVerifyResult, type VerifyRunState,
+  TODO_STATES, VERIFY_RUN_STATES,
+  type NotifyConfig, type TodoAgentSession, type TodoClosedWorktree, type TodoDefaults,
+  type TodoFollowUp, type TodoItem, type TodoQueue,
+  type TodoState, type TodoTimer, type TodoVerifyResult, type VerifyRunState,
 } from "./types.js";
 
 export function normalizeOptional(value: string | null | undefined): string | null {
@@ -29,11 +26,39 @@ export function normalizeOptional(value: string | null | undefined): string | nu
   return trimmed ? trimmed : null;
 }
 
-/** Agent/model/effort a run will actually use; resolved from config every time it is needed. */
+/** Agent/model/effort/skill a run will actually use; resolved from config every time it is needed. */
 export interface EffectiveModel {
   agent: string;
   model: string | null;
   effort: string | null;
+  /** `<name> [--arg …]` the worker prompt starts with. */
+  skill: string;
+}
+
+/** Where the resolved skill came from; only the built-in default may fall back to another skill. */
+export type SkillSource = 'todo' | 'project' | 'defaults' | 'builtin';
+
+export interface ResolvedSkill {
+  spec: string;
+  source: SkillSource;
+}
+
+/**
+ * Skill resolution: the todo's own `skill` → `project.runner.skill` → `defaults.skill` →
+ * {@link DEFAULT_SKILL}. Read at dispatch time, so editing the config changes the next run.
+ */
+export function resolveSkill(
+  registry: ProjectRegistry | null | undefined,
+  item: Pick<TodoItem, 'projects'> & Partial<Pick<TodoItem, 'skill'>>,
+  queue: Pick<TodoQueue, 'defaults'>,
+): ResolvedSkill {
+  const own = normalizeOptional(item.skill);
+  if (own) return { spec: own, source: 'todo' };
+  const project = normalizeOptional(projectOf(registry, item)?.runner?.skill);
+  if (project) return { spec: project, source: 'project' };
+  const defaults = normalizeOptional(queue.defaults?.skill);
+  if (defaults) return { spec: defaults, source: 'defaults' };
+  return { spec: DEFAULT_SKILL, source: 'builtin' };
 }
 
 /** The project that hosts the worker; the first alias is always the main repo. */
@@ -47,11 +72,12 @@ export function projectOf(
 
 /**
  * Worker resolution, read at run time: `project.runner` → `todos.yaml defaults` → pi.
- * The item's own `model`/`effort` are only a trace of the last run and never lock a new one.
+ * The item's own `model`/`effort` are only a trace of the last run and never lock a new one;
+ * only a skill the person pinned on the todo wins over the project (see {@link resolveSkill}).
  */
 export function resolveRunner(
   registry: ProjectRegistry | null | undefined,
-  item: Pick<TodoItem, 'projects'>,
+  item: Pick<TodoItem, 'projects'> & Partial<Pick<TodoItem, 'skill'>>,
   queue: Pick<TodoQueue, 'defaults'>,
 ): EffectiveModel {
   const runner = projectOf(registry, item)?.runner ?? {};
@@ -60,128 +86,26 @@ export function resolveRunner(
     agent: normalizeOptional(runner.agent) ?? normalizeOptional(defaults.agent) ?? DEFAULT_AGENT,
     model: normalizeOptional(runner.model) ?? normalizeOptional(defaults.model),
     effort: normalizeOptional(runner.effort) ?? normalizeOptional(defaults.effort),
+    skill: resolveSkill(registry, item, queue).spec,
   };
 }
 
-/**
- * Reviewer resolution: `project.review` → `defaults.review` → the worker's own resolved values.
- * A project that pins only `runner.model` therefore still reviews with that model.
- */
-export function resolveReviewer(
-  registry: ProjectRegistry | null | undefined,
-  item: Pick<TodoItem, 'projects'>,
-  queue: Pick<TodoQueue, 'defaults'>,
-): EffectiveModel {
-  const review = projectOf(registry, item)?.review ?? {};
-  const shared = queue.defaults?.review ?? {};
-  const worker = resolveRunner(registry, item, queue);
-  return {
-    agent: normalizeOptional(review.agent) ?? normalizeOptional(shared.agent) ?? worker.agent,
-    model: normalizeOptional(review.model) ?? normalizeOptional(shared.model) ?? worker.model,
-    effort: normalizeOptional(review.effort) ?? normalizeOptional(shared.effort) ?? worker.effort,
-  };
-}
-
-/**
- * The one error shape for a run with no model: it names the project and every key that could
- * have supplied one, so a person knows exactly which line of `projects.yaml` is missing.
- */
-export function missingModelError(projectName: string | undefined, keys: readonly string[]): string {
-  const where = projectName ? `dự án "${projectName}"` : 'todo';
-  return `${MISSING_MODEL_ERROR} (${where} thiếu ${keys.join(' hoặc ')})`;
-}
 
 const LEGACY_MODEL_WARNED = new Set<string>();
 
-/** Which legacy fields one warning line may name: the worker side, the review side, or both. */
-export type LegacyWarnScope = 'all' | 'runner' | 'review';
-
 /**
- * `model`/`effort` used to be copied onto the todo and onto `reviewConfig`; both are ignored now.
- * One line per todo, role and scope, because a queue full of old items must not flood every pass.
- * A scope keeps a worker's legacy fields out of the review log, and vice versa.
+ * `model`/`effort` used to be copied onto the todo; they are ignored now. One line per todo, because
+ * a queue full of old items must not flood every pass.
  */
-export function warnLegacyModelFields(
-  home: string,
-  item: TodoItem,
-  log: (line: string) => void,
-  scope: LegacyWarnScope = 'all',
-): void {
+export function warnLegacyModelFields(home: string, item: TodoItem, log: (line: string) => void): void {
   const fields: string[] = [];
-  if (scope !== 'review') {
-    if (normalizeOptional(item.model)) fields.push('model');
-    if (normalizeOptional(item.effort)) fields.push('effort');
-  }
-  if (scope !== 'runner') {
-    if (normalizeOptional(item.reviewConfig?.model)) fields.push('reviewConfig.model');
-    if (normalizeOptional(item.reviewConfig?.effort)) fields.push('reviewConfig.effort');
-    if (normalizeOptional(item.reviewConfig?.agent)) fields.push('reviewConfig.agent');
-  }
+  if (normalizeOptional(item.model)) fields.push('model');
+  if (normalizeOptional(item.effort)) fields.push('effort');
   if (fields.length === 0) return;
-  const key = `${home}\u0000${item.id}\u0000${scope}`;
+  const key = `${home}\u0000${item.id}`;
   if (LEGACY_MODEL_WARNED.has(key)) return;
   LEGACY_MODEL_WARNED.add(key);
-  log(`todo #${item.id}: bỏ qua ${fields.join(', ')} (legacy) — model/effort đọc từ projects.yaml (runner:/review:) và defaults lúc chạy`);
-}
-
-/** The effective review settings of one todo after project → defaults → runner → hardcoded fallbacks. */
-export interface ResolvedReview {
-  enabled: boolean;
-  rounds: number;
-  agent: string;
-  model: string | null;
-  effort: string | null;
-}
-
-/**
- * Review enablement and rounds stay on the queue (`--review` / `defaults.review`); the model side
- * reads `projects.yaml` first, then the queue defaults, then whatever the worker resolved.
- *
- * `defaults.review.enabled: false` is a master switch: turning review off for the queue turns it off
- * for every todo, including one that still carries `reviewConfig.enabled: true` from before, because
- * a person who switched it off expects nothing to be reviewed afterwards. A per-item `false` still
- * wins over a queue `true`, so one todo can stay unreviewed while the queue reviews the rest.
- */
-export function resolveReview(
-  item: TodoItem,
-  queue: Pick<TodoQueue, 'defaults'>,
-  registry?: ProjectRegistry | null,
-): ResolvedReview {
-  const own = item.reviewConfig ?? {};
-  const shared = queue.defaults?.review ?? {};
-  const effective = resolveReviewer(registry, item, queue);
-  return {
-    enabled: shared.enabled === false ? false : own.enabled ?? shared.enabled ?? false,
-    rounds: own.rounds ?? shared.rounds ?? REVIEW_DEFAULT_ROUNDS,
-    agent: effective.agent,
-    model: effective.model,
-    effort: effective.effort,
-  };
-}
-
-/** The per-turn ceiling in seconds: the todo's flag, then the queue default, then 1800. */
-export function resolveTurnTimeoutSeconds(item: TodoItem, queue?: Pick<TodoQueue, 'defaults'>): number {
-  return item.reviewConfig?.turnTimeoutSeconds
-    ?? queue?.defaults?.review?.turnTimeoutSeconds
-    ?? REVIEW_DEFAULT_TURN_TIMEOUT_S;
-}
-
-/** The millisecond ceiling of one turn; a caller's explicit override wins over the configured value. */
-export function resolveReviewTimeoutMs(
-  item: TodoItem,
-  queue?: Pick<TodoQueue, 'defaults'>,
-  overrideMs?: number,
-): number {
-  if (overrideMs !== undefined && Number.isFinite(overrideMs) && overrideMs > 0) return Math.trunc(overrideMs);
-  return resolveTurnTimeoutSeconds(item, queue) * 1000;
-}
-
-/**
- * The furthest a turn may be extended by activity. A timeout below the small-timeout threshold is
- * kept as its own ceiling: a caller who asked for 60s never gets an hour of renewals.
- */
-export function reviewHardCapMs(timeoutMs: number, capMs = REVIEW_HARD_CAP_MS): number {
-  return timeoutMs < REVIEW_MIN_HARD_CAP_MS ? timeoutMs : Math.max(timeoutMs, capMs);
+  log(`todo #${item.id}: bỏ qua ${fields.join(', ')} (legacy) — model/effort đọc từ projects.yaml (runner:) và defaults lúc chạy`);
 }
 
 export function todosPath(home: string): string {
@@ -283,120 +207,6 @@ function parseFollowUps(value: unknown, where: string): TodoFollowUp[] {
   });
 }
 
-export function parseReviewRounds(value: unknown, where: string, min = REVIEW_MIN_ROUNDS): number {
-  if (typeof value !== 'number' || !Number.isInteger(value)
-    || value < min || value > REVIEW_MAX_ROUNDS) {
-    throw new Error(`${where} must be an integer between ${min} and ${REVIEW_MAX_ROUNDS}`);
-  }
-  return value;
-}
-
-/** A turn ceiling outside 60..7200 is a typo, so it is rejected instead of quietly replaced. */
-export function parseTurnTimeoutSeconds(value: unknown, where: string): number {
-  if (typeof value !== 'number' || !Number.isInteger(value)
-    || value < REVIEW_MIN_TURN_TIMEOUT_S || value > REVIEW_MAX_TURN_TIMEOUT_S) {
-    throw new Error(`${where} must be an integer number of seconds between ${REVIEW_MIN_TURN_TIMEOUT_S} and ${REVIEW_MAX_TURN_TIMEOUT_S}`);
-  }
-  return value;
-}
-
-/** Only the fields the YAML actually carries, so an untouched queue gains no empty block. */
-function parseReviewConfig(raw: unknown, where: string): ReviewConfig {
-  const o = asRecord(raw, where);
-  const out: ReviewConfig = {};
-  if (o.enabled !== undefined) {
-    if (typeof o.enabled !== 'boolean') throw new Error(`${where}.enabled must be true or false`);
-    out.enabled = o.enabled;
-  }
-  if (o.rounds !== undefined) out.rounds = parseReviewRounds(o.rounds, `${where}.rounds`);
-  if (o.agent !== undefined) out.agent = requiredString(o.agent, `${where}.agent`);
-  if (o.model !== undefined) out.model = optionalString(o.model);
-  if (o.effort !== undefined) out.effort = optionalString(o.effort);
-  if (o.turnTimeoutSeconds !== undefined) {
-    out.turnTimeoutSeconds = parseTurnTimeoutSeconds(o.turnTimeoutSeconds, `${where}.turnTimeoutSeconds`);
-  }
-  if (o.maxParallel !== undefined) {
-    out.maxParallel = parseMaxParallelReviews(o.maxParallel, `${where}.maxParallel`);
-  }
-  return out;
-}
-
-/** A review concurrency outside 1..10 is a typo, so it is rejected instead of clamped. */
-export function parseMaxParallelReviews(value: unknown, where: string): number {
-  if (typeof value !== 'number' || !Number.isInteger(value)
-    || value < REVIEW_MIN_MAX_PARALLEL || value > REVIEW_MAX_MAX_PARALLEL) {
-    throw new Error(`${where} must be an integer between ${REVIEW_MIN_MAX_PARALLEL} and ${REVIEW_MAX_MAX_PARALLEL}`);
-  }
-  return value;
-}
-
-function parseMail(raw: unknown, where: string): TodoMail {
-  const o = asRecord(raw, where);
-  const from = requiredString(o.from, `${where}.from`);
-  if (from !== 'main' && from !== 'reviewer') {
-    throw new Error(`${where}.from "${from}" is unknown (expected: main, reviewer)`);
-  }
-  const kind = requiredString(o.kind, `${where}.kind`) as TodoMailKind;
-  if (!TODO_MAIL_KINDS.includes(kind)) {
-    throw new Error(`${where}.kind "${kind}" is unknown (expected: ${TODO_MAIL_KINDS.join(', ')})`);
-  }
-  const blocking = o.blocking === undefined || o.blocking === null ? undefined : o.blocking;
-  if (blocking !== undefined && (typeof blocking !== 'number' || !Number.isInteger(blocking) || blocking < 0)) {
-    throw new Error(`${where}.blocking must be a non-negative integer`);
-  }
-  return {
-    at: requiredString(o.at, `${where}.at`),
-    from,
-    kind,
-    text: requiredString(o.text, `${where}.text`).slice(0, REVIEW_TEXT_MAX),
-    ...(blocking === undefined ? {} : { blocking }),
-  };
-}
-
-function parseReview(raw: unknown, where: string): TodoReview {
-  const o = asRecord(raw, where);
-  const state = requiredString(o.state, `${where}.state`) as ReviewState;
-  if (!REVIEW_STATES.includes(state)) {
-    throw new Error(`${where}.state "${state}" is unknown (expected: ${REVIEW_STATES.join(', ')})`);
-  }
-  // 0 means no round has run yet, so a review that never started still loads.
-  const round = o.round === undefined ? 0 : parseReviewRounds(o.round, `${where}.round`, 0);
-  // 0 means the record was written before attempts existed; it is still readable.
-  const attempt = o.attempt === undefined ? 0 : optionalCount(o.attempt, `${where}.attempt`);
-  if (o.messages !== undefined && !Array.isArray(o.messages)) {
-    throw new Error(`${where}.messages must be a list of mail`);
-  }
-  const messages = (o.messages ?? []).map((entry: unknown, i: number) => parseMail(entry, `${where}.messages[${i}]`));
-  const error = optionalString(o.error);
-  const reopen = o.reopen === true;
-  const mainTerminal = optionalString(o.mainTerminal);
-  const reviewerTerminal = optionalString(o.reviewerTerminal);
-  // The single handle is the older form of the same fact, so both read as one list.
-  const reviewerTerminals = [...new Set([
-    ...optionalStringList(o.reviewerTerminals, `${where}.reviewerTerminals`),
-    ...(reviewerTerminal ? [reviewerTerminal] : []),
-  ])];
-  const pid = o.pid === undefined ? undefined : optionalCount(o.pid, `${where}.pid`);
-  const startedAt = optionalString(o.startedAt);
-  const lastSeenAt = optionalString(o.lastSeenAt);
-  const logPath = optionalString(o.logPath);
-  return {
-    state,
-    round,
-    attempt: attempt ?? 0,
-    messages,
-    ...(error ? { error } : {}),
-    ...(reopen ? { reopen: true } : {}),
-    ...(mainTerminal ? { mainTerminal } : {}),
-    ...(reviewerTerminal ? { reviewerTerminal } : {}),
-    ...(reviewerTerminals.length ? { reviewerTerminals } : {}),
-    ...(pid === undefined ? {} : { pid }),
-    ...(startedAt ? { startedAt } : {}),
-    ...(lastSeenAt ? { lastSeenAt } : {}),
-    ...(logPath ? { logPath } : {}),
-  };
-}
-
 /** Collapse a prompt to one line; blank means "use the built-in default". */
 export function normalizeNotifyPrompt(value: string): string {
   return value.replace(/\s+/g, ' ').trim();
@@ -409,7 +219,7 @@ export function notifyPromptTemplate(value: unknown): string {
   return normalizeNotifyPrompt(value) || DEFAULT_NOTIFY_PROMPT;
 }
 
-function parseDefaults(raw: unknown, where: string): TodoDefaults {
+export function parseDefaults(raw: unknown, where: string): TodoDefaults {
   if (raw === undefined || raw === null) return { ...DEFAULT_DEFAULTS };
   const o = asRecord(raw, where);
   const agent = o.agent === undefined ? DEFAULT_AGENT : requiredString(o.agent, `${where}.agent`);
@@ -422,13 +232,14 @@ function parseDefaults(raw: unknown, where: string): TodoDefaults {
     if (typeof o.notifyPrompt !== 'string') throw new Error(`${where}.notifyPrompt must be a string`);
     notifyPrompt = normalizeNotifyPrompt(o.notifyPrompt) || undefined;
   }
+  const skill = parseOptionalSkillSpec(o.skill, `${where}.skill`);
   return {
     agent,
     model: optionalString(o.model),
     effort: optionalString(o.effort),
     ...(notifyThread ? { notifyThread } : {}),
     ...(notifyPrompt ? { notifyPrompt } : {}),
-    ...(o.review === undefined || o.review === null ? {} : { review: parseReviewConfig(o.review, `${where}.review`) }),
+    ...(skill ? { skill } : {}),
     ...(o.notify === undefined || o.notify === null ? {} : { notify: parseNotifyConfig(o.notify, `${where}.notify`) }),
   };
 }
@@ -473,8 +284,18 @@ function parseAgentSession(raw: unknown, where: string): TodoAgentSession {
   };
 }
 
+/**
+ * The keys `review`, `reviewConfig`, `reviewChannel` and `reviewOrcaSessionId` of an older queue are
+ * read only by `migrateLegacyReview` and are never written back.
+ */
 function parseItem(raw: unknown, where: string): TodoItem {
   const o = asRecord(raw, where);
+  const item = parseItemFields(o, where);
+  migrateLegacyReview(o, item);
+  return item;
+}
+
+function parseItemFields(o: Record<string, unknown>, where: string, onWarn?: (msg: string) => void): TodoItem {
   const id = o.id;
   if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) throw new Error(`${where}.id must be a positive integer`);
   const state = requiredString(o.state, `${where}.state`) as TodoState;
@@ -482,10 +303,6 @@ function parseItem(raw: unknown, where: string): TodoItem {
     throw new Error(`${where}.state "${state}" is unknown (expected: ${TODO_STATES.join(', ')})`);
   }
   const notifyThread = optionalString(o.notifyThread);
-  const reviewOrcaSessionId = optionalString(o.reviewOrcaSessionId);
-  const reviewConfig = o.reviewConfig === undefined ? null : parseReviewConfig(o.reviewConfig, `${where}.reviewConfig`);
-  const review = o.review === undefined ? null : parseReview(o.review, `${where}.review`);
-  const reviewChannel = parseReviewChannel(o.reviewChannel, `${where}.reviewChannel`);
   const notifyError = optionalString(o.notifyError);
   const notifyAttempts = optionalCount(o.notifyAttempts, `${where}.notifyAttempts`);
   const lastNotifyAt = optionalString(o.lastNotifyAt);
@@ -498,9 +315,14 @@ function parseItem(raw: unknown, where: string): TodoItem {
   const stopEligibleAt = optionalString(o.stopEligibleAt);
   const stoppedAt = optionalString(o.stoppedAt);
   const priority = typeof o.priority === 'number' && Number.isFinite(o.priority) ? o.priority : undefined;
-  const preview = parsePreviewData(o.preview, `${where}.preview`);
+  const preview = parsePreviewData(o.preview, `${where}.preview`, onWarn);
   const closedAt = optionalString(o.closedAt);
   const closed = parseClosed(o.closed, `${where}.closed`);
+  const skill = parseOptionalSkillSpec(o.skill, `${where}.skill`);
+  // Written by intec itself at dispatch; read loosely so a hand edit never blocks the queue.
+  const ranSkill = optionalString(o.ranSkill);
+  const warning = optionalString(o.warning);
+  const legacyReviewer = parseLegacyReviewer(o.legacyReviewer);
   return {
     id,
     projects: stringList(o.projects, `${where}.projects`),
@@ -528,10 +350,6 @@ function parseItem(raw: unknown, where: string): TodoItem {
     ...(lastNotifyAt ? { lastNotifyAt } : {}),
     ...(notifyGaveUp ? { notifyGaveUp } : {}),
     ...(notifyGaveUpKey ? { notifyGaveUpKey } : {}),
-    ...(reviewOrcaSessionId ? { reviewOrcaSessionId } : {}),
-    ...(reviewConfig && Object.keys(reviewConfig).length ? { reviewConfig } : {}),
-    ...(review ? { review } : {}),
-    ...(reviewChannel ? { reviewChannel } : {}),
     ...(verify ? { verify } : {}),
     ...(verifySlot === undefined ? {} : { verifySlot }),
     ...(verifyOut ? { verifyOut } : {}),
@@ -542,7 +360,78 @@ function parseItem(raw: unknown, where: string): TodoItem {
     ...(closedAt ? { closedAt } : {}),
     ...(closed.length ? { closed } : {}),
     ...(preview ? { preview } : {}),
+    ...(skill ? { skill } : {}),
+    ...(ranSkill ? { ranSkill } : {}),
+    ...(warning ? { warning } : {}),
+    ...(legacyReviewer ? { legacyReviewer } : {}),
   };
+}
+
+/**
+ * {@link parseItem} for readers that must never lose a todo the strict parser refuses: an unknown
+ * state (written by a newer intec) is kept as it is, missing required text gets a placeholder, and
+ * a field that does not parse is dropped with a warning. Every other field is read exactly as the
+ * store reads it, so a reader that saves the queue back writes no less than `loadTodos` would.
+ * Returns null, with a warning, for an entry without a usable id.
+ */
+export function parseItemTolerant(raw: unknown, where: string, onWarn: (msg: string) => void = () => {}): TodoItem | null {
+  const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+  if (!o || typeof o.id !== 'number' || !Number.isInteger(o.id) || o.id <= 0) {
+    onWarn(`${where} missing valid numeric id`);
+    return null;
+  }
+  const rawState = typeof o.state === 'string' ? o.state : 'ready';
+  const knownState = TODO_STATES.includes(rawState as TodoState);
+  if (!knownState) onWarn(`${where} (#${o.id}) has unknown state "${rawState}"`);
+  const nonEmpty = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
+  // Values the strict parser always accepts; everything else is read from the entry itself.
+  const core: Record<string, unknown> = {
+    id: o.id,
+    state: knownState ? rawState : 'ready',
+    agent: nonEmpty(o.agent) ? o.agent : DEFAULT_AGENT,
+    name: nonEmpty(o.name) ? o.name : `todo-${o.id}`,
+    brief: nonEmpty(o.brief) ? o.brief : '-',
+    projects: Array.isArray(o.projects) ? o.projects.filter((p): p is string => typeof p === 'string') : [],
+    after: Array.isArray(o.after) ? o.after.filter((n): n is number => Number.isInteger(n) && (n as number) > 0) : [],
+  };
+  let item: TodoItem;
+  const warnings: string[] = [];
+  try {
+    item = parseItemFields({ ...o, ...core }, where, (msg) => warnings.push(msg));
+    for (const msg of warnings) onWarn(msg);
+  } catch {
+    // Find the fields that fail on their own; only those are dropped.
+    const fields: Record<string, unknown> = { ...core };
+    let rawSkill: string | undefined;
+    for (const [key, value] of Object.entries(o)) {
+      if (key in core) continue;
+      try {
+        parseItemFields({ ...core, [key]: value }, where);
+        fields[key] = value;
+      } catch (e) {
+        // A skill the person pinned is kept as written: dropping it would silently run the
+        // configured skill after the next save. The strict reader still refuses it, so dispatch
+        // reports the bad value instead of running it.
+        if (key === 'skill' && typeof value === 'string') {
+          rawSkill = value;
+          onWarn(`${errorText(e)}; kept as written`);
+        } else {
+          onWarn(`${errorText(e)}; field ignored`);
+        }
+      }
+    }
+    try {
+      item = parseItemFields(fields, where, onWarn);
+    } catch (e) {
+      onWarn(`${errorText(e)}; keeping only the core fields`);
+      item = parseItemFields(core, where);
+    }
+    if (rawSkill !== undefined) item.skill = rawSkill;
+  }
+  item.state = rawState as TodoState;
+  item.brief = typeof o.brief === 'string' ? o.brief : '';
+  migrateLegacyReview(o, item);
+  return item;
 }
 
 /** `HH:MM-HH:MM` on a 24-hour clock; the same shape the Settings field and `--window` accept. */
@@ -570,7 +459,7 @@ export function parseTimerWindow(value: unknown, where: string): string | undefi
 }
 
 /** Only the fields the YAML actually carries, so an untouched queue gains no empty block. */
-function parseTimer(raw: unknown, where: string): TodoTimer {
+export function parseTimer(raw: unknown, where: string): TodoTimer {
   const o = asRecord(raw, where);
   const out: TodoTimer = {};
   if (o.intervalSeconds !== undefined && o.intervalSeconds !== null) {
@@ -614,7 +503,7 @@ export function isWithinWindow(window: string, date: Date): boolean {
   return now >= start || now < end;
 }
 
-function parsePaused(raw: unknown): QueuePausedState | undefined {
+export function parsePaused(raw: unknown): QueuePausedState | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const o = raw as Record<string, unknown>;
   const global = o.global === true;
@@ -689,10 +578,6 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.lastNotifyAt ? { lastNotifyAt: item.lastNotifyAt } : {}),
     ...(item.notifyGaveUp ? { notifyGaveUp: item.notifyGaveUp } : {}),
     ...(item.notifyGaveUpKey ? { notifyGaveUpKey: item.notifyGaveUpKey } : {}),
-    ...(item.reviewOrcaSessionId ? { reviewOrcaSessionId: item.reviewOrcaSessionId } : {}),
-    ...(item.reviewConfig && Object.keys(item.reviewConfig).length ? { reviewConfig: item.reviewConfig } : {}),
-    ...(item.review ? { review: serializeReview(item.review) } : {}),
-    ...(item.reviewChannel ? { reviewChannel: item.reviewChannel } : {}),
     ...(item.verify ? { verify: item.verify } : {}),
     ...(item.verifySlot === undefined ? {} : { verifySlot: item.verifySlot }),
     ...(item.verifyOut ? { verifyOut: item.verifyOut } : {}),
@@ -701,41 +586,11 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.stoppedAt ? { stoppedAt: item.stoppedAt } : {}),
     ...(item.priority === undefined ? {} : { priority: item.priority }),
     ...(item.preview ? { preview: serializePreviewData(item.preview) } : {}),
+    ...(item.skill ? { skill: item.skill } : {}),
+    ...(item.ranSkill ? { ranSkill: item.ranSkill } : {}),
+    ...(item.warning ? { warning: item.warning } : {}),
+    ...(item.legacyReviewer ? { legacyReviewer: item.legacyReviewer } : {}),
   };
-}
-
-function serializeReview(review: TodoReview): Record<string, unknown> {
-  return {
-    state: review.state,
-    round: review.round,
-    attempt: review.attempt,
-    messages: review.messages.map((mail) => ({
-      at: mail.at,
-      from: mail.from,
-      kind: mail.kind,
-      text: mail.text,
-      ...(mail.blocking === undefined ? {} : { blocking: mail.blocking }),
-    })),
-    ...(review.error ? { error: review.error } : {}),
-    ...(review.reopen ? { reopen: true } : {}),
-    ...(review.mainTerminal ? { mainTerminal: review.mainTerminal } : {}),
-    ...(review.reviewerTerminal ? { reviewerTerminal: review.reviewerTerminal } : {}),
-    ...(review.reviewerTerminals?.length ? { reviewerTerminals: review.reviewerTerminals } : {}),
-    ...(review.pid === undefined ? {} : { pid: review.pid }),
-    ...(review.startedAt ? { startedAt: review.startedAt } : {}),
-    ...(review.lastSeenAt ? { lastSeenAt: review.lastSeenAt } : {}),
-    ...(review.logPath ? { logPath: review.logPath } : {}),
-  };
-}
-
-/** Only a channel name the queue format knows survives; anything else is treated as not recorded. */
-function parseReviewChannel(raw: unknown, where: string): ReviewChannel | null {
-  if (raw === undefined || raw === null) return null;
-  const o = asRecord(raw, where);
-  if (!REVIEW_VIAS.includes(o.via as ReviewVia)) {
-    throw new Error(`${where}.via "${String(o.via)}" is unknown (expected: ${REVIEW_VIAS.join(', ')})`);
-  }
-  return { via: o.via as ReviewVia, source: optionalString(o.source) };
 }
 
 /** Only the fields the YAML carries survive, so an untouched item gains no empty block. */
@@ -819,7 +674,7 @@ export function withLock<T>(home: string, mutate: () => T, log?: (line: string) 
 }
 
 /**
- * A notify record or a review conclusion runs after the news already exists, so it waits a moment
+ * A notify record runs after the news already exists, so it waits a moment
  * for a busy queue instead of dropping what it learned. Only contention retries; every other error
  * is real. The first retry is logged once, so a slow recording explains itself.
  */
@@ -965,13 +820,6 @@ export function shortHash(value: string, chars = 8): string {
   return createHash('sha1').update(value).digest('hex').slice(0, chars);
 }
 
-/** Review enablement stays on the queue, so notifications read the same source as the dispatcher. */
-export function reviewEnabled(item: TodoItem, queue: Pick<TodoQueue, 'defaults'>): boolean {
-  // One source of truth with the dispatcher: the queue master switch also silences `done` news.
-  return resolveReview(item, queue).enabled;
-}
-
-
 /** A new attempt is unverified work: the old conclusion must never make it `done` (R8). */
 export function clearVerifyResult(item: TodoItem): void {
   item.verify = undefined;
@@ -984,33 +832,9 @@ export function readBriefFile(home: string, file: string): string {
   return file === '-' ? fs.readFileSync(0, 'utf-8') : fs.readFileSync(expandHome(file, home), 'utf-8');
 }
 
-/** One review at a time per todo, without holding the queue lock while Orca works. */
-export function reviewLockPath(home: string, id: number): string {
-  return path.join(home, '.config', 'intec', `review-${id}.lock`);
-}
-
 /** `Atomics.wait` blocks this short-lived CLI pass; no timers are needed and nothing is async. */
 export function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 
-/**
- * Closes a review that never concluded: `queued` and `running` become `idle`, the process pointers
- * go, and the mail/round/attempt history stays. Returns the state it replaced, or null when the
- * review was already settled (`agreed`, `blocked`, `idle`) or never existed.
- */
-export function settleOpenReview(item: TodoItem): ReviewState | null {
-  const review = item.review;
-  if (!review || (review.state !== 'queued' && review.state !== 'running')) return null;
-  const previous = review.state;
-  review.state = 'idle';
-  delete review.pid;
-  delete review.error;
-  return previous;
-}
-
-/** The keys a reviewer model may come from, named when none of them has a value. */
-export const REVIEW_MODEL_KEYS: readonly string[] = [
-  'review.model (projects.yaml)', 'defaults.review.model', 'runner.model (projects.yaml)', 'defaults.model',
-];

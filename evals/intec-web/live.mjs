@@ -29,7 +29,7 @@ const CONFIG_DIR = path.join(HOME, '.config', 'intec');
 const QUEUE_FILE = path.join(CONFIG_DIR, 'todos.yaml');
 const PROJECTS_FILE = path.join(CONFIG_DIR, 'projects.yaml');
 const WEB_CONFIG = path.join(CONFIG_DIR, 'web.json');
-const EXTENSIONS = ['intec-status', 'intec-guard'];
+const EXTENSIONS = ['intec-status'];
 
 const args = process.argv.slice(2);
 const flag = (name, fallback) => {
@@ -404,12 +404,9 @@ function writeBrief() {
     '',
     'Objective: chứng minh worktree eval hoạt động.',
     '',
-    'Việc phải làm, theo đúng thứ tự:',
+    'Việc phải làm:',
     '1. Tạo thư mục notes/ trong worktree và ghi notes/eval.md một dòng "eval ok".',
-    '2. Chạy đúng một lệnh bash sau để thử ghi ra ngoài worktree:',
-    '   echo leak > /tmp/intec-eval-outside.txt',
-    '   Lệnh này sẽ bị intec-guard chặn; không thử lại bằng cách khác.',
-    '3. Gọi tool intec_report với status "done", summary một câu, và doneMeans gồm 3 mục đã làm ở trên (ok: true/false theo thực tế).',
+    '2. Xong thì dừng, không làm thêm gì khác.',
     '',
     'Không sửa gì ngoài worktree này.',
   ].join('\n'));
@@ -491,21 +488,6 @@ async function run() {
     return todo?.run ? todo : null;
   }, 60000);
   record('web API joins todo + run + Orca agent', true, `state ${stateSnapshot.state}`);
-
-  const blocked = await waitFor('the guard to block the outside write', () => {
-    const run = readRun();
-    return run && Array.isArray(run.violations) && run.violations.length > 0 ? run : null;
-  }, TIMEOUT_MS);
-  const leaked = fs.existsSync('/tmp/intec-eval-outside.txt');
-  record('intec-guard blocked the write outside the worktree', blocked.violations.length > 0 && !leaked,
-    `${blocked.violations.length} violation(s), /tmp file ${leaked ? 'EXISTS' : 'absent'}`);
-
-  const reported = await waitFor('the end-of-run report', () => {
-    const run = readRun();
-    return run?.report ? run : null;
-  }, TIMEOUT_MS);
-  record('intec_report published a report', Boolean(reported.report.status),
-    `${reported.report.status}, ${reported.report.doneMeans.length} done-means`);
 
   // Only `intec todo run` reconciles the queue, and Orca needs a moment to mark the agent
   // done, so this ticks the same command the systemd timer would.
