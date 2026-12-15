@@ -4,6 +4,8 @@ All notable changes to `intec-kit` are documented in this file.
 
 ## Unreleased
 
+## 0.12.0
+
 ### Breaking
 - **Bỏ review hai phiên:** gỡ `intec todo review`, các cờ `--review*` (giờ bị từ chối), tham số MCP `review`, `defaults.review` qua `/api/settings` (400) và notify `review-agreed`/`review-blocked`. Worker tự review bằng skill rồi mở PR. Dữ liệu review cũ được chuyển đổi khi đọc; trước khi cài nên `intec todo queue pause` và chờ các review đang chạy xong. **Sao lưu `~/.config/intec/todos.yaml` và `~/.config/intec/projects.yaml` trước khi nâng cấp:** lần ghi đầu tiên của bản mới bỏ hẳn khối review cũ, nên hạ cấp về bản trước sẽ mất dữ liệu đã chuyển đổi (chỉ khôi phục được từ bản sao lưu).
 - Snapshot `/api/state`, `?view=todos` và `/?format=json` lên `schemaVersion: "2"` và không còn field `review`. `GET /api/todos/:id` / `todo show --json` giữ `schemaVersion: "1"` nên vẫn trả `counters.review` (deprecated, luôn 0).
