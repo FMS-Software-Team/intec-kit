@@ -12,8 +12,8 @@ import {
 import type { PreviewData } from './preview-lifecycle.js';
 import { redactSecrets } from './preview-redact.js';
 import {checkPreviewDiskPreflight, 
-  DEFAULT_SLICE_CGROUP_PATH, DEFAULT_SLICE_MEMORY_MAX_BYTES, type DockerDiskInfo,listRunningPreviewTodoContainers,
-  measureDockerDisk, readBuildDurations, readSliceStatus, 
+  DEFAULT_SLICE_MEMORY_MAX_BYTES, type DockerDiskInfo,listRunningPreviewTodoContainers,
+  measureDockerDisk, readBuildDurations, readSliceStatus, resolveSliceCgroupPath, 
 } from './preview-stats.js';
 import type { StatfsFn } from './verify.js';
 
@@ -317,7 +317,7 @@ export function buildPilotReport(opts: BuildPilotReportOptions): PilotReport {
   const disk = opts.disk ?? measureDockerDisk({ floorGb: opts.floorGb, runner, statfs: opts.statfs });
   const pre = checkPreviewDiskPreflight({ freeGb: disk.freeGb, floorGb: opts.floorGb, imageSizeGb: images.maxSizeGb ?? 0 });
 
-  const cgroupPath = opts.cgroupPath ?? DEFAULT_SLICE_CGROUP_PATH;
+  const cgroupPath = opts.cgroupPath ?? resolveSliceCgroupPath();
   const slice = readSliceStatus({ cgroupPath, runner });
   const sliceMaxGb = round1((slice.memoryMaxBytes || DEFAULT_SLICE_MEMORY_MAX_BYTES) / GB);
   const peak = slice.status === 'active' ? readSlicePeakBytes(cgroupPath) : null;

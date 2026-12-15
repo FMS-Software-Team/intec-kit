@@ -434,6 +434,11 @@ CPUQuota=300%
 TasksMax=2048
 ```
 
+Because systemd maps dashes in slice names to hierarchy, `intec-preview.slice` lives at
+`/sys/fs/cgroup/intec.slice/intec-preview.slice/` (the parent `intec.slice` is created automatically).
+The dashboard only treats the slice as active when `memory.current` exists and `memory.max` is a
+finite value: a transient slice with `MemoryMax=infinity` still reports `degraded`.
+
 ### Monitoring, Disk Delta & Port Band
 
 - **`docker stats` ring:** Polled every **15 seconds** for running preview containers, stored in a **10-minute per-todo RAM ring buffer**. `/api/capacity` exposes the latest sample, 10-minute max, `memory.current` from `intec-preview.slice`, and `75%` (yellow) / `90%` (red) warning levels. Dead/exited containers return `null` without HTTP errors.

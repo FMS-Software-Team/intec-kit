@@ -290,7 +290,43 @@ export class PreviewStatsCollector {
 export const DEFAULT_SLICE_MEMORY_HIGH_BYTES = 9 * 1024 ** 3;
 export const DEFAULT_SLICE_MEMORY_MAX_BYTES = 10 * 1024 ** 3;
 export const DEFAULT_SLICE_CPU_QUOTA_PCT = 300;
-export const DEFAULT_SLICE_CGROUP_PATH = '/sys/fs/cgroup/intec-preview.slice/memory.current';
+export const DEFAULT_SLICE_NAME = 'intec-preview.slice';
+export const DEFAULT_SLICE_CGROUP_ROOT = '/sys/fs/cgroup';
+// systemd encodes dashes in slice names as hierarchy: intec-preview.slice lives
+// under intec.slice, not at the cgroup root.
+export const DEFAULT_SLICE_CGROUP_PATH = path.join(
+  DEFAULT_SLICE_CGROUP_ROOT,
+  'intec.slice',
+  'intec-preview.slice',
+  'memory.current',
+);
+
+/** Candidate cgroup v2 paths for a systemd slice: hierarchical path first, then a flat fallback. */
+export function sliceCgroupCandidatePaths(
+  sliceName = DEFAULT_SLICE_NAME,
+  cgroupRoot = DEFAULT_SLICE_CGROUP_ROOT,
+): string[] {
+  const base = sliceName.replace(/\.slice$/, '');
+  const prefixes: string[] = [];
+  let acc = '';
+  for (const part of base.split('-')) {
+    acc = acc ? `${acc}-${part}` : part;
+    prefixes.push(`${acc}.slice`);
+  }
+  const hierarchical = path.join(cgroupRoot, ...prefixes, 'memory.current');
+  const flat = path.join(cgroupRoot, `${base}.slice`, 'memory.current');
+  return hierarchical === flat ? [hierarchical] : [hierarchical, flat];
+}
+
+export function resolveSliceCgroupPath(
+  sliceName = DEFAULT_SLICE_NAME,
+  cgroupRoot = DEFAULT_SLICE_CGROUP_ROOT,
+): string {
+  const candidates = sliceCgroupCandidatePaths(sliceName, cgroupRoot);
+  return candidates.find((candidate) => fs.existsSync(candidate))
+    ?? candidates.find((candidate) => fs.existsSync(path.dirname(candidate)))
+    ?? DEFAULT_SLICE_CGROUP_PATH;
+}
 
 export interface SliceStatus {
   name: string;
@@ -310,9 +346,9 @@ export function readSliceStatus(opts: {
   memoryMaxBytes?: number;
   cpuQuotaPct?: number;
 } = {}): SliceStatus {
-  const cgroupPath = opts.cgroupPath ?? DEFAULT_SLICE_CGROUP_PATH;
-  const memoryHighBytes = opts.memoryHighBytes ?? DEFAULT_SLICE_MEMORY_HIGH_BYTES;
-  const memoryMaxBytes = opts.memoryMaxBytes ?? DEFAULT_SLICE_MEMORY_MAX_BYTES;
+  const cgroupPath = opts.cgroupPath ?? resolveSliceCgroupPath();
+  let memoryHighBytes = opts.memoryHighBytes ?? DEFAULT_SLICE_MEMORY_HIGH_BYTES;
+  let memoryMaxBytes = opts.memoryMaxBytes ?? DEFAULT_SLICE_MEMORY_MAX_BYTES;
   const cpuQuotaPct = opts.cpuQuotaPct ?? DEFAULT_SLICE_CPU_QUOTA_PCT;
 
   let cgroupDriver = opts.cgroupDriver;
@@ -346,6 +382,36 @@ export function readSliceStatus(opts: {
   }
 
   try {
+    const dir = path.dirname(cgroupPath);
+    // Docker/systemd can create a transient slice with MemoryMax=infinity. That
+    // is not the capped Tier 1 slice, so keep reporting degraded until a real
+    // unit sets a finite memory.max.
+    if (opts.memoryMaxBytes === undefined) {
+      const maxPath = path.join(dir, 'memory.max');
+      if (fs.existsSync(maxPath)) {
+        const rawMax = fs.readFileSync(maxPath, 'utf-8').trim();
+        if (rawMax === 'max') {
+          return {
+            name: 'intec-preview.slice',
+            status: 'none',
+            memoryCurrentBytes: null,
+            memoryHighBytes,
+            memoryMaxBytes,
+            cpuQuotaPct,
+            warnLevel: 'ok',
+          };
+        }
+        const parsedMax = Number(rawMax);
+        if (Number.isFinite(parsedMax) && parsedMax > 0) memoryMaxBytes = parsedMax;
+      }
+    }
+    if (opts.memoryHighBytes === undefined) {
+      const highPath = path.join(dir, 'memory.high');
+      if (fs.existsSync(highPath)) {
+        const parsedHigh = Number(fs.readFileSync(highPath, 'utf-8').trim());
+        if (Number.isFinite(parsedHigh) && parsedHigh > 0) memoryHighBytes = parsedHigh;
+      }
+    }
     const raw = fs.readFileSync(cgroupPath, 'utf-8').trim();
     const bytes = Number(raw);
     if (!Number.isFinite(bytes) || bytes < 0) {
