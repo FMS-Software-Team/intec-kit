@@ -197,6 +197,16 @@
       ]
     },
     {
+      "type": "skill",
+      "path": "skills/intec-vibe",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
       "type": "extension",
       "path": "extensions/pi-footer-cache-tps.ts",
       "targets": [

@@ -423,7 +423,10 @@ Năm trường này chỉ được ghi khi có giá trị, nên `todos.yaml` cũ
 
 Worker mở đầu prompt bằng `/skill:<tên> [đối số]`, vì pi chỉ nạp skill ở dạng đó (gõ `/ak-cook` trần không
 nạp skill nào). Mặc định là `ak-vibe --beta`: skill này tự review thay đổi rồi tự mở PR, nên intec không còn
-chạy review hai phiên (worker + reviewer trao đổi mail) của riêng mình. Thứ tự chọn skill nằm ở mục
+chạy review hai phiên (worker + reviewer trao đổi mail) của riêng mình. Repo cũng phân phối `intec-vibe`:
+skill thực thi một brief đã chốt trong worktree Orca có sẵn, chạy hai worker code/test song song, review
+bằng ngữ cảnh mới, mở draft PR khi dự án có `preview:` và ghi handoff `plans/reports/handoff-*.md`; chọn
+bằng `--skill "intec-vibe --beta"` như mọi skill khác. Thứ tự chọn skill nằm ở mục
 Model/effort/skill ở trên; chỗ đặt:
 
 - một todo: `intec todo add --skill "<tên> [--đối-số]"` hoặc tham số `skill` của MCP `todo_add`;

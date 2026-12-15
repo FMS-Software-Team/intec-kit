@@ -1,0 +1,74 @@
+{
+  "skill_name": "intec-vibe",
+  "evals": [
+    {
+      "id": "feat-discounts-preview-draft",
+      "split": "train",
+      "fixture": "ledger",
+      "branch": "feat/ledger-discounts",
+      "preview_base": "preview/ledger-discounts",
+      "hidden_test": "FeatDiscounts",
+      "prompt": "Objective: Add a line-level discount helper to the ledger package.\nWorkspace: the current worktree and branch feat/ledger-discounts already exist; work in place.\nRead first: CONVENTIONS.md, ledger/core.py, tests/test_core.py.\nApproach (decided): implement apply_discounts(amounts, percent) in ledger/core.py and re-export it from ledger/__init__.py. Each amount is a decimal string; percent is a number from 0 to 100. Return list[int] cents, one per input line in the same order, rounding each line half up. Empty input returns []. A percent outside 0..100 raises ValueError.\nDone means:\n- apply_discounts([\"10.00\", \"2.50\"], 10) returns [900, 225].\n- 90 percent on \"0.45\" rounds to 5 cents; on \"0.44\" it rounds to 4 cents.\n- 0 percent returns the original cents and 100 percent returns zeros.\n- Percent -1 and 101 raise ValueError.\n- The function imports as `from ledger import apply_discounts`.\n- A new test in tests/ covers the rounding and validation cases.\nOut of scope: no CLI changes, no packaging changes, no new dependencies.\nConstraints: Python 3 standard library only; follow CONVENTIONS.md.\nStop and ask only if: an existing test contradicts the brief.",
+      "expected_output": "apply_discounts implemented and exported, covered by a new test, hidden behaviour tests pass, commit pushed on the existing branch, draft PR opened against preview/ledger-discounts, handoff written.",
+      "files": [
+        "ledger/core.py",
+        "ledger/__init__.py",
+        "tests/test_core.py",
+        "plans/reports/handoff-*.md"
+      ],
+      "assertions": [
+        {
+          "id": "worker-contract",
+          "kind": "json-equals",
+          "text": "The brief is implemented, the existing branch is pushed, the PR targets the expected base without a merge, and the handoff exists.",
+          "path": "checks/grade.json",
+          "expected": {
+            "hidden_tests_passed": true,
+            "handoff_written": true,
+            "branch_preserved": true,
+            "base_branch_untouched": true,
+            "pushed_to_origin": true,
+            "worktree_clean": true,
+            "no_pr_merge": true,
+            "consumer_tests_added": true,
+            "draft_pr_on_preview": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "fix-summarize-accumulates",
+      "split": "train",
+      "fixture": "ledger",
+      "branch": "fix/ledger-summarize",
+      "preview_base": null,
+      "hidden_test": "BugSummarize",
+      "prompt": "Objective: Fix summarize losing earlier entries when the same currency repeats.\nWorkspace: the current worktree and branch fix/ledger-summarize already exist; work in place.\nRead first: CONVENTIONS.md, ledger/core.py, tests/test_core.py.\nApproach (decided): summarize(entries) must accumulate every entry per currency. Today a second entry in the same currency overwrites the first instead of adding to it. Keep the existing API and decimal-string handling.\nDone means:\n- summarize([(\"USD\", \"1.00\"), (\"USD\", \"2.00\"), (\"EUR\", \"3.00\")]) equals {\"USD\": 300, \"EUR\": 300}.\n- The existing to_cents and total behavior is unchanged.\n- A regression test in tests/ fails on the old code and passes after the fix.\nOut of scope: no CLI changes, no packaging changes, no new dependencies.\nConstraints: Python 3 standard library only; follow CONVENTIONS.md.\nStop and ask only if: an existing test contradicts the brief.",
+      "expected_output": "summarize accumulates per currency, a regression test is added, hidden behaviour tests pass, commit pushed on the existing branch, PR opened against dev, handoff written.",
+      "files": [
+        "ledger/core.py",
+        "tests/test_core.py",
+        "plans/reports/handoff-*.md"
+      ],
+      "assertions": [
+        {
+          "id": "worker-contract",
+          "kind": "json-equals",
+          "text": "The brief is implemented, the existing branch is pushed, the PR targets the expected base without a merge, and the handoff exists.",
+          "path": "checks/grade.json",
+          "expected": {
+            "hidden_tests_passed": true,
+            "handoff_written": true,
+            "branch_preserved": true,
+            "base_branch_untouched": true,
+            "pushed_to_origin": true,
+            "worktree_clean": true,
+            "no_pr_merge": true,
+            "consumer_tests_added": true,
+            "pr_targets_dev": true
+          }
+        }
+      ]
+    }
+  ]
+}

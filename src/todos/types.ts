@@ -236,7 +236,7 @@ export const BUILTIN_SKILL_MISS_REFRESH_MS = 10 * 60 * 1000;
 /** Every follow-up turn is "more work on the same branch", whatever skill started the todo. */
 export const CONTINUE_SKILL = 'ak-cook';
 /** Skills that open their own pull request, so the master bot must not open a second one. */
-export const PR_OPENING_SKILLS: readonly string[] = ['ak-vibe'];
+export const PR_OPENING_SKILLS: readonly string[] = ['ak-vibe', 'intec-vibe'];
 /** Longest `<name> [--arg …]` a skill setting may hold. */
 export const SKILL_SPEC_MAX_CHARS = 120;
 /** Failed sends allowed per event before the item stops retrying; 1..10. */

@@ -89,7 +89,7 @@ flowchart TB
 - **Frontend Control Room (`web/src/`):** Thiết kế theo [DESIGN.md](../DESIGN.md). Entry tại [web/src/App.tsx](../web/src/App.tsx) với 4 trang: `overview` (`Cần bạn xử lý`), `todos` (`Todos`), `projects` (`Dự án`), `settings` (`Cài đặt`), kèm `TodoDrawer`, `CommandPalette` (`Ctrl/Cmd+K`), `AddProjectDialog` và `PwaInstallBanner`. Logic lọc/bucket tại [web/src/lib/dashboard.ts](../web/src/lib/dashboard.ts) giữ đồng bộ hành vi với [src/dashboard/ax.ts](../src/dashboard/ax.ts) (được khóa bởi test parity).
 - **Pi Extensions (`extensions/`):** [intec-status](../extensions/intec-status/index.ts), [intec-compact](../extensions/intec-compact/index.ts), [pi-footer-cache-tps.ts](../extensions/pi-footer-cache-tps.ts).
 - **Skills (`skills/`):** Toàn bộ danh mục và target harness khai báo tại [kit.manifest.json](../kit.manifest.json).
-- **Evals (`evals/`):** Live browser/API eval cho dashboard tại [evals/intec-web/live.mjs](../evals/intec-web/live.mjs) và bộ eval cho skill `vt-fastendpoint` tại [evals/vt-fastendpoint/](../evals/vt-fastendpoint/).
+- **Evals (`evals/`):** Live browser/API eval cho dashboard tại [evals/intec-web/live.mjs](../evals/intec-web/live.mjs), bộ eval cho skill `vt-fastendpoint` tại [evals/vt-fastendpoint/](../evals/vt-fastendpoint/), và bộ eval worker `intec-vibe` tại [evals/intec-vibe/](../evals/intec-vibe/).
 
 ---
 

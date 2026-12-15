@@ -3287,15 +3287,20 @@ describe('notify for a worker that opened its own PR', () => {
     state: 'done', branch: `feat/job-${id}`, notifyThread: 'thread-1', ...overrides,
   });
 
-  it('marks only the vibe todo of a merged message, with one shared footer', () => {
-    seed([doneItem(1, { ranSkill: 'ak-vibe --beta' }), doneItem(2, { ranSkill: 'ak-cook' })]);
+  it('marks only the PR-opening skill todos of a merged message, with one shared footer', () => {
+    seed([
+      doneItem(1, { ranSkill: 'ak-vibe --beta' }),
+      doneItem(2, { ranSkill: 'ak-cook' }),
+      doneItem(3, { ranSkill: 'intec-vibe --beta' }),
+    ]);
     const queue = loadTodos(home);
     const text = buildNotificationText(pendingNotifications(queue), resolveNotifyPrompt(queue));
     const lines = text.split('\n');
     expect(lines[0]).toBe('[intec todo] #1 done · worker đã mở PR (không tạo PR mới) · be · branch feat/job-1');
     expect(lines[1]).toBe('#2 done · be · branch feat/job-2');
-    expect(lines).toHaveLength(3);
-    expect(lines[2]).toBe(DEFAULT_NOTIFY_PROMPT);
+    expect(lines[2]).toBe('#3 done · worker đã mở PR (không tạo PR mới) · be · branch feat/job-3');
+    expect(lines).toHaveLength(4);
+    expect(lines[3]).toBe(DEFAULT_NOTIFY_PROMPT);
     expect(DEFAULT_NOTIFY_PROMPT).toContain('worker đã mở PR');
     expect(DEFAULT_NOTIFY_PROMPT).not.toMatch(/review-agreed|review-blocked/);
   });
