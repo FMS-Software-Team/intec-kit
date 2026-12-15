@@ -45,12 +45,14 @@ Supported error `code` values and HTTP status mapping:
 | --- | --- | --- |
 | `BAD_REQUEST` | `400` | Invalid JSON body, invalid numeric `:id`/`round`, path traversal attempt (`../`) |
 | `UNAUTHORIZED` | `401` | Missing or expired Dashboard session cookie |
-| `NOT_FOUND` | `404` | Unknown todo id, missing preview log for requested round |
+| `NOT_FOUND` | `404` | Unknown todo id, missing preview log for requested round, unmatched authenticated `GET /api/*` or `/api` path |
 | `INVALID_TRANSITION` | `409` / `400` | Disallowed lifecycle state transition |
 | `CONFLICT` | `409` | Digest mismatch (`x-intec-image-digest`), concurrent lock conflict |
 | `INTERNAL_ERROR` | `500` | Unexpected I/O or runtime failure |
 
 *(Legacy action routes `/api/todos/:id/approve`, `/cancel`, `/retry`, `/send` preserve `{ "ok": false, "error": "<string>" }` for backward compatibility.)*
+
+Unmatched authenticated `GET /api/*` (and exact `/api`) paths return this structured `404 NOT_FOUND` error instead of the SPA `index.html` or a plain-text 404. Unauthenticated requests behave as described under Authentication & Authorization above, and non-GET unmatched paths keep their existing responses.
 
 ---
 

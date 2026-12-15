@@ -820,6 +820,32 @@ describe('http surface', () => {
     expect(missing.status).toBe(404);
   });
 
+  it('returns JSON 404 instead of the SPA page for unmatched GET API paths', async () => {
+    seedProjects();
+    const handle = await start();
+    for (const pathname of ['/api/does-not-exist', '/api', '/api/does.not.exist', '/api/', '/api/does-not-exist?x=1']) {
+      const res = await get(handle, pathname);
+      expect(res.status).toBe(404);
+      expect(res.headers.get('content-type')).toContain('application/json');
+      const text = await res.text();
+      expect(JSON.parse(text)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+    }
+
+    const unauth = await fetch(`http://127.0.0.1:${handle.port}/api/does-not-exist`, { redirect: 'manual' });
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get('content-type')).toContain('application/json');
+    const unauthBody = await unauth.json() as { ok: boolean; error: unknown };
+    expect(unauthBody.ok).toBe(false);
+    expect(typeof unauthBody.error).toBe('string');
+
+    const unauthApi = await fetch(`http://127.0.0.1:${handle.port}/api`, { redirect: 'manual' });
+    expect(unauthApi.status).toBe(303);
+
+    const spa = await get(handle, '/some-page');
+    expect(spa.status).toBe(200);
+    expect(spa.headers.get('content-type')).toContain('text/html');
+  });
+
   it('tells the web which skill a worker gets when nothing more specific is set', async () => {
     seedProjects();
     fs.mkdirSync(path.join(home, 'repos', 'alpha'), { recursive: true });
