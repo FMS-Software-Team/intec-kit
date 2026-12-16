@@ -15,8 +15,8 @@ import {
   NOTIFY_MIN_ATTEMPTS,
   TIMER_INTERVAL_DEFAULT, TIMER_INTERVAL_MAX, TIMER_INTERVAL_MIN,
   TODO_STATES, VERIFY_RUN_STATES,
-  type NotifyConfig, type TodoAgentSession, type TodoClosedWorktree, type TodoDefaults,
-  type TodoFollowUp, type TodoItem, type TodoQueue,
+  type CiState, type NotifyConfig, type TodoAgentSession, type TodoCi, type TodoClosedWorktree,
+  type TodoDefaults, type TodoFollowUp, type TodoItem, type TodoPr, type TodoQueue,
   type TodoState, type TodoTimer, type TodoVerifyResult, type VerifyRunState,
 } from "./types.js";
 
@@ -167,7 +167,57 @@ function parseNotified(value: unknown, where: string): string[] {
   return value.map((v, i) => requiredString(v, `${where}[${i}]`));
 }
 
-/** One waiting follow-up: the text, when it was typed and why it could not go out yet. */
+/** Only the fields the YAML actually carries, so an untouched queue gains no empty block. */
+function parsePr(raw: unknown, where: string): TodoPr | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const o = asRecord(raw, where);
+  const provider = requiredString(o.provider, `${where}.provider`);
+  if (provider !== 'github' && provider !== 'gitlab') {
+    throw new Error(`${where}.provider "${provider}" is unknown (expected: github, gitlab)`);
+  }
+  const number = o.number;
+  if (typeof number !== 'number' || !Number.isInteger(number) || number <= 0) {
+    throw new Error(`${where}.number must be a positive integer`);
+  }
+  return {
+    url: requiredString(o.url, `${where}.url`),
+    number,
+    provider,
+    host: requiredString(o.host, `${where}.host`),
+    repo: requiredString(o.repo, `${where}.repo`),
+  };
+}
+
+/** `CI_STATES` order is not implied by the file: an unknown value is a typo worth reporting. */
+const CI_STATES: readonly CiState[] = ['pending', 'green', 'red', 'none'];
+
+function parseCi(raw: unknown, where: string): TodoCi | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const o = asRecord(raw, where);
+  const state = requiredString(o.state, `${where}.state`) as CiState;
+  if (!CI_STATES.includes(state)) {
+    throw new Error(`${where}.state "${state}" is unknown (expected: ${CI_STATES.join(', ')})`);
+  }
+  const failed = optionalStringList(o.failed, `${where}.failed`);
+  const sha = optionalString(o.sha);
+  const checkedAt = optionalString(o.checkedAt);
+  const graceUntil = optionalString(o.graceUntil);
+  const reason = optionalString(o.reason);
+  const failures = optionalCount(o.failures, `${where}.failures`);
+  return {
+    state,
+    sha,
+    failed,
+    checkedAt,
+    ...(graceUntil ? { graceUntil } : {}),
+    ...(reason ? { reason } : {}),
+    ...(o.infra === true ? { infra: true } : {}),
+    ...(failures === undefined ? {} : { failures }),
+    ...(o.merged === true ? { merged: true } : {}),
+  };
+}
+
+/** Only the fields the YAML actually carries, so an untouched queue gains no empty block. */
 function parsePendingSend(value: unknown, where: string): TodoFollowUp & { reason: string } {
   const o = asRecord(value, where);
   return {
@@ -308,6 +358,14 @@ function parseItemFields(o: Record<string, unknown>, where: string, onWarn?: (ms
   const lastNotifyAt = optionalString(o.lastNotifyAt);
   const notifyGaveUp = optionalString(o.notifyGaveUp);
   const notifyGaveUpKey = optionalString(o.notifyGaveUpKey);
+  const pr = parsePr(o.pr, `${where}.pr`);
+  const ci = parseCi(o.ci, `${where}.ci`);
+  const ciFixRounds = optionalCount(o.ciFixRounds, `${where}.ciFixRounds`);
+  const lastFixSha = optionalString(o.lastFixSha);
+  const prRequests = optionalCount(o.prRequests, `${where}.prRequests`);
+  const prRequestSending = optionalCount(o.prRequestSending, `${where}.prRequestSending`);
+  const ciForceApprovedBy = optionalString(o.ciForceApprovedBy);
+  const ciForceReason = optionalString(o.ciForceReason);
   const verify = o.verify === undefined ? null : parseVerifyResult(o.verify, `${where}.verify`);
   const verifySlot = o.verifySlot === undefined ? undefined : optionalCount(o.verifySlot, `${where}.verifySlot`);
   const verifyOut = optionalString(o.verifyOut);
@@ -350,6 +408,14 @@ function parseItemFields(o: Record<string, unknown>, where: string, onWarn?: (ms
     ...(lastNotifyAt ? { lastNotifyAt } : {}),
     ...(notifyGaveUp ? { notifyGaveUp } : {}),
     ...(notifyGaveUpKey ? { notifyGaveUpKey } : {}),
+    ...(pr ? { pr } : {}),
+    ...(ci ? { ci } : {}),
+    ...(ciFixRounds === undefined ? {} : { ciFixRounds }),
+    ...(lastFixSha ? { lastFixSha } : {}),
+    ...(prRequests === undefined ? {} : { prRequests }),
+    ...(prRequestSending === undefined ? {} : { prRequestSending }),
+    ...(ciForceApprovedBy ? { ciForceApprovedBy } : {}),
+    ...(ciForceReason ? { ciForceReason } : {}),
     ...(verify ? { verify } : {}),
     ...(verifySlot === undefined ? {} : { verifySlot }),
     ...(verifyOut ? { verifyOut } : {}),
@@ -578,6 +644,14 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.lastNotifyAt ? { lastNotifyAt: item.lastNotifyAt } : {}),
     ...(item.notifyGaveUp ? { notifyGaveUp: item.notifyGaveUp } : {}),
     ...(item.notifyGaveUpKey ? { notifyGaveUpKey: item.notifyGaveUpKey } : {}),
+    ...(item.pr ? { pr: item.pr } : {}),
+    ...(item.ci ? { ci: item.ci } : {}),
+    ...(item.ciFixRounds ? { ciFixRounds: item.ciFixRounds } : {}),
+    ...(item.lastFixSha ? { lastFixSha: item.lastFixSha } : {}),
+    ...(item.prRequests ? { prRequests: item.prRequests } : {}),
+    ...(item.prRequestSending === undefined ? {} : { prRequestSending: item.prRequestSending }),
+    ...(item.ciForceApprovedBy ? { ciForceApprovedBy: item.ciForceApprovedBy } : {}),
+    ...(item.ciForceReason ? { ciForceReason: item.ciForceReason } : {}),
     ...(item.verify ? { verify: item.verify } : {}),
     ...(item.verifySlot === undefined ? {} : { verifySlot: item.verifySlot }),
     ...(item.verifyOut ? { verifyOut: item.verifyOut } : {}),
