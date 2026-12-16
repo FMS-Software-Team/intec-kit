@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { ProjectRegistry } from "../projects.js";
-import { NOTIFY_DEFAULT_MAX_ATTEMPTS, type TodoItem, type TodoQueue } from "./types.js";
+import { CI_MAX_FIX_ROUNDS, NOTIFY_DEFAULT_MAX_ATTEMPTS, type TodoItem, type TodoQueue } from "./types.js";
 import { resolveNotifyMaxAttempts, resolveRunner, shorten } from "./store.js";
+import { prRef, sha7Of } from "./notify.js";
 
 /** The tree `intec todo show` prints: the todo line, its worktree, model, verify, notify and send. */
 export function todoShowLines(
@@ -32,6 +33,14 @@ export function todoShowLines(
     }
   }
   if (item.notifyThread) lines.push(notifyShowLine(item, queue));
+  if (item.pr) {
+    const rounds = item.ciFixRounds ? ` · vòng sửa ${item.ciFixRounds}/${CI_MAX_FIX_ROUNDS}` : '';
+    const why = item.ci?.reason ? ` — ${shorten(item.ci.reason, 120)}` : '';
+    lines.push(`     ci      ${item.ci?.state ?? 'pending'} · ${prRef(item)} · sha ${sha7Of(item)}${rounds}${why}`);
+    const jobs = item.ci?.failed.length ? `: ${item.ci.failed.join(', ')}` : '';
+    if (jobs) lines.push(`        job lỗi${jobs}`);
+    if (item.ciForceReason) lines.push(`        bỏ qua CI: ${shorten(item.ciForceReason, 120)}`);
+  }
   if (item.pendingSend) {
     const why = item.pendingSend.reason ? ` — ${shorten(item.pendingSend.reason, 120)}` : '';
     lines.push(`     send    chờ slot từ ${item.pendingSend.at}${why}`);

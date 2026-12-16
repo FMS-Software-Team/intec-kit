@@ -5,7 +5,7 @@ import { loadEvidenceBundle, renderEvidenceBundleNotifyLines } from "../evidence
 import { previewLogPath, readTailLogLines, redactSecrets } from "../preview-redact.js";
 import { findOnPath } from "../projects.js";
 import {
-  NOTIFY_PROMPT_MAX_CHARS, PR_OPENING_SKILLS, type NotifyResult, type RunOptions,
+  CI_MAX_FIX_ROUNDS, NOTIFY_PROMPT_MAX_CHARS, PR_OPENING_SKILLS, type NotifyResult, type RunOptions,
   type TodoItem, type TodoQueue, type TodoState,
 } from "./types.js";
 import {
@@ -37,11 +37,37 @@ export interface TodoNotification {
 }
 
 
-type NotifyKind = 'done' | 'failed' | 'ask' | 'preview-building';
+type NotifyKind = 'done' | 'failed' | 'ask' | 'preview-building' | 'code-done' | 'ci-red' | 'ci-blocked' | 'ci-none';
+
+/** `abc1234`: the short sha a CI message names, `-` until a provider reports one. */
+export function sha7Of(item: TodoItem): string {
+  return item.ci?.sha ? item.ci.sha.slice(0, 7) : '-';
+}
+
+/** `[PR #12](url)` on GitHub, `[MR !12](url)` on GitLab — always a link, never a bare number. */
+export function prRef(item: TodoItem): string {
+  if (!item.pr) return '';
+  return item.pr.provider === 'gitlab' ? `[MR !${item.pr.number}](${item.pr.url})` : `[PR #${item.pr.number}](${item.pr.url})`;
+}
+
+/** Where this todo reports: its own thread, else the queue default (resolved per pass). */
+export function notifyThreadOf(item: TodoItem, queue: Pick<TodoQueue, 'defaults'>): string | null {
+  return normalizeOptional(item.notifyThread) ?? normalizeOptional(queue.defaults?.notifyThread);
+}
+
+/** The `done` event key of the current follow-up round; CI and the queue share it, so one lands. */
+export function doneEventKey(item: TodoItem): string {
+  return `done#${item.followUps?.length ?? 0}`;
+}
 
 function eventKey(item: TodoItem, kind: NotifyKind, question: string | null): string {
   if (kind === 'preview-building') return `preview-building#r${item.preview?.round ?? 0}`;
   const round = item.followUps?.length ?? 0;
+  if (kind === 'code-done') return `code-done#${round}`;
+  // The CI keys carry the sha: one report per commit, even when a pass runs twice.
+  if (kind === 'ci-red') return `ci-red#${sha7Of(item)}`;
+  if (kind === 'ci-blocked') return `ci-blocked#${sha7Of(item)}`;
+  if (kind === 'ci-none') return `ci-none#${shortHash(item.ci?.reason ?? 'unknown', 6)}`;
   return kind === 'ask' ? `ask#${round}:${shortHash(question ?? '')}` : `${kind}#${round}`;
 }
 
@@ -86,13 +112,49 @@ function workerOpenedPr(item: TodoItem): boolean {
   return Boolean(item.ranSkill) && PR_OPENING_SKILLS.includes(skillNameOf(item.ranSkill ?? ''));
 }
 
-function doneLine(item: TodoItem): string {
+export function doneLine(item: TodoItem): string {
   const opened = workerOpenedPr(item) ? ' · worker đã mở PR (không tạo PR mới)' : '';
   const branch = item.branch ? ` · branch ${item.branch}` : '';
   const worktree = item.worktreePath ? ` · worktree ${item.worktreePath}` : '';
   const preview = item.preview ? safePreviewUrl(item.preview.previewUrl) : null;
   const pr = item.preview?.prUrl ? ` · PR ${item.preview.prUrl}` : '';
-  return `#${item.id} done${opened} · ${item.projects.join(',')}${branch}${worktree}${pr}${preview ? ` · preview ${preview}` : ''}`;
+  // The CI conclusion is only ever named when it was read as green; a red one reports itself.
+  const ci = item.pr && (item.ci?.state === 'green' || item.ci?.merged)
+    ? ` · CI xanh · ${prRef(item)} · sha ${sha7Of(item)}`
+    : '';
+  return `#${item.id} done${opened} · ${item.projects.join(',')}${branch}${worktree}${pr}${ci}${preview ? ` · preview ${preview}` : ''}`;
+}
+
+/** The worker finished while the CI conclusion is still unknown: the bot still gets to act. */
+export function codeDoneLine(item: TodoItem): string {
+  const pr = item.pr ? ` · ${prRef(item)} · sha ${sha7Of(item)}` : '';
+  return `#${item.id} code-done · ${item.projects.join(',')}${pr} · chưa có kết luận CI`;
+}
+
+export function ciRedLine(item: TodoItem, round: number): string {
+  const jobs = item.ci?.failed.length ? ` · job lỗi: ${item.ci.failed.join(', ')}` : '';
+  return `#${item.id} CI đỏ (vòng ${round}/${CI_MAX_FIX_ROUNDS}, đang giao worker sửa)${ciTail(item)}${jobs}`;
+}
+
+export function ciBlockedLine(item: TodoItem, why?: string): string {
+  const text = why ?? `CI đỏ quá ${CI_MAX_FIX_ROUNDS}/${CI_MAX_FIX_ROUNDS} vòng`;
+  return `#${item.id} blocked · ${text}${ciTail(item)} · cần kiểm tra thủ công`;
+}
+
+/** Red for infrastructure reasons (cancelled, timed out): reported, never handed to the worker. */
+export function ciInfraLine(item: TodoItem): string {
+  const reason = shorten(item.ci?.reason ?? 'CI bị huỷ hoặc timeout', 120);
+  return `#${item.id} CI đỏ (${reason})${ciTail(item)} · không giao worker`;
+}
+
+export function ciNoneLine(item: TodoItem): string {
+  const reason = shorten(item.ci?.reason ?? 'không rõ lý do', NOTIFY_ERROR_MAX);
+  return `#${item.id} chưa kiểm được CI${ciTail(item)} · lý do: ${reason}`;
+}
+
+/** ` · [PR #12](url) · sha abc1234`, or nothing when no PR is attached. */
+function ciTail(item: TodoItem): string {
+  return item.pr ? ` · ${prRef(item)} · sha ${sha7Of(item)}` : '';
 }
 
 function failedLine(item: TodoItem): string {
@@ -115,13 +177,17 @@ function askLine(item: TodoItem): string {
 /**
  * Events this pass would report; nothing is remembered until a send succeeds.
  *
- * For preview items, `done` is suppressed until `preview.phase === 'ready'`.
+ * For preview items, `done` is suppressed until `preview.phase === 'ready'`. A todo whose CI is
+ * still unread reports `code-done` instead of `done`, so the bot acts without a false pass.
  */
-export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
+export function pendingNotifications(
+  queue: TodoQueue,
+  ciBlocks: (item: TodoItem) => boolean = () => false,
+): TodoNotification[] {
   const out: TodoNotification[] = [];
   for (const item of queue.items) {
     // The thread is resolved now, so a new `defaults.notifyThread` reaches an old todo too.
-    const thread = normalizeOptional(item.notifyThread) ?? normalizeOptional(queue.defaults?.notifyThread);
+    const thread = notifyThreadOf(item, queue);
     if (!thread) continue;
     const reported = new Set(item.notified ?? []);
     const add = (kind: NotifyKind, line: string): void => {
@@ -141,10 +207,17 @@ export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
       if (item.preview && item.preview.phase !== 'ready') {
         continue;
       }
+      if (ciBlocks(item)) {
+        add('code-done', codeDoneLine(item));
+        continue;
+      }
       add('done', doneLine(item));
       continue;
     }
-    if (NOTIFY_FAILED_STATES.includes(item.state)) add('failed', failedLine(item));
+    if (NOTIFY_FAILED_STATES.includes(item.state)) {
+      // A blocked-by-CI todo was already reported with its own CI line; one report per stop.
+      if (!(item.state === 'blocked' && item.ci?.state === 'red')) add('failed', failedLine(item));
+    }
     else if (item.state === 'running' && item.needsInput && item.question) add('ask', askLine(item));
   }
   return out;
@@ -153,7 +226,7 @@ export function pendingNotifications(queue: TodoQueue): TodoNotification[] {
 /** The notification kind of one event, read from its key — never from the todo state. */
 function notifyKindOf(event: TodoNotification): string {
   const prefix = /^([a-z-]+)#/.exec(event.key)?.[1];
-  const kinds: readonly string[] = ['done', 'failed', 'ask', 'preview-building'];
+  const kinds: readonly string[] = ['done', 'failed', 'ask', 'preview-building', 'code-done', 'ci-red', 'ci-blocked', 'ci-none'];
   return (prefix && kinds.includes(prefix)) ? prefix : event.item.state;
 }
 

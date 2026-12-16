@@ -31,6 +31,7 @@ import {
   type AgentRow, type DispatchContext, type ExtraRepo, type WorktreeChanges, type WorktreeLaunch,
 } from "./orca.js";
 import { notifyThreads, pendingNotifications } from "./notify.js";
+import { ciGateBlocks, ciGateBlocksOf, pollTodoCi } from "./ci.js";
 import { stopLegacyReviewers } from "./legacy-review.js";
 import { deliverSend, type SendContext } from "./interact.js";
 import { skillNameOf } from "./skill-spec.js";
@@ -761,9 +762,11 @@ export function runQueue(home: string, options: RunOptions = {}): RunReport {
     report.active = countActive(queue.items);
     saveTodos(home, queue);
     persistBundlesForCompleted(home, queue, report.completed, now);
-    return { report, pending: pendingNotifications(queue), notifyPrompt: resolveNotifyPrompt(queue), toVerify: verifiableIds(queue) };
+    return { report, pending: pendingNotifications(queue, (item) => ciGateBlocks(finish.registry, item)), notifyPrompt: resolveNotifyPrompt(queue), toVerify: verifiableIds(queue) };
   });
   notifyThreads(home, pass.pending, options, log, new Date((options.now ?? Date.now)()).toISOString(), pass.notifyPrompt);
+  // CI is read from the provider CLIs, so it never runs while the queue lock is held.
+  pollTodoCi(home, options, log);
 
   // A verify never holds the queue lock while its commands run.
   for (const id of pass.toVerify) {
@@ -1096,7 +1099,9 @@ export async function waitForTodos(home: string, ids: number[], options: WaitOpt
     if (!options.ignoreInput && items.some((i) => i.state === 'running' && i.needsInput)) {
       return { outcome: 'needs-input', items };
     }
-    if (items.every((i) => WAIT_SUCCESS_STATES.includes(i.state) && !i.pendingSend)) return { outcome: 'done', items };
+    if (items.every((i) => WAIT_SUCCESS_STATES.includes(i.state) && !i.pendingSend && !ciGateBlocksOf(home, i))) {
+      return { outcome: 'done', items };
+    }
     if (deadline !== null && now() >= deadline) return { outcome: 'timeout', items };
     await sleep(deadline === null ? interval : Math.min(interval, Math.max(0, deadline - now())));
   }
