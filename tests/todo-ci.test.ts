@@ -9,8 +9,9 @@ import { todo as todoCommand } from '../src/commands.js';
 import {
   approveTodo, attachTodoPr, ciFixPrompt, closeTodo, evaluateCi, loadTodos, parsePrUrl, pendingNotifications,
   pollTodoCi, readGithubCi, readGitlabCi, runQueue, saveTodos, todosLockPath, waitForTodos,
-  type CiRunner, type TodoItem, type TodoQueue,
+  CI_MAX_PR_REQUESTS, type CiRunner, type TodoItem, type TodoQueue,
 } from '../src/todos.js';
+import { blankPreviewData } from '../src/preview-lifecycle.js';
 
 // ---------------------------------------------------------------------------
 // fixtures: the JSON `gh` and `glab` really return, trimmed to the fields intec reads
@@ -771,5 +772,197 @@ describe('what a fix task says', () => {
     // No PR: the plain done line, exactly as before CI existed.
     expect(pendingNotifications(queue)).toHaveLength(1);
     expect(pendingNotifications(queue)[0].line).toContain('done');
+  });
+});
+
+describe('a finished todo that owes a PR', () => {
+  /** A worktree with an `origin` a PR could live on; discovery and the gate read it for real. */
+  function worktreeWithRemote(id = 1, remote = 'https://github.com/acme/app.git'): string {
+    const dir = path.join(home, 'wt', `job-${id}`);
+    fs.mkdirSync(dir, { recursive: true });
+    execSync('git init -q', { cwd: dir });
+    execSync(`git remote add origin ${remote}`, { cwd: dir });
+    return dir;
+  }
+
+  it('asks the worker to open one and keeps the todo unfinished', () => {
+    const dir = worktreeWithRemote();
+    seed([baseItem(1, { state: 'done', worktreePath: dir })]);
+    const rec = recorder();
+    const asked: string[] = [];
+    pass({
+      notify: rec.notify,
+      ciRunner: fakeCli({}),
+      ciSend: (_item, text) => { asked.push(text); return true; },
+    });
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain('pull/merge request');
+    expect(asked[0]).toContain('todo/1');
+    expect(asked[0]).toContain('against dev');
+    expect(asked[0]).toContain('intec todo pr 1 --url');
+    // The bot hears the code is done, but never as a finished, CI-green line.
+    expect(rec.sent.some((entry) => entry.text.includes('code-done'))).toBe(true);
+    expect(rec.sent.some((entry) => entry.text.includes('CI xanh'))).toBe(false);
+    const item = loadTodos(home).items[0];
+    expect(item.state).toBe('done');
+    expect(item.prRequests).toBe(1);
+    expect(item.prRequestSending).toBeUndefined();
+    // Not finished: approve and close-approval keep waiting for the PR.
+    expect(() => approveTodo(home, 1)).toThrow(/CI/);
+  });
+
+  it('keeps asking nobody when the project opted out of the CI gate', () => {
+    const dir = worktreeWithRemote();
+    fs.writeFileSync(registryPath(home),
+      `version: 1\nsessions:\n  - { name: be, cwd: ${JSON.stringify(repoDir)}, role: dev, ci: { required: false } }\n`);
+    seed([baseItem(1, { state: 'done', worktreePath: dir })]);
+    const rec = recorder();
+    const asked: string[] = [];
+    const calls: string[][] = [];
+    pass({
+      notify: rec.notify,
+      // A PR exists for the branch, but the project opted out: it must not even be looked up.
+      ciRunner: fakeCli({ gh: [JSON.stringify([{ url: PR_URL }])] }, calls),
+      ciSend: (_item, text) => { asked.push(text); return true; },
+    });
+    expect(asked).toEqual([]);
+    expect(calls).toEqual([]);
+    expect(loadTodos(home).items[0].pr).toBeUndefined();
+    expect(loadTodos(home).items[0].prRequests).toBeUndefined();
+    // Old behaviour: the done line goes out immediately.
+    expect(rec.sent.some((entry) => entry.text.includes('done'))).toBe(true);
+  });
+
+  it('never asks for a preview todo: the preview stack owns that PR', () => {
+    const dir = worktreeWithRemote();
+    seed([baseItem(1, { state: 'done', worktreePath: dir, preview: blankPreviewData(3) })]);
+    expect(loadTodos(home).items[0].preview).toBeTruthy();
+    const asked: string[] = [];
+    const calls: string[][] = [];
+    const result = pollTodoCi(home, {
+      ciRunner: fakeCli({ gh: [JSON.stringify([{ url: PR_URL }])] }, calls),
+      ciSend: (_item, text) => { asked.push(text); return true; },
+    });
+    expect(calls).toEqual([]);
+    expect(asked).toEqual([]);
+    expect(result.requested).toEqual([]);
+    expect(loadTodos(home).items[0].pr).toBeUndefined();
+  });
+
+  it('counts a queued request only once the worker really received it', () => {
+    const dir = worktreeWithRemote();
+    const pending = { at: '2026-12-16T00:00:00.000Z', text: 'open a PR', via: 'launch' as const, reason: 'no slot' };
+    seed([baseItem(1, {
+      state: 'done', worktreePath: dir,
+      pendingSend: pending, prRequestSending: 1,
+    })]);
+    const asked: string[] = [];
+    const ciSend = (_item: TodoItem, text: string): boolean => { asked.push(text); return true; };
+
+    // Still waiting for a slot: nothing new is sent and no budget is spent.
+    pollTodoCi(home, { ciRunner: fakeCli({}), ciSend });
+    expect(asked).toEqual([]);
+    expect(loadTodos(home).items[0].prRequests).toBeUndefined();
+    expect(loadTodos(home).items[0].prRequestSending).toBe(1);
+
+    // The queue shipped it (follow-up recorded) and the worker finished again with no PR.
+    const queue = loadTodos(home);
+    const item = queue.items[0];
+    item.pendingSend = undefined;
+    item.followUps = [{ at: '2026-12-16T00:01:00.000Z', text: pending.text, via: 'launch' }];
+    saveTodos(home, queue);
+    pollTodoCi(home, { ciRunner: fakeCli({}), ciSend });
+    expect(loadTodos(home).items[0].prRequests).toBe(2);
+    expect(asked).toHaveLength(1);
+  });
+
+  it('releases a claim left by a crash instead of waiting forever', () => {
+    const dir = worktreeWithRemote();
+    seed([baseItem(1, { state: 'done', worktreePath: dir, prRequestSending: 1 })]);
+    const asked: string[] = [];
+    pollTodoCi(home, {
+      ciRunner: fakeCli({}),
+      ciSend: (_item, text) => { asked.push(text); return true; },
+    });
+    // Nothing was ever delivered, so the dead claim costs no budget and the request goes out.
+    expect(asked).toHaveLength(1);
+    expect(loadTodos(home).items[0].prRequests).toBe(1);
+    expect(loadTodos(home).items[0].prRequestSending).toBeUndefined();
+  });
+
+  it('close never approves a todo that still owes its PR', () => {
+    const dir = worktreeWithRemote();
+    seed([baseItem(1, { state: 'done', worktreePath: dir })]);
+    const clean = JSON.stringify({ ok: true, result: { branchDeleted: true, branchDeleteOutcome: 'deleted' } });
+    const closed = closeTodo(home, 1, { run: () => clean });
+    expect(closed.item.state).toBe('done');
+    expect(closed.item.worktreePath).toBeNull();
+  });
+
+  it('spends no request budget when the send never landed', () => {
+    const dir = worktreeWithRemote();
+    seed([baseItem(1, { state: 'done', worktreePath: dir })]);
+    pass({ notify: recorder().notify, ciRunner: fakeCli({}), ciSend: () => false });
+    const item = loadTodos(home).items[0];
+    expect(item.prRequests).toBeUndefined();
+    expect(item.prRequestSending).toBeUndefined();
+    expect(item.state).toBe('done');
+  });
+
+  it('blocks after the cap instead of asking forever', () => {
+    const dir = worktreeWithRemote();
+    seed([baseItem(1, { state: 'done', worktreePath: dir })]);
+    const asked: string[] = [];
+    const ciSend = (_item: TodoItem, text: string): boolean => { asked.push(text); return true; };
+    pass({ notify: recorder().notify, ciRunner: fakeCli({}), ciSend });
+    pass({ notify: recorder().notify, ciRunner: fakeCli({}), ciSend });
+    expect(asked).toHaveLength(CI_MAX_PR_REQUESTS);
+    expect(loadTodos(home).items[0].state).toBe('done');
+
+    const rec = recorder();
+    pass({ notify: rec.notify, ciRunner: fakeCli({}), ciSend });
+    const item = loadTodos(home).items[0];
+    expect(asked).toHaveLength(CI_MAX_PR_REQUESTS);
+    expect(item.state).toBe('blocked');
+    expect(item.error).toContain('chưa có PR/MR');
+    expect(item.error).toContain('intec todo pr 1');
+
+    // The blocked state is reported on the next pass, once, as a failed event.
+    const after = recorder();
+    pass({ notify: after.notify, ciRunner: fakeCli({}), ciSend });
+    expect(after.sent.some((entry) => entry.text.includes('blocked'))).toBe(true);
+  });
+
+  it('attaches the PR it finds for the branch, then greens and reports done', () => {
+    const dir = worktreeWithRemote();
+    seed([baseItem(1, { state: 'done', worktreePath: dir })]);
+    const rec = recorder();
+    const asked: string[] = [];
+
+    // Pass 1: the worker already opened the PR, so discovery attaches it and nothing is asked.
+    pass({
+      notify: rec.notify,
+      ciRunner: fakeCli({ gh: [JSON.stringify([{ url: PR_URL }])] }),
+      ciSend: (_item, text) => { asked.push(text); return true; },
+    });
+    expect(asked).toEqual([]);
+    const discovered = loadTodos(home).items[0];
+    expect(discovered.pr).toMatchObject({ provider: 'github', number: 12, url: PR_URL });
+    expect(discovered.ci?.state).toBe('pending');
+    expect(discovered.prRequests).toBeUndefined();
+
+    // Pass 2: the attached PR's CI is read, and green sends the one done report.
+    pass({ notify: rec.notify, ciRunner: fakeCli({ gh: [GH_GREEN] }) });
+    expect(rec.sent.filter((entry) => entry.text.includes('CI xanh'))).toHaveLength(1);
+    expect(approveTodo(home, 1).item.state).toBe('approved');
+  });
+
+  it('does not gate a worktree whose origin cannot be read', () => {
+    // No git repo at this path: intec cannot name a PR, so the old behaviour stands.
+    seed([baseItem(1, { state: 'done', worktreePath: path.join(home, 'wt', 'gone') })]);
+    const asked: string[] = [];
+    const result = pollTodoCi(home, { ciRunner: fakeCli({}), ciSend: (_item, text) => { asked.push(text); return true; } });
+    expect(asked).toEqual([]);
+    expect(result.requested).toEqual([]);
   });
 });

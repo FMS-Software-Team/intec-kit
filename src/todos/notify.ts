@@ -5,7 +5,7 @@ import { loadEvidenceBundle, renderEvidenceBundleNotifyLines } from "../evidence
 import { previewLogPath, readTailLogLines, redactSecrets } from "../preview-redact.js";
 import { findOnPath } from "../projects.js";
 import {
-  CI_MAX_FIX_ROUNDS, NOTIFY_PROMPT_MAX_CHARS, PR_OPENING_SKILLS, type NotifyResult, type RunOptions,
+  CI_MAX_FIX_ROUNDS, CI_MAX_PR_REQUESTS, NOTIFY_PROMPT_MAX_CHARS, PR_OPENING_SKILLS, type NotifyResult, type RunOptions,
   type TodoItem, type TodoQueue, type TodoState,
 } from "./types.js";
 import {
@@ -127,8 +127,12 @@ export function doneLine(item: TodoItem): string {
 
 /** The worker finished while the CI conclusion is still unknown: the bot still gets to act. */
 export function codeDoneLine(item: TodoItem): string {
-  const pr = item.pr ? ` · ${prRef(item)} · sha ${sha7Of(item)}` : '';
-  return `#${item.id} code-done · ${item.projects.join(',')}${pr} · chưa có kết luận CI`;
+  if (!item.pr) {
+    const asked = item.prRequests ? ` (đã yêu cầu ${item.prRequests}/${CI_MAX_PR_REQUESTS})` : '';
+    const branch = item.branch ? ` · branch ${item.branch}` : '';
+    return `#${item.id} code-done · ${item.projects.join(',')}${branch} · chưa có PR${asked} · đang yêu cầu worker mở PR`;
+  }
+  return `#${item.id} code-done · ${item.projects.join(',')} · ${prRef(item)} · sha ${sha7Of(item)} · chưa có kết luận CI`;
 }
 
 export function ciRedLine(item: TodoItem, round: number): string {

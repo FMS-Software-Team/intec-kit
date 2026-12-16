@@ -9,7 +9,8 @@
 import { execFileSync } from "node:child_process";
 import { loadRegistry, type ProjectRegistry } from "../projects.js";
 import {
-  CI_GRACE_MS, CI_MAX_FAILED, CI_MAX_FIX_ROUNDS, CI_MAX_READ_FAILURES, CI_TIMEOUT_MS,
+  CI_DEFAULT_PR_BASE, CI_GRACE_MS, CI_MAX_FAILED, CI_MAX_FIX_ROUNDS, CI_MAX_PR_REQUESTS,
+  CI_MAX_READ_FAILURES, CI_TIMEOUT_MS,
   type CiRunner, type RunOptions, type TodoCi, type TodoItem, type TodoPr, type TodoQueue,
 } from "./types.js";
 import {
@@ -59,12 +60,29 @@ export function parsePrUrl(raw: string): TodoPr | null {
   };
 }
 
+/** The `origin` remote of a directory, as the provider CLIs address it. */
+export interface TodoRemote {
+  provider: 'github' | 'gitlab';
+  host: string;
+  /** `owner/repo` on GitHub, the full project path on GitLab. */
+  repo: string;
+}
+
 /**
  * Hostname of a directory's `origin` remote, so a pasted URL can be proven to belong to this
  * project. Null when the directory or its remote cannot be read; the caller then has nothing to
  * compare against and does not refuse on a guess.
  */
 export function remoteHostOf(cwd: string): string | null {
+  return remoteRepoOf(cwd)?.host ?? null;
+}
+
+/**
+ * The worktree's `origin` as provider + repo path: what discovery and the PR request need to name
+ * a pull request. Null when the directory, git or the remote cannot be read — then intec has no
+ * way to open or poll a PR for it, and leaves the todo on its old behavior.
+ */
+export function remoteRepoOf(cwd: string): TodoRemote | null {
   let remote: string;
   try {
     remote = execFileSync('git', ['-C', cwd, 'config', '--get', 'remote.origin.url'], {
@@ -73,14 +91,27 @@ export function remoteHostOf(cwd: string): string | null {
   } catch {
     return null;
   }
-  if (!remote) return null;
-  const scp = /^[^@/]+@([^:/]+):/.exec(remote);
-  if (scp) return scp[1].toLowerCase();
+  return remote ? parseRemoteUrl(remote) : null;
+}
+
+/** `git@host:owner/repo.git`, `ssh://git@host:8443/g/r.git` and an https URL end the same way. */
+export function parseRemoteUrl(raw: string): TodoRemote | null {
+  const text = raw.trim();
+  const scp = /^[^@/\s]+@([^/:\s]+):(.+)$/.exec(text);
+  if (scp) return remoteOf(scp[1], scp[2]);
   try {
-    return new URL(remote).hostname.toLowerCase();
+    const url = new URL(text);
+    return url.hostname ? remoteOf(url.hostname, url.pathname) : null;
   } catch {
     return null;
   }
+}
+
+function remoteOf(authority: string, rawPath: string): TodoRemote | null {
+  const repo = rawPath.replace(/^\/+/, '').replace(/\.git$/, '').replace(/\/+$/, '');
+  const host = authority.split(':')[0].toLowerCase();
+  if (!repo || !host) return null;
+  return { provider: host === 'github.com' ? 'github' : 'gitlab', host, repo };
 }
 
 // ---------------------------------------------------------------------------
@@ -378,19 +409,35 @@ export function ciSatisfied(item: TodoItem): boolean {
   return item.ci?.state === 'green' || item.ci?.merged === true;
 }
 
-/** A project may switch the gate off with `ci: { required: false }`; a PR makes it active. */
-export function ciGateRequired(registry: ProjectRegistry | null, item: TodoItem): boolean {
-  if (!item.pr) return false;
+/** The project did not opt out and the preview stack does not own this todo. */
+function ciGateOn(registry: ProjectRegistry | null, item: TodoItem): boolean {
   // The preview stack owns CI for its own todos and never goes through this pass.
   if (item.preview) return false;
   const entry = registry?.sessions.find((session) => session.name === item.projects[0]);
   return entry?.ci?.required !== false;
 }
 
+/** A project may switch the gate off with `ci: { required: false }`; a PR makes it active. */
+export function ciGateRequired(registry: ProjectRegistry | null, item: TodoItem): boolean {
+  return Boolean(item.pr) && ciGateOn(registry, item);
+}
+
+/**
+ * A finished todo whose worktree could open a PR and has none: intec asks the worker for one and
+ * keeps the todo unfinished until it exists. A worktree without a readable `origin` cannot name a
+ * PR at all, so it keeps the old behaviour instead of blocking work nobody could verify.
+ */
+export function prOwed(item: TodoItem): boolean {
+  if (item.pr || item.state !== 'done' || !item.worktreePath) return false;
+  return remoteRepoOf(item.worktreePath) !== null;
+}
+
 export function ciGateBlocks(registry: ProjectRegistry | null, item: TodoItem): boolean {
   // A person who forced the approval already took the decision; nothing waits on CI again.
   if (item.ciForceApprovedBy) return false;
-  return ciGateRequired(registry, item) && !ciSatisfied(item);
+  if (!ciGateOn(registry, item)) return false;
+  if (!item.pr) return prOwed(item);
+  return !ciSatisfied(item);
 }
 
 /** The same question for callers that hold no registry snapshot; a broken file gates nothing. */
@@ -406,14 +453,75 @@ function readRegistryQuietly(home: string): ProjectRegistry | null {
   }
 }
 
+/** Branch the PR request asks for: the project's preview base, `dev` otherwise. */
+export function baseBranchOf(registry: ProjectRegistry | null, item: TodoItem): string {
+  const entry = registry?.sessions.find((session) => session.name === item.projects[0]);
+  return entry?.preview?.base ?? CI_DEFAULT_PR_BASE;
+}
+
 // ---------------------------------------------------------------------------
 // the poll pass
 
 /** Todos whose CI this pass may read: a PR attached, still open work, no preview stack. */
 export function ciPollTargets(queue: TodoQueue): TodoItem[] {
-  return queue.items.filter((item) => Boolean(item.pr)
+  return queue.items.filter(pollable);
+}
+
+function pollable(item: TodoItem): boolean {
+  return Boolean(item.pr)
     && item.state !== 'approved' && item.state !== 'cancelled' && item.state !== 'blocked'
-    && !item.preview && item.ci?.merged !== true);
+    && !item.preview && item.ci?.merged !== true;
+}
+
+/** Everything this pass acts on: PRs to read, plus finished work that still owes a PR. */
+export function ciPassCandidates(queue: TodoQueue): TodoItem[] {
+  return queue.items.filter((item) => pollable(item) || prOwed(item));
+}
+
+/**
+ * Finds the PR/MR a worker opened for its branch, without parsing what the worker said. Null when
+ * the remote cannot be read, the CLI fails, or no open PR exists yet.
+ */
+export function discoverPrUrl(run: CiRunner, worktree: string, branch: string | null): string | null {
+  if (!branch) return null;
+  const remote = remoteRepoOf(worktree);
+  if (!remote) return null;
+  if (remote.provider === 'github') {
+    const out = run('gh', ['pr', 'list', '--repo', remote.repo, '--head', branch, '--state', 'open', '--json', 'url']);
+    if (out.status !== 0) return null;
+    const url = parseJsonRows(out)?.find((row) => typeof row.url === 'string')?.url;
+    return typeof url === 'string' && url ? url : null;
+  }
+  const query = `projects/${encodeURIComponent(remote.repo)}/merge_requests`
+    + `?source_branch=${encodeURIComponent(branch)}&state=opened&per_page=1`;
+  const out = run('glab', ['api', '--hostname', remote.host, query]);
+  if (out.status !== 0) return null;
+  const first = parseJsonRows(out)?.[0];
+  if (!first) return null;
+  // `web_url` is canonical; build one only when GitLab did not send it.
+  if (typeof first.web_url === 'string' && first.web_url) return first.web_url;
+  const iid = typeof first.iid === 'number' ? first.iid : null;
+  return iid ? `https://${remote.host}/${remote.repo}/-/merge_requests/${iid}` : null;
+}
+
+/** Sets the PR and its fresh CI state on a todo; the one place both attach paths share. */
+export function attachPrFields(item: TodoItem, pr: TodoPr, now: number = Date.now()): void {
+  item.pr = pr;
+  item.ci = {
+    state: 'pending',
+    sha: null,
+    failed: [],
+    checkedAt: null,
+    graceUntil: new Date(now + CI_GRACE_MS).toISOString(),
+  };
+  item.ciFixRounds = 0;
+  item.lastFixSha = undefined;
+  item.prRequests = undefined;
+  item.prRequestSending = undefined;
+  item.ciForceApprovedBy = undefined;
+  item.ciForceReason = undefined;
+  // What was reported about the old PR says nothing about this one.
+  item.notified = (item.notified ?? []).filter((key) => !key.startsWith('ci-'));
 }
 
 interface CiPlan {
@@ -428,6 +536,12 @@ export interface CiPassResult {
   sent: number[];
   /** Todos whose CI conclusion was reported to its thread. */
   reported: number[];
+  /** Todos whose PR intec discovered for the branch and attached. */
+  attached: number[];
+  /** Todos a PR request was handed to. */
+  requested: number[];
+  /** Todos blocked because the worker finished again without opening a PR. */
+  blocked: number[];
 }
 
 /**
@@ -439,7 +553,7 @@ export interface CiPassResult {
  * Go parallel only when a pass with many PRs proves slow enough to matter.
  */
 export function pollTodoCi(home: string, options: RunOptions = {}, log: (line: string) => void = () => {}): CiPassResult {
-  const result: CiPassResult = { polled: [], sent: [], reported: [] };
+  const result: CiPassResult = { polled: [], sent: [], reported: [], attached: [], requested: [], blocked: [] };
   let queue: TodoQueue;
   try {
     queue = loadTodos(home);
@@ -447,16 +561,25 @@ export function pollTodoCi(home: string, options: RunOptions = {}, log: (line: s
     log(`không đọc được queue để kiểm CI: ${errorText(e)}`);
     return result;
   }
-  const targets = ciPollTargets(queue);
-  if (targets.length === 0) return result;
+  const candidates = ciPassCandidates(queue);
+  if (candidates.length === 0) return result;
   const now = (options.now ?? Date.now)();
   const run = options.ciRunner ?? defaultCiRunner;
+  const targets = candidates.filter((item) => Boolean(item.pr));
+  // One registry read for the gate: discovery only runs where a PR would actually be required.
+  const registry = readRegistryQuietly(home);
+  // One `prOwed` per candidate: it reads the worktree remote, which is a process spawn.
+  const owed = candidates.filter((item) => !item.pr).filter(prOwed).filter((item) => ciGateOn(registry, item));
   const observations = targets.map((item) => ({
     id: item.id,
     url: (item.pr as TodoPr).url,
     rounds: item.ciFixRounds ?? 0,
     obs: observeCi(run, item.pr as TodoPr),
   }));
+  // Discovery is a provider call too, so it runs with the pass outside the queue lock.
+  const discovered = owed
+    .map((item) => ({ id: item.id, url: discoverPrUrl(run, item.worktreePath ?? '', item.branch) }))
+    .filter((entry): entry is { id: number; url: string } => Boolean(entry.url));
   result.polled = targets.map((item) => item.id);
   const plans = applyObservations(home, observations, now, log);
   const events: { id: number; key: string; line: string }[] = [];
@@ -477,7 +600,131 @@ export function pollTodoCi(home: string, options: RunOptions = {}, log: (line: s
     for (const event of plan.events) events.push({ id: plan.id, ...event });
   }
   result.reported = reportCiEvents(home, events, options, now, log);
+  for (const entry of discovered) {
+    const attached = attachDiscoveredPr(home, entry.id, entry.url, now);
+    if (!attached) {
+      log(`todo #${entry.id}: thấy PR/MR ${entry.url} nhưng không gắn được (todo khác đang giữ hoặc URL lạ)`);
+      continue;
+    }
+    result.attached.push(entry.id);
+    log(`todo #${entry.id}: gắn ${attached.ci ? attached.pr?.url ?? entry.url : entry.url} — lượt sau đọc CI`);
+  }
+  // What still owes a PR gets one request per finish, capped; the queue changed above, so re-read.
+  for (const item of loadTodos(home).items.filter(prOwed)) {
+    const outcome = requestPr(home, item.id, options, log);
+    if (outcome === 'sent') result.requested.push(item.id);
+    if (outcome === 'blocked') result.blocked.push(item.id);
+  }
   return result;
+}
+
+/** Discovery path: attach a PR intec found itself, skipping the CLI-only validations. */
+function attachDiscoveredPr(home: string, id: number, url: string, now: number): TodoItem | null {
+  const pr = parsePrUrl(url);
+  if (!pr) return null;
+  return withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = queue.items.find((entry) => entry.id === id);
+    if (!item) return null;
+    if (item.pr?.url === pr.url) return item;
+    // Another open todo already owns this PR: leave both alone, a person decides.
+    const clash = queue.items.find((other) => other.id !== id && other.pr?.url === pr.url
+      && other.state !== 'approved' && other.state !== 'cancelled');
+    if (clash) return null;
+    attachPrFields(item, pr, now);
+    saveTodos(home, queue);
+    return item;
+  });
+}
+
+type PrRequestOutcome = 'skipped' | 'sent' | 'blocked';
+
+/**
+ * Asks the worker of one finished todo to open its PR, at most `CI_MAX_PR_REQUESTS` times.
+ *
+ * The claim (`prRequestSending`) is written under the queue lock before the hand-off, so two
+ * overlapping `todo run` passes can never send the same request twice. It stays set while the
+ * request sits in `pendingSend` waiting for a slot; a request that was delivered directly is
+ * counted and settled at once. A queued request that leaves `pendingSend` (flush handed it to the
+ * worker, so the follow-up list grew) is counted on the next decision; a claim left behind by a
+ * crash, or a send that failed, is simply released and costs nothing.
+ */
+function requestPr(home: string, id: number, options: RunOptions, log: (line: string) => void): PrRequestOutcome {
+  const decision = decidePrRequest(home, id);
+  if (decision !== 'claim') {
+    if (decision === 'blocked') {
+      log(`todo #${id}: blocked — đã yêu cầu PR ${CI_MAX_PR_REQUESTS} lần mà worker chưa mở`);
+    }
+    return decision === 'blocked' ? 'blocked' : 'skipped';
+  }
+  const sent = sendWorkerTask(
+    home, id, (item) => prRequestPrompt(item, baseBranchOf(readRegistryQuietly(home), item)), options, log,
+  );
+  withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = queue.items.find((entry) => entry.id === id);
+    if (!item) return;
+    if (sent === 'queued') {
+      // Waiting for a slot: the claim stays, no round is spent until it is really handed over.
+      return;
+    }
+    item.prRequestSending = undefined;
+    if (sent === 'delivered') item.prRequests = (item.prRequests ?? 0) + 1;
+    saveTodos(home, queue);
+  });
+  if (sent !== 'delivered') return 'skipped';
+  const round = loadTodos(home).items.find((entry) => entry.id === id)?.prRequests ?? 1;
+  log(`todo #${id}: xong mà chưa có PR — đã yêu cầu worker mở PR (lần ${round}/${CI_MAX_PR_REQUESTS})`);
+  return 'sent';
+}
+
+/** One locked decision for one todo: settle a delivered queued request, then claim or block. */
+function decidePrRequest(home: string, id: number): 'skip' | 'claim' | 'blocked' {
+  return withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = queue.items.find((entry) => entry.id === id);
+    if (!item) return 'skip';
+    let changed = false;
+    // A claim whose request left `pendingSend` was handed to the worker (the follow-up list grew):
+    // that delivery counts now. A claim left with no delivered follow-up (crash, failed send) is
+    // just released, so a dead claim can never keep the todo from being blocked or retried.
+    if (item.prRequestSending !== undefined && !item.pendingSend) {
+      if ((item.followUps?.length ?? 0) >= item.prRequestSending) {
+        item.prRequests = (item.prRequests ?? 0) + 1;
+      }
+      item.prRequestSending = undefined;
+      changed = true;
+    }
+    if (!prOwed(item) || !ciGateOn(readRegistryQuietly(home), item)) {
+      if (changed) saveTodos(home, queue);
+      return 'skip';
+    }
+    if (item.prRequestSending !== undefined || item.pendingSend) {
+      if (changed) saveTodos(home, queue);
+      return 'skip';
+    }
+    if ((item.prRequests ?? 0) >= CI_MAX_PR_REQUESTS) {
+      blockItem(item, `worker báo xong ${item.prRequests} lần nhưng chưa có PR/MR: mở PR cho branch `
+        + `${item.branch ?? '?'} rồi gắn bằng intec todo pr ${id} --url <url>`);
+      saveTodos(home, queue);
+      return 'blocked';
+    }
+    // The follow-up this request will add: the proof of delivery a later pass looks for.
+    item.prRequestSending = (item.followUps?.length ?? 0) + 1;
+    saveTodos(home, queue);
+    return 'claim';
+  });
+}
+
+/** The follow-up text: open a PR for this branch against the base, and how to attach it by hand. */
+export function prRequestPrompt(item: TodoItem, base: string): string {
+  const branch = item.branch ?? 'the current branch';
+  return [
+    `The work on todo #${item.id} is finished but no pull/merge request exists for branch ${branch} yet.`,
+    `Open a pull/merge request for ${branch} against ${base}: push the branch if needed, then create the PR/MR so CI runs.`,
+    'intec reads the PR from the project remote and attaches it automatically. If you already have the URL, you can also run:',
+    `intec todo pr ${item.id} --url <PR-or-MR-url>`,
+  ].join('\n');
 }
 
 function applyObservations(
@@ -592,27 +839,46 @@ export function ciFixPrompt(item: TodoItem): string {
   ].join('\n');
 }
 
-function sendFixTask(home: string, id: number, options: RunOptions, log: (line: string) => void): boolean {
+type SendOutcome = 'delivered' | 'queued' | 'failed';
+
+/**
+ * Hands one text to the todo's worker through the real `todo send` path (terminal, resume, launch
+ * or a queued request). `queued` and `failed` mean it did not reach the worker yet: the caller
+ * must not count work it did not hand over, and a queued request waits in `pendingSend`.
+ */
+function sendWorkerTask(
+  home: string,
+  id: number,
+  textOf: (item: TodoItem) => string,
+  options: RunOptions,
+  log: (line: string) => void,
+): SendOutcome {
   try {
     const item = requireTodo(loadTodos(home), id);
-    const text = ciFixPrompt(item);
+    const text = textOf(item);
     if (options.ciSend) {
-      // A seamed send answers `false` when it could not deliver, exactly like a queued request.
+      // A seamed send answers `false` when it could not deliver, like a failed hand-off.
       if (options.ciSend(item, text) === false) {
-        log(`todo #${id}: việc sửa CI chưa giao được — lượt sau thử lại`);
-        return false;
+        log(`todo #${id}: chưa giao được yêu cầu cho worker — lượt sau thử lại`);
+        return 'failed';
       }
-    } else if (sendTodo(home, id, text, { log }).via === 'queued') {
-      // No slot: the request waits on the todo, so this pass must not count a round for it.
-      return false;
+      return 'delivered';
     }
-    log(`todo #${id}: CI đỏ — đã giao việc sửa cho worker`);
-    return true;
+    if (sendTodo(home, id, text, { log }).via === 'queued') {
+      // No slot: the request waits on the todo, so nothing is handed over (and nothing is spent).
+      return 'queued';
+    }
+    return 'delivered';
   } catch (e) {
-    // No round is consumed: the next pass reads the same sha as red and tries again.
-    log(`todo #${id}: không giao được việc sửa CI (${errorText(e)}) — lượt sau thử lại`);
-    return false;
+    log(`todo #${id}: không giao được yêu cầu (${errorText(e)}) — lượt sau thử lại`);
+    return 'failed';
   }
+}
+
+function sendFixTask(home: string, id: number, options: RunOptions, log: (line: string) => void): boolean {
+  const delivered = sendWorkerTask(home, id, ciFixPrompt, options, log) === 'delivered';
+  if (delivered) log(`todo #${id}: CI đỏ — đã giao việc sửa cho worker`);
+  return delivered;
 }
 
 /** Drops the `lastFixSha` claim of a send that never landed, so the next pass retries it. */

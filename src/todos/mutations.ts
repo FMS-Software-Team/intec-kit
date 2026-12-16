@@ -12,7 +12,7 @@ import { execOrca, loadRegistry, orcaCommand, registryPath, type OrcaRun } from 
 import { removeWorktree, worktreeRemovalArgs } from "./orca.js";
 import { parseOptionalSkillSpec, parseSkillSpec } from "./skill-spec.js";
 import {
-  ALLOWED_RUNNERS, CI_GRACE_MS, DEFAULT_DEFAULTS, 
+  ALLOWED_RUNNERS, DEFAULT_DEFAULTS, 
   type TimerPatch, type TodoClosedWorktree, type TodoDefaults, type TodoItem,
   type TodoQueue, type TodoState, type TodoTimer,
 } from "./types.js";
@@ -21,7 +21,7 @@ import {
   normalizeOptional, parseTimerInterval,
   parseTimerWindow, requireTodo, saveTodos, shorten, withLock,
 } from "./store.js";
-import { ciGateBlocksOf, parsePrUrl, remoteHostOf } from "./ci.js";
+import { attachPrFields, ciGateBlocksOf, parsePrUrl, remoteHostOf } from "./ci.js";
 import { expandHome } from "../paths.js";
 
 export function nextId(items: TodoItem[]): number {
@@ -353,6 +353,9 @@ export function closeTodo(home: string, id: number, opts: CloseTodoOptions = {})
       killPreviewWorker(home, item, opts.docker);
       cleanupPreviewResources(home, item, opts.docker, undefined, (o) => removeProxyRoute(o));
     }
+    // The gate is read before the worktrees go away: a done todo that still owes a PR (or whose CI is
+    // not green) must not look approved just because the close cleared its worktree pointer.
+    const gateBlocked = ciGateBlocksOf(home, item);
     const removed: string[] = [];
     const failed: CloseFailure[] = [];
     const closed: TodoClosedWorktree[] = [];
@@ -377,7 +380,7 @@ export function closeTodo(home: string, id: number, opts: CloseTodoOptions = {})
     const wasDone = item.state === 'done';
     if (failed.length === 0) {
       // A red or unread CI keeps `done`: a close cleans up, it never approves work CI rejected.
-      if (wasDone && !ciGateBlocksOf(home, item)) item.state = 'approved';
+      if (wasDone && !gateBlocked) item.state = 'approved';
       item.error = null;
       // The close is the newer decision; a request typed before it must not revive the todo.
       item.pendingSend = undefined;
@@ -498,6 +501,9 @@ export function retryTodo(home: string, id: number, opts: { actor?: PreviewActor
     item.session = undefined;
     item.stoppedAt = undefined;
     item.stopEligibleAt = undefined;
+    // A fresh launch owes nothing to the previous PR requests.
+    item.prRequests = undefined;
+    item.prRequestSending = undefined;
     clearVerifyResult(item);
     item.notifyGaveUp = undefined;
     item.notifyAttempts = undefined;
@@ -520,6 +526,8 @@ export function unblockTodo(home: string, id: number, opts: { actor?: PreviewAct
     // A person who unblocks starts the fix budget over instead of blocking on the next red.
     item.ciFixRounds = 0;
     item.lastFixSha = undefined;
+    item.prRequests = undefined;
+    item.prRequestSending = undefined;
     clearVerifyResult(item);
     saveTodos(home, queue);
     return item;
@@ -549,20 +557,8 @@ export function attachTodoPr(home: string, id: number, rawUrl: string): TodoItem
     const clash = queue.items.find((other) => other.id !== item.id && other.pr?.url === pr.url
       && other.state !== 'approved' && other.state !== 'cancelled');
     if (clash) throw new Error(`${pr.url} đã gắn vào todo #${clash.id} (${clash.state}); đóng todo đó trước`);
-    item.pr = pr;
-    item.ci = {
-      state: 'pending',
-      sha: null,
-      failed: [],
-      checkedAt: null,
-      graceUntil: new Date(Date.now() + CI_GRACE_MS).toISOString(),
-    };
-    item.ciFixRounds = 0;
-    item.lastFixSha = undefined;
-    item.ciForceApprovedBy = undefined;
-    item.ciForceReason = undefined;
-    // What was reported about the old PR says nothing about this one.
-    item.notified = (item.notified ?? []).filter((key) => !key.startsWith('ci-'));
+    // The same field reset discovery uses, so a discovered and a pasted PR behave identically.
+    attachPrFields(item, pr);
     saveTodos(home, queue);
     return item;
   });

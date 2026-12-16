@@ -177,6 +177,10 @@ export interface TodoItem {
   ciFixRounds?: number;
   /** Head sha the last fix task was sent for, so a finish without a new commit is caught. */
   lastFixSha?: string;
+  /** Times intec asked the worker to open a PR for a finished todo that had none. */
+  prRequests?: number;
+  /** A PR request is being handed over: the follow-up count that proves it was delivered. */
+  prRequestSending?: number;
   /** Set when a person approved despite CI, so the override stays readable on the todo. */
   ciForceApprovedBy?: string;
   ciForceReason?: string;
@@ -215,6 +219,10 @@ export interface LegacyReviewer {
 
 /** Red CI rounds intec may hand back to the worker before it blocks the todo. */
 export const CI_MAX_FIX_ROUNDS = 4;
+/** Times intec may ask the same todo's worker to open a PR before it blocks the todo. */
+export const CI_MAX_PR_REQUESTS = 2;
+/** Where intec asks a worker to open its PR when the project names no preview base. */
+export const CI_DEFAULT_PR_BASE = 'dev';
 /** How long after a PR is attached (or a new commit appears) 0 checks still mean "pending". */
 export const CI_GRACE_MS = 90_000;
 /** Failed job names kept on the todo and reported to the chat. */

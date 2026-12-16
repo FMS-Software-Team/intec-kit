@@ -395,6 +395,25 @@ lưu token nào. Cách đọc nằm ở [src/todos/ci.ts](../src/todos/ci.ts):
   worker. Worker báo xong mà sha không đổi thì `blocked` ("chưa push commit mới").
 - PR đã merge ⇒ thôi đọc CI, không chặn; PR đóng mà chưa merge ⇒ `blocked`.
 
+#### Worker xong mà chưa có PR
+
+Todo `done` còn worktree, chưa gắn PR, dự án không tắt cổng và worktree có `origin` đọc được thì
+intec **tự đòi PR** thay vì chờ hook của từng harness: nó gửi worker đúng một yêu cầu qua đường
+`intec todo send` (terminal, resume, launch hoặc request chờ slot), bằng tiếng Anh, kêu mở PR/MR cho
+branch hiện tại vào base của dự án (`preview.base`, mặc định `dev`) và nhắc `intec todo pr <id> --url`.
+Trong lúc đó `done` **không** được báo: tin đi ra là `code-done` (chưa có PR), còn approve/close/wait
+vẫn coi todo là chưa xong.
+
+PR được gắn tự động, không cần worker dán URL: mỗi lượt `todo run` hỏi thẳng provider cho branch của
+worktree (`gh pr list --head <branch>`, hoặc `glab api …merge_requests?source_branch=…`), thấy PR đang
+mở thì gắn bằng đúng `pr`/`ci` như `intec todo pr`, và lượt sau `pollTodoCi` đọc CI — vòng sửa CI đỏ và
+tin `done` chỉ khi xanh cứ thế tiếp quản. Tối đa **2** yêu cầu mở PR cho một todo
+(`CI_MAX_PR_REQUESTS`): worker xong lần nữa mà vẫn không có PR thì todo `blocked` kèm lý do và lệnh gắn
+PR, không đòi mãi. Yêu cầu không giao được (chờ slot, Orca lỗi) không tính vào hạn mức; `retry`/`unblock`
+xoá bộ đếm. Worktree không có `origin` đọc được (hoặc dự án `ci: { required: false }`, hoặc todo preview)
+thì giữ nguyên hành vi cũ: `done` báo ngay, không đòi PR — intec không thể gắn hay đọc một PR nó không
+định danh được.
+
 Đọc CI nằm **ngoài** khoá queue (cùng kiểu với đọc catalogue skill): mỗi lượt `todo run` lấy danh sách
 todo cần đọc, gọi provider ngoài lock, rồi khoá lại để ghi — nên `gh`/`glab` và `openmausbot send`
 không bao giờ giữ khoá queue, và một lượt đọc chậm không chặn thao tác trên todo khác. Một provider
@@ -441,7 +460,7 @@ có thể gộp nhiều todo chạy skill khác nhau; todo giao trước khi có
 
 Todo có PR gắn qua `intec todo pr` báo thêm các sự kiện CI, mỗi loại có khoá riêng nên không lặp:
 `code-done` (`code-done#<vòng>`) khi worker xong mà CI chưa có kết luận — bot vẫn biết việc đã xong,
-không kẹt; `done` (`done#<vòng>`) chỉ khi CI xanh, dòng có `· CI xanh · [PR #12](url) · sha <sha7>`;
+không kẹt; nếu todo còn chưa có PR thì dòng này nói `chưa có PR (đã yêu cầu k/2) · đang yêu cầu worker mở PR`; `done` (`done#<vòng>`) chỉ khi CI xanh, dòng có `· CI xanh · [PR #12](url) · sha <sha7>`;
 `ci-red` (`ci-red#<sha7>`) một lần cho mỗi commit đỏ; `ci-blocked` (`ci-blocked#<sha7>`) khi hết 4 vòng;
 `ci-none` (`ci-none#<hash lý do>`) khi không đọc được CI. GitLab dùng `[MR !<n>](url)`. Todo `blocked`
 vì CI đỏ chỉ nhận **một** tin (`ci-blocked`), không thêm tin `failed`.

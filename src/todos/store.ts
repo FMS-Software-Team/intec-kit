@@ -362,6 +362,8 @@ function parseItemFields(o: Record<string, unknown>, where: string, onWarn?: (ms
   const ci = parseCi(o.ci, `${where}.ci`);
   const ciFixRounds = optionalCount(o.ciFixRounds, `${where}.ciFixRounds`);
   const lastFixSha = optionalString(o.lastFixSha);
+  const prRequests = optionalCount(o.prRequests, `${where}.prRequests`);
+  const prRequestSending = optionalCount(o.prRequestSending, `${where}.prRequestSending`);
   const ciForceApprovedBy = optionalString(o.ciForceApprovedBy);
   const ciForceReason = optionalString(o.ciForceReason);
   const verify = o.verify === undefined ? null : parseVerifyResult(o.verify, `${where}.verify`);
@@ -410,6 +412,8 @@ function parseItemFields(o: Record<string, unknown>, where: string, onWarn?: (ms
     ...(ci ? { ci } : {}),
     ...(ciFixRounds === undefined ? {} : { ciFixRounds }),
     ...(lastFixSha ? { lastFixSha } : {}),
+    ...(prRequests === undefined ? {} : { prRequests }),
+    ...(prRequestSending === undefined ? {} : { prRequestSending }),
     ...(ciForceApprovedBy ? { ciForceApprovedBy } : {}),
     ...(ciForceReason ? { ciForceReason } : {}),
     ...(verify ? { verify } : {}),
@@ -644,6 +648,8 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     ...(item.ci ? { ci: item.ci } : {}),
     ...(item.ciFixRounds ? { ciFixRounds: item.ciFixRounds } : {}),
     ...(item.lastFixSha ? { lastFixSha: item.lastFixSha } : {}),
+    ...(item.prRequests ? { prRequests: item.prRequests } : {}),
+    ...(item.prRequestSending === undefined ? {} : { prRequestSending: item.prRequestSending }),
     ...(item.ciForceApprovedBy ? { ciForceApprovedBy: item.ciForceApprovedBy } : {}),
     ...(item.ciForceReason ? { ciForceReason: item.ciForceReason } : {}),
     ...(item.verify ? { verify: item.verify } : {}),
