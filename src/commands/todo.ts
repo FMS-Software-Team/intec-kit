@@ -59,7 +59,8 @@ commands:
                         refuses unless CI is green (--force --reason "<text>" overrides)
   close <id>            remove the todo's worktrees through Orca, then mark it closed
                         [--force] [--keep-branch] [--dry-run] [--json]
-                        only done/approved/cancelled; a failed worktree stays for a retry
+                        done/approved/cancelled settle it; failed/blocked keep state
+                        and error; --force drops uncommitted work; orphans go too
   unblock <id>          requeue a blocked todo
   wait <id[,id]>        block until the todos finish: exit 0 done/approved,
                         2 failed/cancelled/blocked, 3 timeout, 4 an agent waits for you

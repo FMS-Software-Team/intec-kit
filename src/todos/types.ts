@@ -117,6 +117,8 @@ export interface TodoItem {
   worktreePath: string | null;
   /** Extra repo worktrees created for this todo; the guard may write in these too. */
   worktrees?: string[];
+  /** Worktrees a retry or unblock detached from the todo; the next close removes them too. */
+  orphanWorktrees?: string[];
   orcaSessionId: string | null;
   operationId: string | null;
   branch: string | null;

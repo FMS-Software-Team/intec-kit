@@ -153,6 +153,7 @@ export interface TodoView {
   createdAt: string;
   worktreePath: string | null;
   worktrees: string[];
+  orphanWorktrees?: string[];
   orcaSessionId: string | null;
   branch: string | null;
   error: string | null;
@@ -417,6 +418,7 @@ export interface TodoSummaryItem {
   blockedMessage: string | null;
   branch: string | null;
   worktreePath: string | null;
+  orphanWorktrees?: string[];
   prNumber: number | null;
   prUrl: string | null;
   priority: number;

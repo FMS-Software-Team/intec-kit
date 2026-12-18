@@ -634,8 +634,50 @@ describe('http surface', () => {
     expect(body.schemaVersion).toBe('1');
     expect(body.ok).toBe(false);
     expect(body.error.code).toBe('INVALID_TRANSITION');
-    expect(body.error.message).toMatch(/only a finished todo/);
+    expect(body.error.message).toMatch(/only a settled todo/);
     expect(loadTodos(home).items[0].state).toBe('running');
+  });
+
+  it('closes a failed todo while keeping its state and error', async () => {
+    seedProjects();
+    seedQueue();
+    const queue = loadTodos(home);
+    queue.items[0].state = 'failed';
+    queue.items[0].error = 'boom';
+    saveTodos(home, queue);
+    const handle = await start({
+      run: (_cmd, args) => {
+        if (args[0] === 'worktree' && args[1] === 'rm') {
+          return JSON.stringify({ ok: true, result: { branchDeleted: true, branchDeleteOutcome: 'deleted' } });
+        }
+        throw new Error(`unexpected orca call: ${args.join(' ')}`);
+      },
+    });
+    const origin = `http://127.0.0.1:${handle.port}`;
+    const res = await get(handle, '/api/todos/1/close', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(res.status).toBe(200);
+    const saved = loadTodos(home).items[0];
+    expect(saved.state).toBe('failed');
+    expect(saved.error).toBe('boom');
+    expect(saved.worktreePath).toBeNull();
+    expect(saved.closedAt).toBeTruthy();
+  });
+
+  it('returns orphan worktrees from GET /api/todos/:id', async () => {
+    seedProjects();
+    seedQueue();
+    const orphan = path.join(home, 'wt', 'old-one');
+    const queue = loadTodos(home);
+    queue.items[0].state = 'failed';
+    queue.items[0].orphanWorktrees = [orphan];
+    saveTodos(home, queue);
+    const handle = await start();
+    const detail = await (await get(handle, '/api/todos/1')).json() as { orphanWorktrees?: string[] };
+    expect(detail.orphanWorktrees).toEqual([orphan]);
   });
 
   it('requires a session for POST /close', async () => {

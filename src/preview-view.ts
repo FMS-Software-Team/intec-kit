@@ -117,6 +117,7 @@ export interface TodoSummaryItem {
   blockedMessage: string | null;
   branch: string | null;
   worktreePath: string | null;
+  orphanWorktrees?: string[];
   prNumber: number | null;
   prUrl: string | null;
   priority: number;
@@ -244,6 +245,7 @@ export function serializeTodoSummary(opts: {
     blockedMessage: item.preview?.blockedMessage ?? null,
     branch: item.branch,
     worktreePath: item.worktreePath,
+    ...(item.orphanWorktrees?.length ? { orphanWorktrees: item.orphanWorktrees } : {}),
     prNumber: item.preview?.prNumber ?? null,
     prUrl: item.preview?.prUrl ?? null,
     priority: item.priority ?? 0,

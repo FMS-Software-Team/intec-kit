@@ -290,7 +290,22 @@ export function approveTodo(home: string, id: number, opts: ApproveTodoOptions =
 }
 
 /** A close only accepts a todo whose work is settled; anything else must be stopped in Orca first. */
-const CLOSABLE_STATES: readonly TodoState[] = ['done', 'approved', 'cancelled'];
+const CLOSABLE_STATES: readonly TodoState[] = ['done', 'approved', 'cancelled', 'failed', 'blocked'];
+
+/** The worktrees the todo currently owns (not the orphans a retry or unblock detached). */
+function ownedWorktreePathsOf(item: TodoItem): string[] {
+  return [...new Set(
+    [item.worktreePath, ...(item.worktrees ?? [])]
+      .filter((p): p is string => typeof p === 'string' && p.length > 0),
+  )];
+}
+
+/** Keeps the detached worktree paths on the todo so the next close removes them too. */
+function detachWorktrees(item: TodoItem): void {
+  const own = ownedWorktreePathsOf(item);
+  if (!own.length) return;
+  item.orphanWorktrees = [...new Set([...(item.orphanWorktrees ?? []), ...own])];
+}
 
 export interface CloseTodoOptions {
   /** Discard uncommitted and untracked work; Orca refuses those removals without it. */
@@ -338,21 +353,16 @@ export function closeTodo(home: string, id: number, opts: CloseTodoOptions = {})
     const queue = loadTodos(home);
     const item = requireTodo(queue, id) as TodoItemWithPreview;
     if (!CLOSABLE_STATES.includes(item.state)) {
-      throw new Error(`todo #${id} is ${item.state}; only a finished todo (done, approved or cancelled) can be closed (stop the agent in Orca first)`);
+      throw new Error(`todo #${id} is ${item.state}; only a settled todo (done, approved, cancelled, failed or blocked) can be closed (stop the agent in Orca first)`);
     }
-    const targets = [...new Set(
-      [item.worktreePath, ...(item.worktrees ?? [])]
-        .filter((p): p is string => typeof p === 'string' && p.length > 0),
-    )];
+    const targets = [...new Set([...ownedWorktreePathsOf(item), ...(item.orphanWorktrees ?? [])])];
     const commands = targets.map((p) => worktreeRemovalArgs(p, { force: opts.force, keepBranch: opts.keepBranch }));
     if (opts.dryRun === true) {
       return { item, unlocked: [], removed: [], failed: [], closed: [], dryRun: true, commands };
     }
-    // The preview stack belongs to the worktree, so it goes first, exactly as cancel does it.
-    if (item.preview) {
-      killPreviewWorker(home, item, opts.docker);
-      cleanupPreviewResources(home, item, opts.docker, undefined, (o) => removeProxyRoute(o));
-    }
+    const hadPreview = Boolean(item.preview);
+    const previewPhase = hadPreview ? projectPreviewState(item, queue) : null;
+    const previewRound = item.preview?.round ?? 0;
     // The gate is read before the worktrees go away: a done todo that still owes a PR (or whose CI is
     // not green) must not look approved just because the close cleared its worktree pointer.
     const gateBlocked = ciGateBlocksOf(home, item);
@@ -372,23 +382,34 @@ export function closeTodo(home: string, id: number, opts: CloseTodoOptions = {})
       const gone = new Set(removed);
       if (item.worktreePath && gone.has(item.worktreePath)) item.worktreePath = null;
       item.worktrees = (item.worktrees ?? []).filter((p) => !gone.has(p));
+      const orphans = (item.orphanWorktrees ?? []).filter((p) => !gone.has(p));
+      item.orphanWorktrees = orphans.length ? orphans : undefined;
       // Every close keeps its own verdicts, so a retried partial close still explains both paths.
       const byPath = new Map((item.closed ?? []).map((entry) => [entry.path, entry]));
       for (const entry of closed) byPath.set(entry.path, entry);
       item.closed = [...byPath.values()];
     }
     const wasDone = item.state === 'done';
+    // failed/blocked keep their state and original error: closing only removed the worktrees.
+    const keepsState = item.state === 'failed' || item.state === 'blocked';
     if (failed.length === 0) {
       // A red or unread CI keeps `done`: a close cleans up, it never approves work CI rejected.
       if (wasDone && !gateBlocked) item.state = 'approved';
-      item.error = null;
+      if (!keepsState) item.error = null;
       // The close is the newer decision; a request typed before it must not revive the todo.
       item.pendingSend = undefined;
       // `closedAt` marks when the worktrees went away; re-closing an already clean todo keeps it.
       item.closedAt ??= new Date().toISOString();
       item.worktreePath = null;
       item.worktrees = [];
-    } else {
+      item.orphanWorktrees = undefined;
+      // The preview stack belongs to the worktree, so it goes only once every removal succeeded.
+      if (item.preview) {
+        killPreviewWorker(home, item, opts.docker);
+        cleanupPreviewResources(home, item, opts.docker, undefined, (o) => removeProxyRoute(o));
+        item.preview = undefined;
+      }
+    } else if (!keepsState) {
       item.error = `close: ${failed.length}/${targets.length} worktree chưa xoá — ${failed.map((f) => `${f.path}: ${f.error}`).join('; ')}`;
     }
     const unlocked = wasDone && item.state === 'approved'
@@ -396,15 +417,14 @@ export function closeTodo(home: string, id: number, opts: CloseTodoOptions = {})
       : [];
     saveTodos(home, queue);
     // A preview todo keeps its phase, but the close is still a decision worth naming in the journal.
-    if (item.preview && opts.actor) {
-      const phase = projectPreviewState(item, queue);
+    if (hadPreview && previewPhase && opts.actor) {
       appendJournalEntry(home, {
         todo: item.id,
-        from: phase,
-        to: phase,
+        from: previewPhase,
+        to: previewPhase,
         actor: opts.actor,
         reason: failed.length ? 'close:failed' : 'close',
-        round: item.preview.round ?? 0,
+        round: previewRound,
       });
     }
     return { item, unlocked, removed, failed, closed, dryRun: false, commands };
@@ -490,8 +510,10 @@ export function retryTodo(home: string, id: number, opts: { actor?: PreviewActor
       return requeueBlockedPreviewTodo(home, queue, item, opts.actor ?? 'cli');
     }
     if (item.state !== 'failed') throw new Error(`todo #${id} is ${item.state}; only a failed todo can be retried`);
+    detachWorktrees(item);
     item.state = 'ready';
     item.error = null;
+    item.closedAt = undefined;
     item.worktreePath = null;
     item.worktrees = [];
     item.orcaSessionId = null;
@@ -521,8 +543,19 @@ export function unblockTodo(home: string, id: number, opts: { actor?: PreviewAct
     if (item.preview) {
       return requeueBlockedPreviewTodo(home, queue, item, opts.actor ?? 'cli');
     }
+    // The next dispatch creates a new worktree, so the old one becomes an orphan for close.
+    detachWorktrees(item);
     item.state = 'ready';
     item.error = null;
+    item.closedAt = undefined;
+    item.worktreePath = null;
+    item.worktrees = [];
+    item.branch = null;
+    item.orcaSessionId = null;
+    item.operationId = null;
+    item.session = undefined;
+    item.stoppedAt = undefined;
+    item.stopEligibleAt = undefined;
     // A person who unblocks starts the fix budget over instead of blocking on the next red.
     item.ciFixRounds = 0;
     item.lastFixSha = undefined;

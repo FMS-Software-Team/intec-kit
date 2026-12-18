@@ -376,6 +376,7 @@ function parseItemFields(o: Record<string, unknown>, where: string, onWarn?: (ms
   const preview = parsePreviewData(o.preview, `${where}.preview`, onWarn);
   const closedAt = optionalString(o.closedAt);
   const closed = parseClosed(o.closed, `${where}.closed`);
+  const orphanWorktrees = optionalStringList(o.orphanWorktrees, `${where}.orphanWorktrees`);
   const skill = parseOptionalSkillSpec(o.skill, `${where}.skill`);
   // Written by intec itself at dispatch; read loosely so a hand edit never blocks the queue.
   const ranSkill = optionalString(o.ranSkill);
@@ -425,6 +426,7 @@ function parseItemFields(o: Record<string, unknown>, where: string, onWarn?: (ms
     ...(priority === undefined ? {} : { priority }),
     ...(closedAt ? { closedAt } : {}),
     ...(closed.length ? { closed } : {}),
+    ...(orphanWorktrees.length ? { orphanWorktrees } : {}),
     ...(preview ? { preview } : {}),
     ...(skill ? { skill } : {}),
     ...(ranSkill ? { ranSkill } : {}),
@@ -628,6 +630,7 @@ function serializeItem(item: TodoItem): Record<string, unknown> {
     createdAt: item.createdAt,
     worktreePath: item.worktreePath,
     worktrees: item.worktrees ?? [],
+    ...(item.orphanWorktrees?.length ? { orphanWorktrees: item.orphanWorktrees } : {}),
     orcaSessionId: item.orcaSessionId,
     operationId: item.operationId,
     branch: item.branch,
