@@ -100,9 +100,9 @@ export function TodoDrawer({ todo, todos, onClose, onRefresh }: DrawerProps) {
   const canCancel = ['ready', 'failed', 'blocked', 'done'].includes(todo.state)
     || (Boolean(preview) && todo.state !== 'approved' && todo.state !== 'cancelled');
   // Closing is for a settled todo that still owns a worktree; Orca does the removal.
-  const closePaths = [todo.worktreePath, ...(todo.worktrees ?? [])]
+  const closePaths = [...new Set([todo.worktreePath, ...(todo.worktrees ?? []), ...(todo.orphanWorktrees ?? [])])]
     .filter((worktree): worktree is string => Boolean(worktree));
-  const canClose = ['done', 'approved', 'cancelled'].includes(todo.state) && closePaths.length > 0;
+  const canClose = ['done', 'approved', 'cancelled', 'failed', 'blocked'].includes(todo.state) && closePaths.length > 0;
   const configuredModel = run?.configuredModel ?? todo.runner?.model ?? todo.model;
   const actualModel = run?.model ?? null;
   const modelDrift = Boolean(configuredModel && actualModel && configuredModel !== actualModel);

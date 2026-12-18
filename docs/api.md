@@ -433,7 +433,7 @@ Response (`200`):
 
 ### `POST /api/todos/:id/close`
 
-Closes a finished todo: removes each of its worktrees through Orca (`worktree rm --json`, with `--delete-branch` unless `keepBranch`), records what Orca proved about each local branch, then marks the todo closed (`done → approved`, `approved`/`cancelled` unchanged). Requires `done`, `approved` or `cancelled`; a running todo must be stopped in Orca first.
+Closes a settled todo: removes each of its worktrees through Orca (`worktree rm --json`, with `--delete-branch` unless `keepBranch`), records what Orca proved about each local branch, then marks the todo closed. Requires `done`, `approved`, `cancelled`, `failed` or `blocked`; anything else must be stopped in Orca first. `done → approved` (unless CI gates block), `approved`/`cancelled` keep their state, and `failed`/`blocked` keep their state and original `error` (closing only removes the worktrees). Each close also removes `orphanWorktrees` left behind by a `retry`/`unblock`, and a worktree Orca reports as `worktree_not_found` counts as removed. The preview stack and `preview` field are cleared only after every worktree removal succeeds.
 
 Request body (both fields optional):
 
@@ -478,7 +478,7 @@ Partial failure (`409`): worktrees that were removed are already gone from the t
 }
 ```
 
-`uncommitted: true` is the signal the dashboard uses to offer a second, force confirmation. A state that cannot be closed returns `400` with `code: "INVALID_TRANSITION"`; an unknown todo returns `404` with `code: "NOT_FOUND"`.
+`uncommitted: true` is the signal the dashboard uses to offer a second, force confirmation. Getting the detail (`GET /api/todos/:id`) or `intec todo show <id> --json` returns `orphanWorktrees` when a retry or unblock detached older worktrees. A state that cannot be closed returns `400` with `code: "INVALID_TRANSITION"`; an unknown todo returns `404` with `code: "NOT_FOUND"`.
 
 ---
 

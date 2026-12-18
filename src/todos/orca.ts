@@ -113,7 +113,15 @@ export interface WorktreeRemoval {
   branchDeleteOutcome: string | null;
   /** Orca refused because the checkout still has uncommitted or untracked work. */
   uncommitted: boolean;
+  /** The path no longer exists in Orca; the removal counts as done. */
+  missing?: boolean;
   error: string | null;
+}
+
+/** Orca's answer when the worktree was already removed by hand or pruned. */
+function isWorktreeNotFound(parsed: Record<string, unknown>, message: string): boolean {
+  const code = text(obj(parsed.error).code);
+  return code === 'worktree_not_found' || /worktree not found\b/i.test(message);
 }
 
 /**
@@ -171,6 +179,9 @@ function readWorktreeRemoval(raw: string): WorktreeRemoval | null {
   if (!parsed) return null;
   if (parsed.ok === false) {
     const message = errorMessageOf(parsed);
+    if (isWorktreeNotFound(parsed, message)) {
+      return { ok: true, branchDeleteOutcome: null, uncommitted: false, missing: true, error: null };
+    }
     return { ok: false, branchDeleteOutcome: null, uncommitted: isDirtyWorktreeRefusal(message), error: message };
   }
   const result = obj(parsed.result ?? parsed);
@@ -220,6 +231,9 @@ export function removeWorktree(
       if (reply) return reply;
     }
     const error = output.stderr || output.message;
+    if (/worktree not found\b/i.test(error)) {
+      return { ok: true, branchDeleteOutcome: null, uncommitted: false, missing: true, error: null };
+    }
     return { ok: false, branchDeleteOutcome: null, uncommitted: isDirtyWorktreeRefusal(error), error };
   }
 }

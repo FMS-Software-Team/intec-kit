@@ -235,6 +235,8 @@ function dispatchItem(queue: TodoQueue, item: TodoItem, ctx: DispatchContext): s
       }
       if (!created.worktreePath) throw new Error(`extra repo "${project.name}" worktree returned no path`);
       extras.push({ name: project.name, path: created.worktreePath });
+      // Kept as soon as it exists, so a later failure still lets retry/close clean it up.
+      item.worktrees = extras.map((e) => e.path);
     }
 
     const main = resolved[0];

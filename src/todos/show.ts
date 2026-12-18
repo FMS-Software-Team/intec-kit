@@ -16,6 +16,7 @@ export function todoShowLines(
     `#${item.id}  ${item.name}  ${item.state}${branch}`,
     `     worktree ${item.worktreePath ?? '-'}`,
   ];
+  if (item.orphanWorktrees?.length) lines.push(`     orphan  ${item.orphanWorktrees.join(' ')}`);
   // The model this todo would run with right now, not a snapshot taken when it was queued.
   const worker = resolveRunner(registry, item, queue ?? {});
   const effort = worker.effort ? ` effort ${worker.effort}` : '';

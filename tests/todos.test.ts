@@ -26,6 +26,8 @@ import { todo as todoCommand } from '../src/commands.js';
 import { nowDispatchMessage } from '../src/commands/todo.js';
 import { buildSnapshot } from '../src/dashboard/snapshot.js';
 import { fakeSkillRun, piSkills } from './fixtures/pi-skills.js';
+import { blankPreviewData } from '../src/preview-lifecycle.js';
+import { serializeTodoDetail } from '../src/preview-view.js';
 
 let home: string;
 let repoDir: string;
@@ -470,8 +472,38 @@ describe('state changes', () => {
     expect(retried.worktreePath).toBeNull();
     expect(retried.branch).toBeNull();
     expect(retried.operationId).toBeNull();
+    expect(retried.orphanWorktrees).toEqual(['/w/old']);
     expect(() => retryTodo(home, 2)).toThrow(/only a failed todo/);
     expect(unblockTodo(home, 2).state).toBe('ready');
+  });
+
+  it('retry and unblock keep dropped worktrees as orphans and clear the old close mark', () => {
+    seed([
+      baseItem(1, {
+        state: 'failed', worktreePath: '/w/old', worktrees: ['/w/extra'],
+        orphanWorktrees: ['/w/older'], closedAt: '2026-12-01T00:00:00.000Z',
+      }),
+      baseItem(2, { state: 'blocked', worktreePath: '/w/blocked', orphanWorktrees: ['/w/older'] }),
+    ]);
+    const retried = retryTodo(home, 1);
+    expect(retried.orphanWorktrees).toEqual(['/w/older', '/w/old', '/w/extra']);
+    expect(retried.worktreePath).toBeNull();
+    expect(retried.worktrees).toEqual([]);
+    expect(retried.closedAt).toBeUndefined();
+    const unblocked = unblockTodo(home, 2);
+    expect(unblocked.state).toBe('ready');
+    expect(unblocked.worktreePath).toBeNull();
+    expect(unblocked.orphanWorktrees).toEqual(['/w/older', '/w/blocked']);
+  });
+
+  it('a preview blocked retry keeps its worktree and adds no orphan', () => {
+    seed([baseItem(1, {
+      state: 'blocked', worktreePath: '/w/live',
+      preview: { ...blankPreviewData(1), phase: 'blocked', blockedReason: 'infrastructure' },
+    })]);
+    const retried = retryTodo(home, 1);
+    expect(retried.worktreePath).toBe('/w/live');
+    expect(retried.orphanWorktrees).toBeUndefined();
   });
 
   it('retry gives a gave-up report a fresh notify budget', () => {
@@ -582,13 +614,128 @@ describe('close a finished todo', () => {
       baseItem(3, { state: 'dispatching', worktreePath: wt('c') }),
     ]);
     for (const id of [1, 2, 3]) {
-      expect(() => closeTodo(home, id, { run: fakeRemove([]) })).toThrow(/only a finished todo/);
+      expect(() => closeTodo(home, id, { run: fakeRemove([]) })).toThrow(/only a settled todo/);
     }
     expect(loadTodos(home).items.map((i) => i.worktreePath)).toEqual([wt('a'), null, wt('c')]);
   });
 
+  it('closes failed and blocked todos while keeping their state and original error', () => {
+    seed([
+      baseItem(1, { state: 'failed', error: 'boom', worktreePath: wt('a') }),
+      baseItem(2, { state: 'blocked', error: 'dirty', worktreePath: wt('b'), worktrees: [wt('c')] }),
+    ]);
+    const failed = closeTodo(home, 1, { run: fakeRemove([]) });
+    expect(failed.item.state).toBe('failed');
+    expect(failed.item.error).toBe('boom');
+    expect(failed.item.worktreePath).toBeNull();
+    expect(failed.item.closedAt).toBeTruthy();
+    expect(failed.unlocked).toEqual([]);
+
+    // A dirty refusal leaves the original error alone; the forced close still keeps it.
+    const refused = closeTodo(home, 2, {
+      run: fakeRemove([], (p) => (p === wt('b') ? 'Worktree has uncommitted or untracked changes.' : null)),
+    });
+    expect(refused.item.error).toBe('dirty');
+    expect(refused.removed).toEqual([wt('c')]);
+    expect(refused.item.worktreePath).toBe(wt('b'));
+    expect(refused.item.worktrees).toEqual([]);
+    const forced = closeTodo(home, 2, { run: fakeRemove([]), force: true });
+    expect(forced.item.state).toBe('blocked');
+    expect(forced.item.error).toBe('dirty');
+    expect(forced.item.worktreePath).toBeNull();
+    expect(forced.item.worktrees).toEqual([]);
+    expect(forced.item.closedAt).toBeTruthy();
+  });
+
+  it('removes orphan worktrees left by retry, treating a missing path as already gone', () => {
+    seed([baseItem(1, {
+      state: 'failed', error: 'boom', worktreePath: wt('new'),
+      orphanWorktrees: [wt('old'), wt('gone')],
+    })]);
+    const run: OrcaRun = (_cmd, args) => {
+      const target = String(args[args.indexOf('--worktree') + 1]).replace(/^path:/, '');
+      if (target === wt('old')) {
+        return JSON.stringify({
+          ok: false,
+          error: { code: 'runtime_error', message: 'Worktree has uncommitted or untracked changes.' },
+        });
+      }
+      if (target === wt('gone')) {
+        return JSON.stringify({ ok: false, error: { code: 'worktree_not_found', message: 'no such worktree' } });
+      }
+      return CLEAN;
+    };
+    const first = closeTodo(home, 1, { run });
+    expect(first.removed.sort()).toEqual([wt('gone'), wt('new')].sort());
+    expect(first.failed).toEqual([expect.objectContaining({ path: wt('old'), uncommitted: true })]);
+    expect(first.item.orphanWorktrees).toEqual([wt('old')]);
+    expect(first.item.worktreePath).toBeNull();
+    expect(first.item.error).toBe('boom');
+    expect(first.item.closedAt).toBeUndefined();
+
+    const secondCalls: string[][] = [];
+    const second = closeTodo(home, 1, { run: fakeRemove(secondCalls), force: true });
+    expect(secondCalls[0]).toContain('--force');
+    expect(secondCalls[0]).toContain(`path:${wt('old')}`);
+    expect(second.item.orphanWorktrees).toBeUndefined();
+    expect(second.item.state).toBe('failed');
+    expect(second.item.error).toBe('boom');
+    expect(second.item.closedAt).toBeTruthy();
+  });
+
+  it('keeps the preview intact when a close is refused and clears it once the worktrees are gone', () => {
+    const docker = { exec: () => ({ ok: true, code: 0, stdout: '', stderr: '' }) };
+    seed([baseItem(1, {
+      state: 'blocked', error: 'dirty', worktreePath: wt('a'),
+      preview: { ...blankPreviewData(1), phase: 'blocked', blockedReason: 'infrastructure', previewUrl: 'http://localhost:1' },
+    })]);
+    const refused = closeTodo(home, 1, {
+      run: fakeRemove([], () => 'Worktree has uncommitted or untracked changes.'),
+      docker,
+    });
+    expect(refused.item.preview?.previewUrl).toBe('http://localhost:1');
+    expect(refused.item.error).toBe('dirty');
+    const closed = closeTodo(home, 1, { run: fakeRemove([]), docker });
+    expect(closed.item.preview).toBeUndefined();
+    expect(closed.item.state).toBe('blocked');
+    expect(closed.item.error).toBe('dirty');
+  });
+
+  it('cleans the preview resources when a partial close left a preview todo without its main worktree', () => {
+    let execs = 0;
+    const docker = { exec: () => { execs += 1; return { ok: true, code: 0, stdout: '', stderr: '' }; } };
+    seed([baseItem(1, {
+      state: 'blocked', error: 'dirty', worktreePath: wt('main'), orphanWorktrees: [wt('old')],
+      preview: { ...blankPreviewData(1), phase: 'blocked', blockedReason: 'infrastructure', previewUrl: 'http://localhost:1' },
+    })]);
+    const partial = closeTodo(home, 1, {
+      run: fakeRemove([], (p) => (p === wt('old') ? 'Worktree has uncommitted or untracked changes.' : null)),
+      docker,
+    });
+    expect(partial.item.worktreePath).toBeNull();
+    expect(partial.item.preview?.previewUrl).toBe('http://localhost:1');
+    const retried = retryTodo(home, 1, { docker });
+    expect(retried.preview).toBeUndefined();
+    expect(execs).toBeGreaterThan(0);
+  });
+
+  it('roundtrips orphanWorktrees through todos.yaml', () => {
+    seed([baseItem(1, { state: 'failed', orphanWorktrees: [wt('old')] }), baseItem(2, { state: 'failed' })]);
+    const loaded = loadTodos(home);
+    expect(loaded.items[0].orphanWorktrees).toEqual([wt('old')]);
+    expect(loaded.items[1].orphanWorktrees).toBeUndefined();
+    expect(fs.readFileSync(todosPath(home), 'utf-8')).toContain('orphanWorktrees');
+  });
+
+  it('prints orphan worktrees in todo show and the JSON detail', () => {
+    const item = baseItem(1, { state: 'failed', orphanWorktrees: [wt('old')] });
+    expect(todoShowLines(item).join('\n')).toMatch(/orphan\s+.*old/);
+    expect(serializeTodoDetail({ home, item, queue: { version: 1, maxParallel: 2, defaults: { agent: 'pi', model: null, effort: null }, items: [item] } }))
+      .toMatchObject({ orphanWorktrees: [wt('old')] });
+  });
+
   it('prints the plan and saves nothing on a dry run', () => {
-    seed([baseItem(1, { state: 'done', worktreePath: wt('a'), worktrees: [wt('b')] })]);
+    seed([baseItem(1, { state: 'done', worktreePath: wt('a'), worktrees: [wt('b')], orphanWorktrees: [wt('c')] })]);
     const before = fs.readFileSync(todosPath(home), 'utf-8');
     const calls: string[][] = [];
     const result = closeTodo(home, 1, { run: fakeRemove(calls), dryRun: true });
@@ -597,6 +744,7 @@ describe('close a finished todo', () => {
     expect(result.commands).toEqual([
       ['worktree', 'rm', '--worktree', `path:${wt('a')}`, '--delete-branch', '--json'],
       ['worktree', 'rm', '--worktree', `path:${wt('b')}`, '--delete-branch', '--json'],
+      ['worktree', 'rm', '--worktree', `path:${wt('c')}`, '--delete-branch', '--json'],
     ]);
     expect(fs.readFileSync(todosPath(home), 'utf-8')).toBe(before);
     expect(loadTodos(home).items[0].state).toBe('done');
@@ -648,7 +796,11 @@ describe('close a finished todo', () => {
     }));
     expect(dirty).toMatchObject({ ok: false, uncommitted: true });
     const other = parseWorktreeRemoval(JSON.stringify({ ok: false, error: { code: 'worktree_not_found', message: 'no such worktree' } }));
-    expect(other).toMatchObject({ ok: false, uncommitted: false });
+    expect(other).toMatchObject({ ok: true, missing: true, uncommitted: false });
+    const otherText = parseWorktreeRemoval(JSON.stringify({ ok: false, error: { code: 'runtime_error', message: 'Error: worktree not found' } }));
+    expect(otherText).toMatchObject({ ok: true, missing: true, uncommitted: false });
+    const plainMissing = Object.assign(new Error('Command failed: fake-orca worktree rm\nError: worktree not found'), { stderr: 'Error: worktree not found\n' });
+    expect(removeWorktree('fake-orca', () => { throw plainMissing; }, wt('y'))).toMatchObject({ ok: true, missing: true });
     // A thrown command keeps only the reason, never the `Command failed: …` line execFileSync adds.
     const thrown = Object.assign(
       new Error('Command failed: fake-orca worktree rm\nWorktree has uncommitted or untracked changes.'),
@@ -662,13 +814,16 @@ describe('close a finished todo', () => {
     });
   });
 
-  it('the CLI close --dry-run prints the plan; a settled-state refusal throws', () => {
-    seed([baseItem(1, { state: 'done', worktreePath: wt('a') }), baseItem(2, { state: 'running', worktreePath: wt('b') })]);
+  it('the CLI close --dry-run prints the plan, including orphan worktrees; an unsettled-state refusal throws', () => {
+    seed([
+      baseItem(1, { state: 'done', worktreePath: wt('a'), orphanWorktrees: [wt('orphan')] }),
+      baseItem(2, { state: 'running', worktreePath: wt('b') }),
+    ]);
     const logs: string[] = [];
     const log = vi.spyOn(console, 'log').mockImplementation((line: unknown) => { logs.push(String(line)); });
     try {
       todoCommand(home, { 'dry-run': true }, ['close', '1']);
-      expect(() => todoCommand(home, {}, ['close', '2'])).toThrow(/only a finished todo/);
+      expect(() => todoCommand(home, {}, ['close', '2'])).toThrow(/only a settled todo/);
     } finally {
       log.mockRestore();
     }
@@ -1425,6 +1580,42 @@ describe('start prompt', () => {
     expect(creates[1]).toContain('--agent');
     const prompt = creates[1][creates[1].indexOf('--prompt') + 1];
     expect(prompt).toContain(`- web: ${worktreeFor('job-1')}`);
+  });
+
+  it('keeps the extra worktree path when the main launch fails later', () => {
+    fs.mkdirSync(path.join(home, 'work', 'web'), { recursive: true });
+    fs.writeFileSync(
+      registryPath(home),
+      `version: 1\nsessions:\n  - { name: be, cwd: ${JSON.stringify(repoDir)}, role: dev }\n`
+      + `  - { name: web, cwd: ${JSON.stringify(path.join(home, 'work', 'web'))}, role: dev }\n`,
+    );
+    const extraPath = worktreeFor('extra-web');
+    let creates = 0;
+    const run: OrcaRun = (_cmd, args) => {
+      if (args[0] === 'repo') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            repos: [
+              { id: 'repo-be', path: repoDir },
+              { id: 'repo-web', path: path.join(home, 'work', 'web') },
+            ],
+          },
+        });
+      }
+      if (args[0] === 'agent') return JSON.stringify({ ok: true, result: { agents: [] } });
+      if (args[0] === 'worktree' && args[1] === 'create') {
+        creates += 1;
+        if (creates === 2) throw new Error('main worktree failed');
+        return JSON.stringify({ ok: true, result: { worktree: { id: 'repo-web::x', path: extraPath } } });
+      }
+      throw new Error(`unexpected orca call: ${args.join(' ')}`);
+    };
+    seed([baseItem(1, { projects: ['be', 'web'] })], 1);
+    runQueue(home, { skillRun: piSkills, run, cmd: 'orca-ide', log: (line) => logs.push(line) });
+    const item = loadTodos(home).items[0];
+    expect(item.state).toBe('failed');
+    expect(item.worktrees).toEqual([extraPath]);
   });
 });
 

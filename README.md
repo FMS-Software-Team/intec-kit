@@ -303,8 +303,8 @@ lập runner: `runner: "pi"` là một field, không phải hình dạng riêng 
 | `intec todo pr <id> --url <PR/MR url>` | gắn PR (GitHub) hoặc MR (GitLab, host có port và subgroup tùy ý) vào todo: lưu `pr: {url, number, provider, host, repo}` và reset `ci: {state: pending}` + `ciFixRounds = 0`; từ đây mỗi lượt `todo run` đọc CI qua `gh`/`glab` (xem mục CI bên dưới). Từ chối URL sai dạng, todo không tồn tại, URL đã gắn vào todo đang mở khác, và URL có host khác remote `origin` của dự án. Đưa URL mới = thay PR cũ và reset trạng thái CI |
 | `intec todo ci <id> [--json]` | in kết luận CI đã lưu (không gọi mạng): `pending\|green\|red\|none`, `sha`, `failed` (tên job lỗi), `provider`, `reason`, `checkedAt`. Exit 0 cho mọi trạng thái hợp lệ; exit 1 chỉ khi todo không tồn tại hoặc sai cú pháp |
 | `intec todo approve <id>` | đánh dấu đã duyệt và merge (chỉ từ `done`); in các todo vừa được mở khoá. Todo có PR mà CI chưa xanh thì **từ chối** (exit 1), trừ khi `--force --reason "<lý do>"` — khi đó ghi `ciForceApprovedBy`/`ciForceReason` lên todo |
-| `intec todo close <id> [--force] [--keep-branch] [--dry-run] [--json]` | đóng một todo đã xong: xoá từng worktree qua `orca-ide worktree rm --json` (kèm `--delete-branch`, `--force` chỉ khi được yêu cầu), ghi `closedAt` và kết luận nhánh của Orca (`deleted`/`preserved`/…), rồi `done → approved` như `approve` — **trừ khi** CI chưa xanh (khi đó todo ở lại `done`, close chỉ dọn worktree). Chỉ nhận `done`/`approved`/`cancelled`; worktree xoá lỗi được giữ lại để lần `close` sau thử tiếp, và exit ≠ 0 khi còn worktree lỗi. `--keep-branch` giữ nhánh local, `--dry-run` in lệnh mà không chạy và không lưu |
-| `intec todo retry <id>` / `cancel <id>` / `unblock <id>` | `failed → ready`, `→ cancelled`, `blocked → ready` |
+| `intec todo close <id> [--force] [--keep-branch] [--dry-run] [--json]` | đóng worktree của một todo đã dừng: xoá từng worktree qua `orca-ide worktree rm --json` (kèm `--delete-branch`, `--force` chỉ khi được yêu cầu; `--force` bỏ luôn thay đổi chưa commit), ghi `closedAt` và kết luận nhánh của Orca (`deleted`/`preserved`/…). Nhận `done`/`approved`/`cancelled`/`failed`/`blocked`; `done → approved` như `approve` — **trừ khi** CI chưa xanh (khi đó todo ở lại `done`); `failed`/`blocked` giữ nguyên state và `error` gốc (todo vẫn nằm trong nhóm cần chú ý cho tới khi retry, unblock hoặc cancel). Xoá luôn các orphan worktree mà `retry`/`unblock` để lại (`orphanWorktrees`); worktree đã bị xoá tay (`worktree_not_found`) tính là xong. Worktree xoá lỗi được giữ lại để lần `close` sau thử tiếp, và exit ≠ 0 khi còn worktree lỗi. `--keep-branch` giữ nhánh local, `--dry-run` in lệnh mà không chạy và không lưu |
+| `intec todo retry <id>` / `cancel <id>` / `unblock <id>` | `failed → ready`, `→ cancelled`, `blocked → ready`; worktree cũ của `retry`/`unblock` được ghi vào `orphanWorktrees` để `close` dọn sau |
 | `intec todo wait <id[,id]> [--timeout <s>] [--interval <s>] [--json]` | chặn tới khi các todo kết thúc, để bên điều phối (vd. mausbot) biết lúc nào giao bước tiếp. Mỗi lượt (mặc định 15 giây) đồng bộ trạng thái từ `orca-ide agent list` như `todo run` nhưng **không** giao việc. Exit `0` khi tất cả `done`/`approved` **và** CI của todo có PR đã xanh (hoặc dự án đặt `ci: { required: false }`), `2` khi có mục `failed`/`cancelled`/`blocked`, `3` khi hết `--timeout` (mặc định không giới hạn), `4` khi có agent đang chờ bạn trả lời (`--ignore-input` để chờ tiếp). `--json` in một document `{outcome, items}` lúc kết thúc |
 
 Worker hỏi lại giữa chừng thì dùng skill `/todo-inbox`: tìm worker đang chờ, chốt câu trả lời với người dùng, gửi bằng `intec todo reply`, và theo dõi tới khi xong bằng `intec todo wait` (exit `4` là có worker chờ).
@@ -588,7 +588,7 @@ muốn giao ngay thì vẫn gọi `intec todo run` hoặc `intec todo add --now`
 chạy `intec setup` một lần: setup gỡ unit cũ (nếu còn) rồi cài web service thay thế. Lưu ý `intec web`
 giờ cũng giao việc, không chỉ hiển thị.
 
-Worktree không bị xoá tự động: review, merge, rồi `intec todo close <id>` xoá worktree bằng Orca (lệnh này cũng duyệt luôn một todo `done`, nên `approve` chỉ còn cần khi muốn giữ worktree lại).
+Worktree không bị xoá tự động: review, merge, rồi `intec todo close <id>` xoá worktree bằng Orca (lệnh này cũng duyệt luôn một todo `done`, nên `approve` chỉ còn cần khi muốn giữ worktree lại). `close` xoá được cả worktree của todo `failed`/`blocked` và các worktree mồ côi do `retry`/`unblock` để lại; lưu ý `orphanWorktrees` chỉ ghi từ bản này trở đi, nên worktree đã mồ côi từ trước phải xoá thủ công bằng Orca.
 
 ## Dashboard `intec web`
 
@@ -901,7 +901,7 @@ Không dùng được registry thì cài từ tarball của release: `gh release
 
 ## MCP server
 
-`intec mcp` chạy MCP server qua stdio để agent điều khiển hàng đợi todo. Tools: `project_list`, `todo_list`, `todo_show`, `todo_ask`, `todo_add`, `todo_reply`, `todo_send`, `todo_cancel`, `todo_close`. Mỗi tool gọi lại CLI `intec ... --json`, nên kết quả trùng lệnh tay. `todo_close` xoá worktree của todo đã xong; `force: true` xoá luôn thay đổi chưa commit (mất phần việc đó), `keepBranch: true` giữ nhánh local.
+`intec mcp` chạy MCP server qua stdio để agent điều khiển hàng đợi todo. Tools: `project_list`, `todo_list`, `todo_show`, `todo_ask`, `todo_add`, `todo_reply`, `todo_send`, `todo_cancel`, `todo_close`. Mỗi tool gọi lại CLI `intec ... --json`, nên kết quả trùng lệnh tay. `todo_close` xoá worktree của todo đã dừng (`done`/`approved`/`cancelled`/`failed`/`blocked`) kể cả worktree mồ côi sau `retry`; `force: true` xoá luôn thay đổi chưa commit (mất phần việc đó), `keepBranch: true` giữ nhánh local.
 
 Đăng ký (ví dụ Claude Code): `claude mcp add intec -- intec mcp`. CLI không tự sửa cấu hình MCP của agent.
 

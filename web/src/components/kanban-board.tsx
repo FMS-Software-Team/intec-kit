@@ -68,6 +68,11 @@ type CardConfirmAction =
   | { kind: 'close'; todo: TodoView }
   | { kind: 'send'; todo: TodoView };
 
+function closePathsOf(todo: TodoView): string[] {
+  return [...new Set([todo.worktreePath, ...(todo.worktrees ?? []), ...(todo.orphanWorktrees ?? [])])]
+    .filter((worktree): worktree is string => Boolean(worktree));
+}
+
 function warnBadgeTone(level: CapacityWarnLevel | undefined): string {
   if (level === 'warn90') return 'border-danger/50 bg-danger/15 text-danger';
   if (level === 'warn75') return 'border-attention/50 bg-attention/15 text-attention';
@@ -237,9 +242,9 @@ export function KanbanBoard({
                     const canApprove = todo.state === 'done';
                     const canRetry = todo.state === 'failed';
                     const canCancel = todo.state !== 'approved' && todo.state !== 'cancelled';
-                    const closePaths = [todo.worktreePath, ...(todo.worktrees ?? [])]
-                      .filter((worktree): worktree is string => Boolean(worktree));
-                    const canClose = ['done', 'approved', 'cancelled'].includes(todo.state) && closePaths.length > 0;
+                    const closePaths = closePathsOf(todo);
+                    const canClose = ['done', 'approved', 'cancelled', 'failed', 'blocked'].includes(todo.state)
+                      && closePaths.length > 0;
                     const canSend =
                       todo.state === 'done'
                       || todo.state === 'failed'
@@ -394,7 +399,7 @@ export function KanbanBoard({
                                 setConfirm({ kind: 'close', todo });
                               }}
                             >
-                              <Archive size={12} /> Đóng
+                              <Archive size={12} /> Đóng worktree
                             </Button>
                           ) : null}
                           {canCancel ? (
@@ -485,9 +490,7 @@ export function KanbanBoard({
               <span>{forceClose ? 'Phần việc chưa commit sẽ mất.' : 'Nhánh local chỉ bị xoá khi Orca chứng minh được nhánh đã merge.'}</span>
             </div>
             <ul className="space-y-1.5">
-              {[confirm.todo.worktreePath, ...(confirm.todo.worktrees ?? [])]
-                .filter((worktree): worktree is string => Boolean(worktree))
-                .map((worktree) => (
+              {closePathsOf(confirm.todo).map((worktree) => (
                   <li key={worktree} className="break-all rounded border border-line bg-sunken px-2.5 py-1.5 font-mono text-ink-dim">
                     {worktree}
                   </li>

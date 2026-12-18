@@ -144,7 +144,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'todo_close',
-    description: 'Đóng một todo đã xong (done/approved/cancelled): xoá worktree của nó qua Orca rồi đánh dấu đã đóng. '
+    description: 'Đóng worktree của một todo đã dừng (done/approved/cancelled/failed/blocked, kể cả worktree mồ côi sau retry): xoá chúng qua Orca rồi đánh dấu đã đóng; failed/blocked giữ nguyên state và error. '
       + 'force=true xoá luôn thay đổi chưa commit trong worktree (mất phần việc đó); '
       + 'keepBranch=true giữ nhánh local dù Orca chứng minh được nhánh đã merge.',
     inputSchema: {

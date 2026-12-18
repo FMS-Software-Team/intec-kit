@@ -322,7 +322,7 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
           res,
           409,
           "CONFLICT",
-          result.item.error ?? "could not remove every worktree",
+          `close: ${result.failed.length}/${result.removed.length + result.failed.length} worktree chưa xoá — ${result.failed.map((f) => `${f.path}: ${f.error}`).join('; ')}`,
           {
             removed: result.removed,
             failed: result.failed,
@@ -342,7 +342,7 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       const notFound = message.includes("no todo #");
-      const refused = /only a finished todo/.test(message);
+      const refused = /only a settled todo/.test(message);
       sendApiError(
         res,
         notFound ? 404 : 400,
