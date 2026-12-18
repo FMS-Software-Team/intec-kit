@@ -1,7 +1,7 @@
 # AGENTDECK: BẢNG CHECKLIST VẤN ĐỀ ĐÃ GIẢI QUYẾT & ĐỀ XUẤT MỞ RỘNG TƯƠNG LAI
 
 - **Dự án:** AgentDeck (Autonomous Agent Worker WebApp & Realtime Monitor)
-- **Tài liệu tham chiếu:** [docs/AGENT_WORKER_PROJECT_SPEC.md](file:///home/vif/tuan-vu/intec-kit/docs/AGENT_WORKER_PROJECT_SPEC.md)
+- **Tài liệu tham chiếu:** [docs/AGENT_WORKER_PROJECT_SPEC.md](AGENT_WORKER_PROJECT_SPEC.md)
 - **Ngày lập:** 2026-09-26
 - **Trạng thái:** Kế hoạch cơ sở + Định hướng mở rộng (Baseline & Future Vision)
 

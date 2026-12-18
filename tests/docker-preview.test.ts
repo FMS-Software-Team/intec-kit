@@ -69,8 +69,8 @@ function makeConfig(overrides: Record<string, unknown> = {}): PreviewProjectConf
     {
       previewBaseDomain: '10.0.0.5.sslip.io',
       proxyPort: 9543,
-      backendNetwork: 'tms_application_default',
-      testBackend: 'tms-be',
+      backendNetwork: 'demo_application_default',
+      testBackend: 'demo-be',
       ...overrides,
     },
     'sessions[0].preview',
@@ -156,7 +156,7 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
 
   it('AC-03 & AC-05: tags intec-preview/<alias>:t<todo>-r<round>-<sha12> and constrains docker-container builder via docker update', async () => {
     const sha = 'abcdef1234567890abcdef1234567890abcdef12';
-    expect(previewImageTag('tms-web', 116, 2, sha)).toBe('intec-preview/tms-web:t116-r2-abcdef123456');
+    expect(previewImageTag('demo-web', 116, 2, sha)).toBe('intec-preview/demo-web:t116-r2-abcdef123456');
 
     const execCalls: string[][] = [];
     const runner: DockerPreviewRunner = {
@@ -200,7 +200,7 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
     });
     const built = await buildPreviewImage({
       home,
-      projectAlias: 'tms-web',
+      projectAlias: 'demo-web',
       todoId: 116,
       round: 2,
       headSha: sha,
@@ -211,7 +211,7 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
     });
     expect(built.ok).toBe(true);
     if (built.ok) {
-      expect(built.imageTag).toBe('intec-preview/tms-web:t116-r2-abcdef123456');
+      expect(built.imageTag).toBe('intec-preview/demo-web:t116-r2-abcdef123456');
       expect(built.imageDigest).toBe('sha256:9999');
     }
     const buildCall = execCalls.find((c) => c[1] === 'buildx' && c[2] === 'build');
@@ -260,7 +260,7 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
     const cfg = makeConfig({ previewTimeoutMin: 40 });
     const buildPromise = buildPreviewImage({
       home,
-      projectAlias: 'tms-web',
+      projectAlias: 'demo-web',
       todoId: 116,
       round: 1,
       headSha: 'abc123def4567890',
@@ -284,7 +284,7 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
     const badCfg = { ...makeConfig(), buildArgsPublic: ['SECRET_TOKEN'] };
     const badArgRes = await buildPreviewImage({
       home,
-      projectAlias: 'tms-web',
+      projectAlias: 'demo-web',
       todoId: 116,
       round: 1,
       headSha: 'abc123def4567890',
@@ -302,16 +302,16 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
 
     const cfg = makeConfig({
       envFile,
-      backendNetwork: 'tms_application_default',
+      backendNetwork: 'demo_application_default',
       run: { cpu: 1.5, memoryGb: 2, pidsLimit: 256, nofile: 4096, user: '1000:1000', tmpfs: ['/tmp'] },
     });
 
     const args = buildRunContainerArgs({
       home,
-      projectAlias: 'tms-web',
+      projectAlias: 'demo-web',
       todoId: 116,
       round: 2,
-      imageTag: 'intec-preview/tms-web:t116-r2-abc123def456',
+      imageTag: 'intec-preview/demo-web:t116-r2-abc123def456',
       imageDigest: 'sha256:deadbeef',
       config: cfg,
     });
@@ -326,7 +326,7 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
     expect(joined).toContain('--ulimit nofile=4096:4096');
     expect(joined).toContain(`--env-file ${envFile}`);
     expect(joined).toContain(`--cgroup-parent ${PREVIEW_SLICE_NAME}`);
-    expect(joined).toContain('--network tms_application_default');
+    expect(joined).toContain('--network demo_application_default');
     expect(joined).toContain('--label intec.preview=1');
     expect(joined).toContain('--label intec.todo=116');
     expect(joined).toContain('--label intec.round=2');
@@ -345,10 +345,10 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
     let dockerRan = false;
     const res = runPreviewContainer({
       home,
-      projectAlias: 'tms-web',
+      projectAlias: 'demo-web',
       todoId: 116,
       round: 2,
-      imageTag: 'intec-preview/tms-web:t116-r2-abc123def456',
+      imageTag: 'intec-preview/demo-web:t116-r2-abc123def456',
       imageDigest: 'sha256:deadbeef',
       config: cfg,
       runner: {
@@ -377,18 +377,18 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
     };
 
     // AC-20: rm -f round 2 container before running round 3
-    rmPreviewContainer('intec-preview-tms-web-t116-r2', runner);
+    rmPreviewContainer('intec-preview-demo-web-t116-r2', runner);
     runPreviewContainer({
       home,
-      projectAlias: 'tms-web',
+      projectAlias: 'demo-web',
       todoId: 116,
       round: 3,
-      imageTag: 'intec-preview/tms-web:t116-r3-sha123456789',
+      imageTag: 'intec-preview/demo-web:t116-r3-sha123456789',
       imageDigest: 'sha256:r3',
       config: cfg,
       runner,
     });
-    const rmIdx = calls.findIndex((c) => c[1] === 'rm' && c[2] === '-f' && c[3] === 'intec-preview-tms-web-t116-r2');
+    const rmIdx = calls.findIndex((c) => c[1] === 'rm' && c[2] === '-f' && c[3] === 'intec-preview-demo-web-t116-r2');
     const runIdx = calls.findIndex((c) => c[1] === 'run');
     expect(rmIdx).toBeGreaterThanOrEqual(0);
     expect(runIdx).toBeGreaterThan(rmIdx);
@@ -396,7 +396,7 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
     // Keep round 3 and round 2 images; mark round 1 stale
     const images: PreviewImageInfo[] = [1, 2, 3].map((round) => ({
       id: `img-${round}`,
-      tag: `intec-preview/tms-web:t116-r${round}-sha`,
+      tag: `intec-preview/demo-web:t116-r${round}-sha`,
       labels: { 'intec.preview': '1', 'intec.todo': '116', 'intec.round': String(round) },
       sizeBytes: 100_000_000,
     }));
@@ -405,9 +405,9 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
 
     // AC-18: Reap A (rounds 1 & 2) without touching B, QA, or unlabeled container; idempotent on 2nd reap
     const containers: StackContainer[] = [
-      { id: 'a1', name: 'intec-preview-tms-t10-r1', image: 'img-a1', state: 'exited', status: 'Exited', createdAt: '', labels: { 'intec.preview': '1', 'intec.todo': '10', 'intec.round': '1' } },
-      { id: 'a2', name: 'intec-preview-tms-t10-r2', image: 'img-a2', state: 'running', status: 'Up', createdAt: '', labels: { 'intec.preview': '1', 'intec.todo': '10', 'intec.round': '2' } },
-      { id: 'b1', name: 'intec-preview-tms-t20-r1', image: 'img-b1', state: 'running', status: 'Up', createdAt: '', labels: { 'intec.preview': '1', 'intec.todo': '20', 'intec.round': '1' } },
+      { id: 'a1', name: 'intec-preview-demo-t10-r1', image: 'img-a1', state: 'exited', status: 'Exited', createdAt: '', labels: { 'intec.preview': '1', 'intec.todo': '10', 'intec.round': '1' } },
+      { id: 'a2', name: 'intec-preview-demo-t10-r2', image: 'img-a2', state: 'running', status: 'Up', createdAt: '', labels: { 'intec.preview': '1', 'intec.todo': '10', 'intec.round': '2' } },
+      { id: 'b1', name: 'intec-preview-demo-t20-r1', image: 'img-b1', state: 'running', status: 'Up', createdAt: '', labels: { 'intec.preview': '1', 'intec.todo': '20', 'intec.round': '1' } },
       { id: 'qa1', name: 'qa-be-1', image: 'img-qa', state: 'running', status: 'Up', createdAt: '', labels: { 'intec.qa': '1', 'intec.todo': '30' } },
       { id: 'u1', name: 'postgres-unlabeled', image: 'postgres:16', state: 'running', status: 'Up', createdAt: '', labels: {} },
     ];
@@ -416,7 +416,7 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
       todoState: () => 'work-done',
       targetTodoId: 10,
     });
-    expect(planA.map((p) => p.container.name)).toEqual(['intec-preview-tms-t10-r1', 'intec-preview-tms-t10-r2']);
+    expect(planA.map((p) => p.container.name)).toEqual(['intec-preview-demo-t10-r1', 'intec-preview-demo-t10-r2']);
 
     const reapCalls: string[][] = [];
     const reapRunner: DockerPreviewRunner = {
@@ -429,7 +429,7 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
       },
     };
     const res1 = applyPreviewReap(planA, reapRunner);
-    expect(res1.reaped).toEqual(['intec-preview-tms-t10-r1', 'intec-preview-tms-t10-r2']);
+    expect(res1.reaped).toEqual(['intec-preview-demo-t10-r1', 'intec-preview-demo-t10-r2']);
     expect(res1.failed).toEqual([]);
     // Unlabeled container explicitly skipped if somehow passed
     const resWithUnlabeled = applyPreviewReap(
@@ -447,7 +447,7 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
       JSON.stringify({ ID: 'c99', Names: 'other-service', Image: 'nginx', State: 'running', Status: 'Up', CreatedAt: '', Labels: 'app=other' }),
     ].join('\n');
     const reconcileImgOut = [
-      JSON.stringify({ ID: 'img11', Repository: 'intec-preview/tms', Tag: 't11-r1-abc', Labels: 'intec.preview=1,intec.todo=11,intec.round=1', Size: 100 }),
+      JSON.stringify({ ID: 'img11', Repository: 'intec-preview/demo', Tag: 't11-r1-abc', Labels: 'intec.preview=1,intec.todo=11,intec.round=1', Size: 100 }),
     ].join('\n');
     const recCalls: string[][] = [];
     const recLogs: string[] = [];
@@ -475,7 +475,7 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
     expect(outcome.reconcileBlocked[0].todoId).toBe(12);
     // Ended container & image removed; active & mismatch & unlabeled NOT removed
     expect(recCalls).toContainEqual(['rm', '-f', 'c11']);
-    expect(recCalls).toContainEqual(['rmi', '-f', 'intec-preview/tms:t11-r1-abc']);
+    expect(recCalls).toContainEqual(['rmi', '-f', 'intec-preview/demo:t11-r1-abc']);
     expect(recCalls.some((c) => c[0] === 'rm' && (c[2] === 'c12' || c[2] === 'c99'))).toBe(false);
     expect(recLogs.some((l) => l.includes('other-service'))).toBe(true);
 
@@ -508,7 +508,7 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
       const at = t0 + i * 15_000;
       collector.recordSample(
         116,
-        'intec-preview-tms-t116-r1',
+        'intec-preview-demo-t116-r1',
         {
           at,
           cpuPct: i === 44 ? 60 : 40 + (i % 10),
@@ -529,7 +529,7 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
     const tNext = lastNow + 15_000;
     collector.recordSample(
       116,
-      'intec-preview-tms-t116-r1',
+      'intec-preview-demo-t116-r1',
       {
         at: tNext,
         cpuPct: 80,
@@ -545,7 +545,7 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
     expect(STATS_WINDOW_MS).toBe(600_000);
 
     // Dead container -> latest: null, alive: false, no error
-    collector.recordSample(116, 'intec-preview-tms-t116-r1', null, tNext + 15_000);
+    collector.recordSample(116, 'intec-preview-demo-t116-r1', null, tNext + 15_000);
     const dead = collector.getSummary(116, tNext + 15_000);
     expect(dead?.alive).toBe(false);
     expect(dead?.latest).toBeNull();
@@ -557,19 +557,19 @@ describe('docker-preview (AC-01..AC-09, AC-18..AC-20, AC-27)', () => {
     expect(readSliceStatus({ cgroupDriver: 'cgroupfs' }).status).toBe('none');
 
     // Build ETA p50: 0 -> null, 4 -> null, 5 -> median, 25 -> median of last 20
-    expect(computeBuildEtaP50(home, 'tms-web')).toBeNull();
+    expect(computeBuildEtaP50(home, 'demo-web')).toBeNull();
     for (const dur of [100, 300, 200, 400]) {
-      recordBuildDuration(home, { project: 'tms-web', todoId: 1, round: 1, durationSec: dur, finishedAt: '2026-12-10T00:00:00Z' });
+      recordBuildDuration(home, { project: 'demo-web', todoId: 1, round: 1, durationSec: dur, finishedAt: '2026-12-10T00:00:00Z' });
     }
-    expect(computeBuildEtaP50(home, 'tms-web')).toBeNull();
+    expect(computeBuildEtaP50(home, 'demo-web')).toBeNull();
 
-    recordBuildDuration(home, { project: 'tms-web', todoId: 1, round: 1, durationSec: 500, finishedAt: '2026-12-10T00:01:00Z' });
-    expect(computeBuildEtaP50(home, 'tms-web')).toBe(300);
+    recordBuildDuration(home, { project: 'demo-web', todoId: 1, round: 1, durationSec: 500, finishedAt: '2026-12-10T00:01:00Z' });
+    expect(computeBuildEtaP50(home, 'demo-web')).toBe(300);
 
     // Add 20 more samples (10..200 step 10) -> last 20 are [10,20,...,200], median = (100+110)/2 = 105
     for (let i = 1; i <= 20; i++) {
-      recordBuildDuration(home, { project: 'tms-web', todoId: 2, round: 1, durationSec: i * 10, finishedAt: '2026-12-10T00:02:00Z' });
+      recordBuildDuration(home, { project: 'demo-web', todoId: 2, round: 1, durationSec: i * 10, finishedAt: '2026-12-10T00:02:00Z' });
     }
-    expect(computeBuildEtaP50(home, 'tms-web')).toBe(105);
+    expect(computeBuildEtaP50(home, 'demo-web')).toBe(105);
   });
 });

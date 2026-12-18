@@ -53,7 +53,7 @@ Before applying configuration, verify these five onboarding checks:
 1. **Write `` ```yaml verify `` for each AC:** Convert every acceptance criterion into an entry inside a fenced `` ```yaml verify `` block:
    - `type: api`: `{ id, type: api, method, path, expectStatus, jsonPath?, request?, auth? }` (`auth: none | app-login`).
    - `type: ui`: `{ id, type: ui, steps, selector?, expectText?, screenshot: true }` (at least one of `selector` or `expectText` required; `screenshot: true` required for visual/login ACs).
-2. **Check `/healthz` (for `apiOnly: true`):** Confirm `GET /healthz` answers HTTP `200` with JSON `{ commit, imageDigest, builtAt }`. For UI apps (`apiOnly: false`), confirm `healthPath` (e.g. `/tms/login` or `/`) returns `2xx`.
+2. **Check `/healthz` (for `apiOnly: true`):** Confirm `GET /healthz` answers HTTP `200` with JSON `{ commit, imageDigest, builtAt }`. For UI apps (`apiOnly: false`), confirm `healthPath` (e.g. `/demo/login` or `/`) returns `2xx`.
 3. **Detect lint & typecheck scripts:** Inspect `package.json` for `lint` and `typecheck` scripts and verify lockfile integrity (`package-lock.json` / `pnpm-lock.yaml` / `yarn.lock`). The host lint gate runs without `--fix` before `docker build` (skipping cleanly with `lint: none` only when neither script exists).
 4. **Measure first Docker build:** Run a clean build via `intec-preview-builder` (`git archive <head-sha>` context, `--cgroup-parent=intec-preview.slice`), record duration and `diskDelta = containerSize + imageSize`, and set `previewTimeoutMin` (`>= 10`). Check Dockerfile `NODE_OPTIONS` memory flags against `preview.build.memoryGb`.
 5. **Enforce seed prefix isolation:**

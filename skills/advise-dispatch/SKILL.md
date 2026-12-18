@@ -30,8 +30,8 @@ worker, `review:` cho reviewer) rồi mới tới khối `defaults` của `~/.co
 ```yaml
 # ~/.config/intec/projects.yaml
 sessions:
-  - name: fms-be
-    cwd: ~/tuan-vu/FMS.Application
+  - name: api-be
+    cwd: ~/projects/Sample.Api
     role: dev
     runner: { agent: pi, model: litellm/opencode_go/deepseek-v4.1-flash, effort: high }
     review: { agent: pi, model: devin/swe-2.1, effort: medium }   # tuỳ chọn
@@ -45,8 +45,8 @@ Registry nằm ở `~/.config/intec/projects.yaml` (per-máy, không commit), qu
 ```yaml
 version: 1
 sessions:
-  - { name: fms-be,  cwd: ~/tuan-vu/FMS.Application, role: dev }
-  - { name: fms-web, cwd: ~/tuan-vu/FMS.WebApp,      role: dev }
+  - { name: api-be,  cwd: ~/projects/Sample.Api, role: dev }
+  - { name: web-app, cwd: ~/projects/Sample.WebApp,      role: dev }
 ```
 
 1. Chạy `intec project list --json` (không có `intec` trên PATH thì `node <intec-kit>/dist/cli.js`). Kết quả `[]` hoặc chưa có file thì bỏ qua bước này và dùng repo hiện tại như cũ.

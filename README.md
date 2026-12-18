@@ -104,7 +104,7 @@ version: 1
 maxParallel: 2
 items:
   - id: 1
-    projects: [fms-be]
+    projects: [api-be]
     agent: pi
     model: litellm/opencode_go/deepseek-v4.1-flash
     effort: high
@@ -136,7 +136,7 @@ Model/effort/skill được resolve **lúc chạy**, không chụp vào todo khi
 version: 1
 sessions:
   - name: intec-kit
-    cwd: ~/tuan-vu/intec-kit
+    cwd: ~/projects/intec-kit
     role: dev
     runner: { agent: pi, model: litellm/opencode_go/deepseek-v4.1-flash, effort: high, skill: ak-cook }   # skill tuỳ chọn
 ```
@@ -184,7 +184,7 @@ send/reply/show/list` giữ nguyên từng byte. Bật theo từng dự án tron
 ```yaml
 sessions:
   - name: intec-kit
-    cwd: ~/tuan-vu/intec-kit
+    cwd: ~/projects/intec-kit
     role: dev
     runner:
       agent: pi
@@ -325,12 +325,12 @@ capacity:                 # trần của cả máy; thiếu khối này thì dù
   port_band: [3100, 3999] # start < end, mặc định [3100, 3999]
   agent_memory_budget_gb: 8  # trần RAM cho agent, mặc định 8, cho phép số lẻ
 sessions:
-  - name: fms-be
-    cwd: /path/to/FMS.Application
+  - name: api-be
+    cwd: /path/to/Sample.Api
     role: dev
     verify:
       kind: compose        # compose | process | none (bắt buộc)
-      namespace: fms       # tiền tố QA_PROJECT; mặc định là tên dự án
+      namespace: api       # tiền tố QA_PROJECT; mặc định là tên dự án
       ports: { web: 3000, api: 3200 }  # slot s dùng base + s*10
       up: docker compose -f compose.qa.yml up -d
       health: curl -fsS localhost:$QA_PORT_web/healthz
@@ -359,7 +359,7 @@ Kết luận lấy từ exit code, không cần file `verdict.md`: `test` exit 0
 thì `blocked` kèm số file.
 
 `intec todo stack list` in container có nhãn `intec.qa=1` (chỉ những container này reaper mới được
-chạm) và danh sách "nghi stack bỏ quên" theo tiền tố tên (`qa-`, `engstack-`, `fms-demo`, `fms-test`)
+chạm) và danh sách "nghi stack bỏ quên" theo tiền tố tên (`qa-`, `engstack-`, `demo-app`, `test-app`)
 để người đọc tự quyết định.
 
 ### CI của PR/MR: `gh` + `glab`
@@ -370,7 +370,7 @@ tự chạy `gh`/`glab`, không phải đoán, và không nhận tin `done` trư
 
 ```bash
 intec todo pr 12 --url https://github.com/acme/app/pull/42
-intec todo pr 12 --url https://git.vietinfo.tech:8443/team/sub/app/-/merge_requests/7
+intec todo pr 12 --url https://gitlab.example.com:8443/team/sub/app/-/merge_requests/7
 intec todo ci 12 --json          # {state, sha, failed, provider, reason, checkedAt}
 ```
 
@@ -438,7 +438,7 @@ approve bằng `--force` thì `todo wait` coi như xong: người duyệt đã q
 Todo do bot openmausbot đặt vào queue thì báo lại đúng thread đã giao việc, để người dùng không phải hỏi lại:
 
 ```bash
-intec todo add --brief-file <f> --project tms --notify-thread "$OMB_THREAD_ID"
+intec todo add --brief-file <f> --project demo --notify-thread "$OMB_THREAD_ID"
 ```
 
 Mỗi lượt `intec todo run` (kể cả lượt 90 giây của `intec web`) gom các thay đổi chưa báo theo
@@ -448,7 +448,7 @@ thread rồi gửi **đúng một tin** cho mỗi thread. Có ba loại sự ki�
 phải đọc queue:
 
 ```text
-[intec todo] #12 done · worker đã mở PR (không tạo PR mới) · tms · branch todo/12-x · worktree /…/tms-12
+[intec todo] #12 done · worker đã mở PR (không tạo PR mới) · demo · branch todo/12-x · worktree /…/demo-12
 #13 blocked: repo has no default branch
 #14 cần trả lời: "Dùng Postgres hay SQLite?"
 → Nếu event là done và bạn là master phụ trách: kiểm handoff, push, tạo PR base dev gửi PO duyệt; todo ghi "worker đã mở PR" thì chỉ báo PO link PR, không tạo PR mới; KHÔNG approve/merge. Nếu failed/ask: dừng, không push, báo PO ngắn gọn. Bot khác: bỏ qua.

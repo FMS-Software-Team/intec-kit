@@ -46,17 +46,17 @@ function basePreviewRaw(overrides: Record<string, unknown> = {}): Record<string,
   return {
     previewBaseDomain: '192.168.1.10.sslip.io',
     proxyPort: 9543,
-    backendNetwork: 'tms_application_default',
-    testBackend: 'tms-be',
+    backendNetwork: 'demo_application_default',
+    testBackend: 'demo-be',
     ...overrides,
   };
 }
 
 describe('preview-config (AC-07, AC-11, AC-14, AC-17, AC-49)', () => {
   it('AC-07: validates 0600 env-file permissions and rejects permissive modes like 0644', () => {
-    const envFile = path.join(home, '.config', 'intec', 'stacks', 'tms-web.env');
+    const envFile = path.join(home, '.config', 'intec', 'stacks', 'demo-web.env');
     fs.mkdirSync(path.dirname(envFile), { recursive: true });
-    fs.writeFileSync(envFile, 'PORT=3000\nNEXT_PUBLIC_APP=tms\n', { mode: 0o600 });
+    fs.writeFileSync(envFile, 'PORT=3000\nNEXT_PUBLIC_APP=demo\n', { mode: 0o600 });
     fs.chmodSync(envFile, 0o600);
 
     expect(() => validateEnvFilePermissions(envFile)).not.toThrow();
@@ -130,7 +130,7 @@ describe('preview-config (AC-07, AC-11, AC-14, AC-17, AC-49)', () => {
 
     // Env contains MONGO var without sharedDb.mongo declaration
     expect(() =>
-      validateMongoReadOnlyConfig({ sharedDb: undefined }, { MONGO_URI: 'mongodb://ro:pw@mongo:27017/tms' }),
+      validateMongoReadOnlyConfig({ sharedDb: undefined }, { MONGO_URI: 'mongodb://ro:pw@mongo:27017/demo' }),
     ).toThrow(PreviewConfigError);
 
     const cfg = parsePreviewConfig(
@@ -141,32 +141,32 @@ describe('preview-config (AC-07, AC-11, AC-14, AC-17, AC-49)', () => {
     // Admin / write users rejected
     for (const user of ['admin', 'root', 'superuser', 'mongoadmin', 'readwrite', 'tms_writer', 'app_admin']) {
       expect(() =>
-        validateMongoReadOnlyConfig(cfg, { MONGO_RO_URI: `mongodb+srv://${user}:pw@cluster.example/tms` }),
+        validateMongoReadOnlyConfig(cfg, { MONGO_RO_URI: `mongodb+srv://${user}:pw@cluster.example/demo` }),
       ).toThrow(PreviewConfigError);
     }
 
     // Extra writable Mongo URI alongside readOnlyUriEnv rejected
     expect(() =>
       validateMongoReadOnlyConfig(cfg, {
-        MONGO_RO_URI: 'mongodb://tms_ro:pw@mongo:27017/tms',
-        MONGO_URI: 'mongodb://tms_rw:pw@mongo:27017/tms',
+        MONGO_RO_URI: 'mongodb://demo_ro:pw@mongo:27017/demo',
+        MONGO_URI: 'mongodb://demo_rw:pw@mongo:27017/demo',
       }),
     ).toThrow(PreviewConfigError);
 
     // Dedicated read-only user accepted
     expect(() =>
       validateMongoReadOnlyConfig(cfg, {
-        MONGO_RO_URI: 'mongodb+srv://tms_ro:ro-pass@cluster.example/tms?readOnly=true',
+        MONGO_RO_URI: 'mongodb+srv://demo_ro:ro-pass@cluster.example/demo?readOnly=true',
       }),
     ).not.toThrow();
   });
 
   it('AC-14: buildPreviewHostname generates <tenant>.t<todo>.<domain> without -r<round> (single route per todo)', () => {
     const withTenant = parsePreviewConfig(
-      basePreviewRaw({ tenantHostPrefix: 'demo', previewBaseDomain: '10.0.0.5.sslip.io', basePath: '/tms' }),
+      basePreviewRaw({ tenantHostPrefix: 'demo', previewBaseDomain: '10.0.0.5.sslip.io', basePath: '/demo' }),
       'sessions[0].preview',
     );
-    const host1 = buildPreviewHostname(withTenant, 116, 'tms-web');
+    const host1 = buildPreviewHostname(withTenant, 116, 'demo-web');
     expect(host1).toBe('demo.t116.10.0.0.5.sslip.io');
     expect(host1).not.toMatch(/-r\d+/);
 
@@ -174,8 +174,8 @@ describe('preview-config (AC-07, AC-11, AC-14, AC-17, AC-49)', () => {
       basePreviewRaw({ previewBaseDomain: '10.0.0.5.sslip.io' }),
       'sessions[0].preview',
     );
-    expect(buildPreviewHostname(withoutTenant, 42, 'tms-web')).toBe('tms-web.t42.10.0.0.5.sslip.io');
-    expect(buildPreviewUrl(host1, 9543, '/tms/')).toBe('https://demo.t116.10.0.0.5.sslip.io:9543/tms');
+    expect(buildPreviewHostname(withoutTenant, 42, 'demo-web')).toBe('demo-web.t42.10.0.0.5.sslip.io');
+    expect(buildPreviewUrl(host1, 9543, '/demo/')).toBe('https://demo.t116.10.0.0.5.sslip.io:9543/demo');
     expect(buildPreviewUrl(host1, 443, '')).toBe('https://demo.t116.10.0.0.5.sslip.io');
   });
 
@@ -217,8 +217,8 @@ describe('preview-config (AC-07, AC-11, AC-14, AC-17, AC-49)', () => {
         version: 1,
         sessions: [
           {
-            name: 'tms-web',
-            cwd: '/tmp/tms-web',
+            name: 'demo-web',
+            cwd: '/tmp/demo-web',
             role: 'dev',
             [legacyKey]: { appUuid: 'uuid-1', httpsPort: 9443 },
           },
@@ -276,8 +276,8 @@ describe('preview-redact (AC-31 & GAP-11)', () => {
       'Authorization: Basic aW50ZWMtcHJldmlldzpzZWNyZXQ=',
       'Calling with Bearer tok_live_abcdef12345678',
       'Proxy target https://alice:s3cr3tp4ss@preview.example.com:9543/api',
-      'Mongo mongodb+srv://tms_ro:roPass@cluster0.mongodb.net/tms?retryWrites=true',
-      'Postgres postgres://tms:pgPass@db:5432/tms',
+      'Mongo mongodb+srv://demo_ro:roPass@cluster0.mongodb.net/demo?retryWrites=true',
+      'Postgres postgres://demo:pgPass@db:5432/demo',
       'Redis redis://:redisPass@cache:6379/0',
       'Plain visible line: build step 3/8 ok',
     ].join('\n');

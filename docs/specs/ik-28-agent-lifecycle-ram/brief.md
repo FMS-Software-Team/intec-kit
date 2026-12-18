@@ -2,7 +2,7 @@
 
 # IK-28 — Agent lifecycle (stop after done, resume on send) + RAM estimator + capacity monitor
 
-Jira: IK-28 (https://vtxsolution.atlassian.net/browse/IK-28). Internal working name in analysis docs: "IK-25c".
+Jira: IK-28 (https://example.atlassian.net/browse/IK-28). Internal working name in analysis docs: "IK-25c".
 
 ## Objective
 
@@ -159,7 +159,7 @@ The new behaviour is opt-in per project and ships OFF by default. It is enabled 
 
 ## Constraints (mandatory)
 
-- Never touch the main checkout `/home/vif/tuan-vu/intec-kit`, its `dist/`, or `intec-web.service`.
+- Never touch the main checkout `/home/dev/intec-kit`, its `dist/`, or `intec-web.service`.
 - Never edit `~/.config/intec/todos.yaml` or `projects.yaml` by hand.
 - Never run `scripts/install-*` or `intec update/install` from this worktree.
 - Never bump the version, create or push tags, or `npm publish`.

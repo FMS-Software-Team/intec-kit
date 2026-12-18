@@ -1,11 +1,11 @@
 ---
 name: vt-build
-description: "Version & release cho mọi repo vif theo SemVer. Flag-driven: --bump (annotated tag + push), --release (tag + GitLab Release note), --note (chỉ release note cho tag có sẵn), --rc (release candidate), --check (dry-run), --rollback (xóa tag/release). Không đợi CI pipeline — dừng sau khi push tag + summary. Chi tiết từng flag nằm trong references/ (--release → references/release.md). Flow tag-based (vd iam-service): load tag gần nhất → check changelog sau tag → phân loại feat/fix/breaking → tạo annotated tag kèm summary changelog → push. Repo chưa có tag → fallback version file (version.txt/package.json/pyproject.toml). Quy ước 0.x pre-1.0, KHÔNG bump máy móc +1. Triggers on: bump version, bumb ver, tăng version, update version, version cho release, tạo release note, release note, SemVer, đẩy version lên, lên version mới, set version, release bằng tag, --release, --bump, --rc, --rollback."
+description: "Version & release cho mọi repo theo SemVer. Flag-driven: --bump (annotated tag + push), --release (tag + GitLab Release note), --note (chỉ release note cho tag có sẵn), --rc (release candidate), --check (dry-run), --rollback (xóa tag/release). Không đợi CI pipeline — dừng sau khi push tag + summary. Chi tiết từng flag nằm trong references/ (--release → references/release.md). Flow tag-based (vd iam-service): load tag gần nhất → check changelog sau tag → phân loại feat/fix/breaking → tạo annotated tag kèm summary changelog → push. Repo chưa có tag → fallback version file (version.txt/package.json/pyproject.toml). Quy ước 0.x pre-1.0, KHÔNG bump máy móc +1. Triggers on: bump version, bumb ver, tăng version, update version, version cho release, tạo release note, release note, SemVer, đẩy version lên, lên version mới, set version, release bằng tag, --release, --bump, --rc, --rollback."
 ---
 
-# Version & Release — vif (tag-based, SemVer)
+# Version & Release (tag-based, SemVer)
 
-**build và release bằng annotated git tag `vX.Y.Z`** (vd `v0.7.0`); version hiện tại = tag gần nhất. Không hardcode "toàn bộ dự án vif" — **xác định convention của chính repo đang chạy** (có tag không, có version file không) trước khi làm gì.
+**build và release bằng annotated git tag `vX.Y.Z`** (vd `v0.7.0`); version hiện tại = tag gần nhất. Không hardcode "toàn bộ dự án" — **xác định convention của chính repo đang chạy** (có tag không, có version file không) trước khi làm gì.
 
 ## Flag → reference
 
@@ -35,7 +35,7 @@ Nhiều flag cùng lúc: `--release --rc` = RC + release note. Flag chưa có tr
 
 ## Lưu ý: `make release` KHÔNG phải git release
 
-Một số repo vif có target `make release` (vd iam-service: `release: build push` = `docker build` + `docker push` registry). Nó KHÔNG commit/tag/push git — đừng chạy nó khi bump version, và đừng nhầm nó với bước tạo tag. Chạy image publish là quyết định riêng (cần registry login, side effect ngoài git).
+Một số repo có target `make release` (vd iam-service: `release: build push` = `docker build` + `docker push` registry). Nó KHÔNG commit/tag/push git — đừng chạy nó khi bump version, và đừng nhầm nó với bước tạo tag. Chạy image publish là quyết định riêng (cần registry login, side effect ngoài git).
 
 ---
 
@@ -46,14 +46,14 @@ Một số repo vif có target `make release` (vd iam-service: `release: build p
 Chạy đầu tiên, không hardcode:
 
 ```bash
-git remote get-url origin        # xác định repo vif hay không
+git remote get-url origin        # đọc remote để biết host
 git branch --show-current        # branch hiện tại
 git tag --sort=-v:refname | head -1   # oracle: tag cao nhất theo version = version hiện tại
 git ls-files | grep -E 'version\.txt|package\.json|pyproject\.toml'  # repo có version file không
 ```
 
 - **Oracle version: dùng `git tag --sort=-v:refname | head -1`** — KHÔNG dùng `git describe --tags --abbrev=0` làm oracle: describe giải theo graph distance tới tag gần nhất *reachable* từ HEAD, nên trên branch không chứa tag mới nhất nó trả tag cũ hơn → version thấp/trùng. (`describe` chỉ dùng ở C2 để detect window.)
-- **Có tag** → version hiện tại = tag oracle (bỏ prefix `v` khi tính). Tag convention của vif: prefix `v`. Nếu repo dùng convention khác → theo convention của repo đó.
+- **Có tag** → version hiện tại = tag oracle (bỏ prefix `v` khi tính). Tag convention phổ biến: prefix `v`. Nếu repo dùng convention khác → theo convention của repo đó.
 - **Không có tag nào** → load `references/version-file.md`.
 - **Có cả tag lẫn version file** (vd iam-service đang chuyển đổi: Makefile vẫn đọc `version.txt` nhưng file đã bị xóa khỏi repo) → version gốc là **tag**, không phục hồi version file.
 

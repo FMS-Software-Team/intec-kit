@@ -1,6 +1,6 @@
 # Nghiên cứu: sub-process trong Claude Code
 
-> Khảo sát lúc 2026-11-19T13:55+07:00 · Đối tượng đo: Claude Code **2.1.326** (binary tại `~/.local/share/claude/versions/2.1.326`) · Tài liệu chính thức cập nhật tới v2.1.314 · Tác giả: research pass trên máy `vif`
+> Khảo sát lúc 2026-11-19T13:55+07:00 · Đối tượng đo: Claude Code **2.1.326** (binary tại `~/.local/share/claude/versions/2.1.326`) · Tài liệu chính thức cập nhật tới v2.1.314 · Tác giả: research pass trên máy local
 
 ## Kết luận trước
 

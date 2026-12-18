@@ -67,7 +67,7 @@ beforeEach(() => {
   fs.mkdirSync(path.dirname(registryPath(home)), { recursive: true });
   fs.writeFileSync(registryPath(home), YAML.stringify({
     version: 1,
-    sessions: [{ name: 'tms-web', cwd: path.join(home, 'tms-web'), role: 'dev' }],
+    sessions: [{ name: 'demo-web', cwd: path.join(home, 'demo-web'), role: 'dev' }],
   }));
 });
 
@@ -116,7 +116,7 @@ describe('web kanban helpers & URL state', () => {
   });
 
   it('strips embedded credentials from preview URLs and formats badges/thresholds', () => {
-    expect(stripUrlCredentials('https://alice:super-secret@pr-12.preview.local/tms')).toBe('https://pr-12.preview.local/tms');
+    expect(stripUrlCredentials('https://alice:super-secret@pr-12.preview.local/demo')).toBe('https://pr-12.preview.local/demo');
     expect(queueWaitBadge('worker-slot')).toBe('chờ worker slot');
     expect(queueWaitBadge('build-slot')).toBe('chờ build slot');
     expect(resourceWarningLevel(0.74)).toBe('ok');
@@ -130,11 +130,11 @@ describe('web kanban helpers & URL state', () => {
   });
 
   it('parses and serializes ?view=kanban without changing default ?view=todos mode', () => {
-    const k = readUrlState('?view=kanban&project=tms-web');
+    const k = readUrlState('?view=kanban&project=demo-web');
     expect(k.view).toBe('todos');
     expect(k.mode).toBe('kanban');
-    expect(k.project).toBe('tms-web');
-    expect(buildUrlSearch(k)).toBe('?view=kanban&project=tms-web');
+    expect(k.project).toBe('demo-web');
+    expect(buildUrlSearch(k)).toBe('?view=kanban&project=demo-web');
 
     const t = readUrlState('?view=todos');
     expect(t.view).toBe('todos');
@@ -148,7 +148,7 @@ describe('kanban server endpoints (/api/todos & /?view=kanban&format=md)', () =>
     const secret = 'ULTRA_SECRET_DO_NOT_LEAK_123';
     const item1: TodoItemWithPreview = {
       id: 1,
-      projects: ['tms-web'],
+      projects: ['demo-web'],
       agent: 'pi',
       model: 'litellm/m',
       effort: 'high',
@@ -166,7 +166,7 @@ describe('kanban server endpoints (/api/todos & /?view=kanban&format=md)', () =>
         phase: 'ready',
         round: 1,
         maxRounds: 3,
-        previewUrl: `https://intec:${secret}@pr-1.preview.local/tms`,
+        previewUrl: `https://intec:${secret}@pr-1.preview.local/demo`,
         basicAuthUser: 'intec',
         dbState: 'shared',
         counters: { testFails: 0, fixLoops: 1, reviewFails: 0 },
@@ -174,7 +174,7 @@ describe('kanban server endpoints (/api/todos & /?view=kanban&format=md)', () =>
     };
     const item2: TodoItemWithPreview = {
       id: 2,
-      projects: ['tms-web'],
+      projects: ['demo-web'],
       agent: 'pi',
       model: null,
       effort: null,
@@ -217,7 +217,7 @@ describe('kanban server endpoints (/api/todos & /?view=kanban&format=md)', () =>
     expect(jsonBody.schemaVersion).toBe('1');
     expect(jsonBody.items.find((i) => i.id === 1)?.kanbanColumn).toBe('Ready');
     expect(jsonBody.items.find((i) => i.id === 1)?.basicAuthUser).toBe('intec-preview');
-    expect(jsonBody.items.find((i) => i.id === 1)?.previewUrl).toBe('https://pr-1.preview.local/tms');
+    expect(jsonBody.items.find((i) => i.id === 1)?.previewUrl).toBe('https://pr-1.preview.local/demo');
     expect(jsonBody.items.find((i) => i.id === 2)?.kanbanColumn).toBe('Blocked');
 
     const mdRes = await fetch(`http://127.0.0.1:${server.port}/?view=kanban&format=md`, {

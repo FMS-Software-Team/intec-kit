@@ -8,7 +8,7 @@ export interface ManifestResource {
   path: string;
   /** harnesses this resource applies to; default = all */
   targets?: AgentId[];
-  /** rename at destination (e.g. vt-git -> vif-git) */
+  /** rename at destination (e.g. vt-git -> local-git) */
   installAs?: string;
 }
 

@@ -46,7 +46,7 @@ flowchart LR
 ### 3.2 Chạy container (code worker là untrusted)
 - **R-D8** Container preview chạy với `--cap-drop ALL`, `--security-opt no-new-privileges`, `--read-only` + tmpfs cho thư mục cần ghi, user non-root, `--pids-limit`, `--ulimit nofile`; **không** `--privileged`, **không** bind mount host, **không** `--network host`.
 - **R-D9** Không container nào publish cổng ra host; **chỉ container proxy** publish đúng một cổng cấu hình (mặc định 9543). Test khẳng định argv.
-- **R-D10** Container nối `backendNetwork` cấu hình; trước khi test phải xác minh resolve được backend (vd `tms-be:50051`) và tenant host trỏ đúng container; sai ⇒ `blocked · preview-config`, không tiêu vòng.
+- **R-D10** Container nối `backendNetwork` cấu hình; trước khi test phải xác minh resolve được backend (vd `demo-be:50051`) và tenant host trỏ đúng container; sai ⇒ `blocked · preview-config`, không tiêu vòng.
 - **R-D11** Mongo/PG dùng chung: cấu hình preview bắt buộc dùng **credential read-only** cho Mongo (C12). Onboarding từ chối lưu cấu hình nếu dự án khai Mongo mà không có credential read-only riêng; docs ghi rõ. Với IK-25 (chưa chạy thật) chỉ cần validate + test cấu hình; lần chạy thật đầu tiên ở IK-26 phải chứng minh bằng probe từ trong container (chạm được Mongo/PG với quyền ghi ⇒ finding chặn, dừng thí điểm).
 - **R-D12** Lỗi khởi động: exit ≠ 0 trong 60 giây đầu = lỗi code (tính vòng); `OOMKilled` hoặc lỗi docker daemon = hạ tầng (không tính vòng, `blocked · infrastructure`).
 
@@ -127,17 +127,17 @@ flowchart LR
 - Mongo credential read-only cho preview; PG test dùng user hạn chế.
 - Đĩa trống ≥ 30 GB (hiện 23 GB — cần dọn build cache 20,6 GB trước).
 - Hostname preview ổn định (không phụ thuộc IP DHCP) hoặc chấp nhận đổi IP có kiểm tra.
-- Network backend chứa `tms-be`; hiện máy này **không có** container tms nào đang chạy.
+- Network backend chứa `demo-be`; hiện máy này **không có** container demo nào đang chạy.
 - File basic auth 0600 cho proxy.
-- Số đo build tms-web thật (thời gian, delta đĩa, load, kích thước image) lấy tại đây để chốt `previewTimeoutMin` và ngưỡng đĩa.
+- Số đo build demo-web thật (thời gian, delta đĩa, load, kích thước image) lấy tại đây để chốt `previewTimeoutMin` và ngưỡng đĩa.
 
 ## 6. Kế hoạch test
 - **Unit, docker giả**: các mục 2–14, 15 (adapter tiêm được, không gọi docker thật).
-- **Docker thật, tối thiểu**: fixture nhỏ; một lần build tms-web thật để lấy số đo; probe mạng từ trong container.
+- **Docker thật, tối thiểu**: fixture nhỏ; một lần build demo-web thật để lấy số đo; probe mạng từ trong container.
 - **Không** lấy "845 test cũ" làm bằng chứng cho provider mới.
 
 ## 7. Ngoài phạm vi
-Dời tms-be/PG/Redis khỏi Coolify và gỡ Coolify khỏi máy (IK-26/ops); preview nhiều repo trong một task; app dùng docker-compose; build từ xa; thay Caddy bằng dịch vụ khác.
+Dời demo-be/PG/Redis khỏi Coolify và gỡ Coolify khỏi máy (IK-26/ops); preview nhiều repo trong một task; app dùng docker-compose; build từ xa; thay Caddy bằng dịch vụ khác.
 
 ## 8. Quyết định PO — đã chốt
 
@@ -152,7 +152,7 @@ Dời tms-be/PG/Redis khỏi Coolify và gỡ Coolify khỏi máy (IK-26/ops); p
 - Bớt một route webhook không cần đăng nhập (giảm bề mặt tấn công), nhưng **tăng** rủi ro mới: code worker chạy trong container trên chính máy, cùng network với backend dùng chung.
 - Build Docker chạy chung 4 CPU với worker của mọi bot: 1 build ≈ 20–30 phút full-load; phải cap và chỉ 1 build.
 - Đĩa hiện 23 GB trống / 90% dùng, build cache 20,6 GB: preflight + prune cache + ghi `todos.yaml` atomic để không làm hỏng queue của mọi dự án.
-- IK-26 (tms-web chạy thật) **bị chặn bởi** việc backend có network ổn định: trong lúc thí điểm có thể join network Coolify hiện có, nhưng muốn gỡ Coolify thì phải có compose riêng trước.
+- IK-26 (demo-web chạy thật) **bị chặn bởi** việc backend có network ổn định: trong lúc thí điểm có thể join network Coolify hiện có, nhưng muốn gỡ Coolify thì phải có compose riêng trước.
 
 ## 10. Rủi ro còn lại
 | Rủi ro | Mức | Xử lý |
@@ -574,7 +574,7 @@ Phân loại: **Story** (mở rộng IK-25, đụng hành vi queue/dispatch côn
 **B. Tầng QC (stack test)**
 - R-QC-01: Test = cùng khuôn với "test + review tính năng" hiện có (verify L1 + agent tester + reviewer); stack chỉ là môi trường chạy của bước này.
 - R-QC-02: Mọi stack phải mang tag `test`: nhãn Docker `intec.stack.tag=test` + biến môi trường `INTEC_ENV=test`; thiếu tag ⇒ không dựng, `blocked · preview-config`.
-- R-QC-03: **[PO chốt 09:49] group = dự án** (alias `--project`, ví dụ `intec-kit`, `tms`): mỗi dự án tối đa **1 stack test đang chạy**; todo thứ hai cùng dự án xếp hàng `Chờ stack` (FIFO theo id). Dự án khác nhau chạy song song, tổng bị chặn bởi `qc.maxStacks`. Nhãn Docker thêm `intec.project=<alias>` để đếm.
+- R-QC-03: **[PO chốt 09:49] group = dự án** (alias `--project`, ví dụ `intec-kit`, `demo`): mỗi dự án tối đa **1 stack test đang chạy**; todo thứ hai cùng dự án xếp hàng `Chờ stack` (FIFO theo id). Dự án khác nhau chạy song song, tổng bị chặn bởi `qc.maxStacks`. Nhãn Docker thêm `intec.project=<alias>` để đếm.
 - R-QC-04: Stack bị dừng + xoá container **ngay khi test kết thúc** (pass hay fail), giữ image + log + evidence. Link "Mở preview" cho PO dựng lại theo yêu cầu từ image (không build lại), tự dừng sau `previewIdleMin` (mặc định 30′) và cũng tính vào trần 1 stack/group.
 - R-QC-05: Cấu hình queue: `qc.maxStacks` (tổng stack đồng thời toàn máy, mặc định 2), `qc.maxTests` (số tester/reviewer spawn đồng thời, mặc định 2). Sửa được qua `todos.yaml` và trang Cài đặt web; giá trị ngoài 1..10 bị từ chối (như `maxParallelReviews`).
 

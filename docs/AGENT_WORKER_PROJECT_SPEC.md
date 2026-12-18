@@ -356,8 +356,8 @@ CREATE TABLE IF NOT EXISTS system_settings (
 PORT=3000
 HOST=0.0.0.0
 JWT_SECRET=your-secure-jwt-secret-key-32-chars
-REPO_PATH=/home/vif/tuan-vu/intec-kit
-WORKTREES_ROOT=/home/vif/tuan-vu/intec-worktrees
+REPO_PATH=/home/dev/intec-kit
+WORKTREES_ROOT=/home/dev/intec-worktrees
 MAX_CONCURRENCY=5
 POLL_INTERVAL_SEC=30
 GITHUB_REPO=owner/repo-name

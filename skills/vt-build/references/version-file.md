@@ -1,6 +1,6 @@
 # Fallback — repo chưa có tag nào (version file)
 
-Khi `git tag` **rỗng** (nhiều repo vif vẫn version theo file: qlnp, gpmb-web, chat-webapp, ...) → version không lấy từ tag mà từ version file. Đây là nhánh auto khi C1 thấy `git tag` rỗng, không phải flag.
+Khi `git tag` **rỗng** (nhiều repo vẫn version theo file: version.txt, package.json, ...) → version không lấy từ tag mà từ version file. Đây là nhánh auto khi C1 thấy `git tag` rỗng, không phải flag.
 
 ## Bước
 

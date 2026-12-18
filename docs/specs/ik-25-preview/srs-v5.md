@@ -1,6 +1,6 @@
 # Tài liệu Đặc tả Yêu cầu Phần mềm (SRS) — IK-25: Docker Preview Tự Build & Verify qua UI/API (v5)
 
-- **Mã ticket:** IK-25 (phân kỳ thành **IK-25a** và **IK-25b**; tác vụ lint nội bộ tách sang **IK-28**; chạy thí điểm thật trên `tms-web` thuộc **IK-26**)
+- **Mã ticket:** IK-25 (phân kỳ thành **IK-25a** và **IK-25b**; tác vụ lint nội bộ tách sang **IK-28**; chạy thí điểm thật trên `demo-web` thuộc **IK-26**)
 - **Dự án:** `intec-kit`
 - **Ngày lập:** 2026-12-09
 - **Nguồn sự thật duy nhất:** `analysis-261209-docker-preview.md` (bản chốt v5, §1–§16, 83 mã yêu cầu: `R-D1`…`R-D42`, `R-V1`…`R-V27`, `R-PV-01`…`R-PV-14`)
@@ -45,8 +45,8 @@ Phạm vi được phân kỳ thành **2 todo độc lập, 2 nhánh riêng, m�
 - **Quyết định v5-c (§16):** Preview vẫn chạy Docker trực tiếp trên máy host (không dùng Cua sandbox); đặt trần RAM 10 GB bằng systemd slice `/etc/systemd/system/intec-preview.slice` và `--cgroup-parent=intec-preview.slice`.
 
 ### 1.3 Ngoài phạm vi (Out-of-Scope)
-- Dời `tms-be`/PostgreSQL/Redis khỏi Coolify và gỡ hoàn toàn Coolify khỏi máy (thuộc **IK-26/ops**; lưu ý IK-25a vẫn có bước dừng/xoá container `coolify-proxy`, `coolify-sentinel` và network của chúng để tránh tranh cổng 80/443/9543, không xoá dữ liệu Coolify).
-- Chạy thí điểm thực tế trên `tms-web` (đo thời gian build thật, delta đĩa, tạo credential Mongo read-only thực tế, probe mạng thật — thuộc **IK-26**).
+- Dời `demo-be`/PostgreSQL/Redis khỏi Coolify và gỡ hoàn toàn Coolify khỏi máy (thuộc **IK-26/ops**; lưu ý IK-25a vẫn có bước dừng/xoá container `coolify-proxy`, `coolify-sentinel` và network của chúng để tránh tranh cổng 80/443/9543, không xoá dữ liệu Coolify).
+- Chạy thí điểm thực tế trên `demo-web` (đo thời gian build thật, delta đĩa, tạo credential Mongo read-only thực tế, probe mạng thật — thuộc **IK-26**).
 - Thêm linter, script `npm run lint`, bước lint trên CI cho chính repo `intec-kit` (`R-V21` → chuyển sang **IK-28**).
 - Hệ thống tài khoản đa người dùng, phân quyền theo vai trò (RBAC), token có scope riêng cho PO.
 - Preview nhiều repository trong cùng một task; ứng dụng chạy bằng `docker-compose`; remote Docker build; thay Caddy bằng reverse proxy khác; chạy preview trong Cua sandbox.
@@ -148,7 +148,7 @@ Code do Worker viết (bao gồm `Dockerfile`, ứng dụng web/API, script) đ�
    - Chạy container với đầy đủ cờ hardening (`R-D8`), `--env-file` quyền `0600` (`R-D7`), nối `backendNetwork`, không publish cổng ra host (`R-D9`), gắn `--cgroup-parent=intec-preview.slice` (§16.1).
    - Lỗi khởi động: `OOMKilled` (exit 137) hoặc lỗi Docker daemon ⇒ `blocked · infrastructure` (0 vòng); exit ≠ 0 trong 60 giây đầu ⇒ tính là lỗi code (`R-D12`).
    - Cập nhật 1 route duy nhất trên container proxy Caddy (`proxyPort` mặc định `9543`) cho todo đó (`R-D13`, `R-PV-03`), giữ `X-Forwarded-Host`/`X-Forwarded-Proto`, bảo vệ bằng basic auth 1 tài khoản chung (`R-D16`), chèn `x-intec-image-digest` vào mọi response (`R-V25`).
-   - Xác minh resolve được backend (vd `tms-be:50051`) và tenant host trỏ đúng container; sai ⇒ `blocked · preview-config`, 0 vòng (`R-D10`). Với repo API-only, xác minh `/healthz` trả `{commit, imageDigest, builtAt}`; thiếu ⇒ `blocked · preview-config` (`R-V25`).
+   - Xác minh resolve được backend (vd `demo-be:50051`) và tenant host trỏ đúng container; sai ⇒ `blocked · preview-config`, 0 vòng (`R-D10`). Với repo API-only, xác minh `/healthz` trả `{commit, imageDigest, builtAt}`; thiếu ⇒ `blocked · preview-config` (`R-V25`).
 3. **Seed, Smoke & AI Tester (`R-D35`…`R-D37`, `R-D41`, `R-PV-08`…`R-PV-11`, `R-V23`…`R-V25`):**
    - Chạy **seed** sau khi container up và **trước** smoke; seed fail ⇒ `blocked · preview-config`, 0 vòng (`R-PV-08`). Seed dùng tiền tố `ik<todo>r<vòng>-`, tuyệt đối không `UPDATE`/`DELETE` ngoài tiền tố (`WHERE` prefix bắt buộc), giữ dữ liệu tới khi dọn preview (`R-D37`, `R-PV-10`, `R-PV-11`).
    - Chạy smoke probe (và tenant probe).
@@ -320,7 +320,7 @@ Mọi giới hạn tài nguyên nằm trong một cấu hình `capacity` duy nh�
 ## 4. Yêu cầu phi chức năng (NFR)
 
 ### 4.1 Hiệu năng & Thời gian phản hồi
-- **Thời lượng build:** Chỉ cho phép 1 build chạy đồng thời (`slots.previewBuild = 1`, FIFO) để tránh bóp nghẹt CPU của worker các bot khác trên máy 4 core; thời gian build dự kiến 20–30 phút (số đo thực tế của `tms-web` lấy ở IK-26 để hiệu chỉnh `previewTimeoutMin`).
+- **Thời lượng build:** Chỉ cho phép 1 build chạy đồng thời (`slots.previewBuild = 1`, FIFO) để tránh bóp nghẹt CPU của worker các bot khác trên máy 4 core; thời gian build dự kiến 20–30 phút (số đo thực tế của `demo-web` lấy ở IK-26 để hiệu chỉnh `previewTimeoutMin`).
 - **Timeout & phát hiện treo:** `previewTimeoutMin = 40` phút; stall detection = 10 phút liên tiếp log không dài thêm và không có layer mới (`R-D6`); lint timeout = 10 phút (`R-V22`).
 - **Phản hồi huỷ (Cancel):** Huỷ todo khi đang build phải kết thúc tiến trình build và nhả `slots.previewBuild` trong **≤ 30 giây** (`R-D20`).
 - **Giám sát tài nguyên:** Chu kỳ lấy mẫu `docker stats` là **15 giây**, lưu tối đa **10 phút/todo** trong ring buffer RAM (`R-V7`).
@@ -461,7 +461,7 @@ verify:
     type: ui
     steps:
       - "Mở trang /todos?view=kanban"
-      - "Lọc theo project tms-web"
+      - "Lọc theo project demo-web"
     selector: "[data-kanban-col='ready']"
     expectText: "dữ liệu test, không phải môi trường thật"
     screenshot: true
@@ -506,7 +506,7 @@ Ghi bằng cơ chế **atomic (`tmp + rename`)** (`R-D24`). Cấu trúc liên qu
 todos:
   - id: 116
     title: "IK-25 Docker preview"
-    project: "tms-web"
+    project: "demo-web"
     state: "running"                  # queued | running | blocked | done | cancelled
     priority: 0                       # [GAP-09]
     brief: |                          # lưu nguyên văn kèm block YAML verify:
@@ -525,7 +525,7 @@ todos:
       preview:
         round: 1
         preview_url: "https://..."    # đổi từ deploymentUrl
-        image_tag: "intec-preview/tms-web:t116-r1-a1b2c3d4e5f6"
+        image_tag: "intec-preview/demo-web:t116-r1-a1b2c3d4e5f6"
         image_digest: "sha256:..."    # đổi từ deploymentUuid
         context_digest: "sha256:..."
         env_fingerprint: "sha256:..."
@@ -588,7 +588,7 @@ Mọi container và image do provider Docker preview tạo ra phải gắn nhãn
 ### 7.5 Cấu hình dự án `preview:` (thay `coolify:`)
 - `previewBaseDomain`: domain gốc cho hostname preview (mặc định `sslip.io` + IP LAN hiện tại, cho phép cấu hình DNS ổn định — `R-D14`).
 - `proxyPort`: cổng duy nhất container proxy publish ra host (mặc định `9543`, thay `httpsPort: 9443` — `R-D9`, §14.5).
-- `backendNetwork`: tên mạng Docker chứa backend (vd `tms-be:50051` — `R-D10`).
+- `backendNetwork`: tên mạng Docker chứa backend (vd `demo-be:50051` — `R-D10`).
 - `previewTimeoutMin`: mặc định `40` phút (`R-D6`).
 - `previewKeepHours`: mặc định `4` giờ cho preview ở `blocked` (`R-D21`).
 - `maxTestRounds`: mặc định `3` (§1).

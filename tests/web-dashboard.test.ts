@@ -174,7 +174,7 @@ describe('small table helpers', () => {
 
   it('finds a Jira key in the name or branch', () => {
     expect(jiraKey({ name: 'sửa UX dashboard IK-3', branch: null })).toBe('IK-3');
-    expect(jiraKey({ name: 'x', branch: 'feat/FMS-189' })).toBe('FMS-189');
+    expect(jiraKey({ name: 'x', branch: 'feat/ABC-189' })).toBe('ABC-189');
     expect(jiraKey({ name: 'x', branch: null })).toBeNull();
   });
 });

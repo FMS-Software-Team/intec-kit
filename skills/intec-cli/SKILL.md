@@ -68,7 +68,7 @@ Harness không có trên máy → skip êm, không lỗi.
 
 ```json
 { "type": "skill", "path": "skills/vt-git",
-  "targets": ["pi","omp","codex","claude"], "installAs": "vif-git" }
+  "targets": ["pi","omp","codex","claude"], "installAs": "local-git" }
 ```
 
 - `targets` vắng = mọi agent. `installAs` đổi tên thư mục đích.

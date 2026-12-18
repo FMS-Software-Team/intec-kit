@@ -29,8 +29,8 @@ function writeRegistry(text: string): void {
 
 const SAMPLE = `version: 1
 sessions:
-  - { name: fms-be,  cwd: ~/work/be,  role: dev }
-  - { name: fms-web, cwd: ~/work/web, role: dev }
+  - { name: api-be,  cwd: ~/work/be,  role: dev }
+  - { name: web-app, cwd: ~/work/web, role: dev }
   - { name: lms,     cwd: ~/code/lms, role: dev }
 `;
 
@@ -42,8 +42,8 @@ describe('project registry', () => {
   it('parses the flow-mapping format written by hand', () => {
     writeRegistry(SAMPLE);
     const reg = loadRegistry(home)!;
-    expect(reg.sessions.map((e) => e.name)).toEqual(['fms-be', 'fms-web', 'lms']);
-    expect(reg.sessions[0]).toEqual({ name: 'fms-be', cwd: '~/work/be', role: 'dev' });
+    expect(reg.sessions.map((e) => e.name)).toEqual(['api-be', 'web-app', 'lms']);
+    expect(reg.sessions[0]).toEqual({ name: 'api-be', cwd: '~/work/be', role: 'dev' });
   });
 
   it('rejects duplicate names and unknown versions', () => {
@@ -57,7 +57,7 @@ describe('project registry', () => {
     writeRegistry(SAMPLE);
     saveRegistry(home, loadRegistry(home)!);
     const text = fs.readFileSync(registryPath(home), 'utf-8');
-    expect(text).toContain('- { name: fms-be, cwd: ~/work/be, role: dev }');
+    expect(text).toContain('- { name: api-be, cwd: ~/work/be, role: dev }');
     expect(loadRegistry(home)!.sessions).toHaveLength(3);
   });
 });
@@ -71,12 +71,12 @@ capacity:
   stack_idle_ttl: 2h
   port_band: [3200, 3600]
 sessions:
-  - name: fms-be
+  - name: api-be
     cwd: ~/work/be
     role: dev
     verify:
       kind: compose
-      namespace: fms
+      namespace: api
       ports: { web: 3000, api: 3200 }
       up: docker compose -f compose.qa.yml up -d
       health: curl -fsS localhost:$QA_PORT_web/healthz
@@ -86,7 +86,7 @@ sessions:
       cost: { cpu: 2, ram_mb: 1024, disk_mb: 4096 }
       timeout: { up: 180s, seed: 25m, test: 25m }
       warm: false
-  - name: fms-web
+  - name: web-app
     cwd: ~/work/web
     role: dev
     verify:
@@ -116,7 +116,7 @@ describe('capacity and verify blocks', () => {
     expect(be.timeout).toEqual({ up: 180, seed: 1500, test: 1500 });
     expect(be.warm).toBe(false);
     expect(reg.sessions[1].verify!.kind).toBe('none');
-    expect(reg.sessions[1].verify!.namespace).toBe('fms-web');
+    expect(reg.sessions[1].verify!.namespace).toBe('web-app');
   });
 
   it('names the failing key path for a verify block that cannot work', () => {
@@ -144,7 +144,7 @@ capacity:
   cpu_budget: 2
   disk_floor_gb: 30
 sessions:
-  - name: fms-be
+  - name: api-be
     cwd: ~/work/be
     role: dev
     runner: { agent: pi, model: litellm/opencode_go/deepseek-v4.1-flash, effort: high }
@@ -155,7 +155,7 @@ sessions:
     verify:
       kind: none
       test: npm test
-  - name: fms-web
+  - name: web-app
     cwd: ~/work/web
     role: dev
     runner:
@@ -246,11 +246,11 @@ describe('registry round-trip', () => {
     fs.mkdirSync(extra, { recursive: true });
 
     projectCommand(home, { cwd: extra }, ['add', 'extra']);
-    expect(loadRegistry(home)!.sessions.map((e) => e.name)).toEqual(['fms-be', 'fms-web', 'extra']);
+    expect(loadRegistry(home)!.sessions.map((e) => e.name)).toEqual(['api-be', 'web-app', 'extra']);
 
     projectCommand(home, {}, ['remove', 'extra']);
     const after = loadRegistry(home)!;
-    expect(after.sessions.map((e) => e.name)).toEqual(['fms-be', 'fms-web']);
+    expect(after.sessions.map((e) => e.name)).toEqual(['api-be', 'web-app']);
     expect(after.capacity).toEqual(before.capacity);
     expect(after.sessions[0].verify).toEqual(before.sessions[0].verify);
     expect(after.sessions[1].verify).toEqual(before.sessions[1].verify);
@@ -281,7 +281,7 @@ sessions:
     verify:
       kind: none
       test: npm test # keep test comment
-  - name: fms-web
+  - name: web-app
     cwd: ~/work/web
     role: dev
     runner:
@@ -353,10 +353,10 @@ describe('setProjectModelConfig', () => {
     setProjectModelConfig(home, 'intec-kit', { runner: null });
     expect(loadRegistry(home)!.sessions[0].runner).toEqual({ stopAfterDone: true, idleGraceSec: 120 });
 
-    // fms-web's runner only carried a model, so clearing it removes the whole block.
-    setProjectModelConfig(home, 'fms-web', { runner: { model: null } });
+    // web-app's runner only carried a model, so clearing it removes the whole block.
+    setProjectModelConfig(home, 'web-app', { runner: { model: null } });
     expect(loadRegistry(home)!.sessions[1].runner).toBeUndefined();
-    expect(fs.readFileSync(registryPath(home), 'utf-8')).not.toMatch(/name: fms-web[\s\S]*runner:/);
+    expect(fs.readFileSync(registryPath(home), 'utf-8')).not.toMatch(/name: web-app[\s\S]*runner:/);
   });
 
   it('round-trips set then unset back to the exact original bytes', () => {
@@ -375,14 +375,14 @@ describe('setProjectModelConfig', () => {
     writeRegistry(`${WITH_COMMENTS}    review:\n      model: devin/old\n`);
     const before = fs.readFileSync(registryPath(home), 'utf-8');
     const legacy = { review: { model: 'devin/x' } } as unknown as Parameters<typeof setProjectModelConfig>[2];
-    expect(() => setProjectModelConfig(home, 'fms-web', legacy)).toThrow(/review đã bỏ/);
+    expect(() => setProjectModelConfig(home, 'web-app', legacy)).toThrow(/review đã bỏ/);
     expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
 
     // A no-op leaves the file alone, even with the retired block in it.
-    expect(setProjectModelConfig(home, 'fms-web', { runner: { model: 'litellm/web-runner' } }).changed).toBe(false);
+    expect(setProjectModelConfig(home, 'web-app', { runner: { model: 'litellm/web-runner' } }).changed).toBe(false);
     expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
 
-    setProjectModelConfig(home, 'fms-web', { runner: { skill: 'ak-cook' } });
+    setProjectModelConfig(home, 'web-app', { runner: { skill: 'ak-cook' } });
     const text = fs.readFileSync(registryPath(home), 'utf-8');
     expect(text).not.toContain('review:');
     expect(text).not.toContain('devin/old');
@@ -399,7 +399,7 @@ describe('setProjectModelConfig', () => {
     expect(dry.text).toContain('litellm/m');
     expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
 
-    const same = setProjectModelConfig(home, 'fms-web', { runner: { model: 'litellm/web-runner' } });
+    const same = setProjectModelConfig(home, 'web-app', { runner: { model: 'litellm/web-runner' } });
     expect(same.changed).toBe(false);
     expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
   });
@@ -410,7 +410,7 @@ describe('project set/list CLI', () => {
     writeRegistry(WITH_COMMENTS);
     const before = fs.readFileSync(registryPath(home), 'utf-8');
 
-    projectCommand(home, { 'dry-run': true, model: 'litellm/dry' }, ['set', 'fms-web']);
+    projectCommand(home, { 'dry-run': true, model: 'litellm/dry' }, ['set', 'web-app']);
     expect(fs.readFileSync(registryPath(home), 'utf-8')).toBe(before);
 
     projectCommand(home, {
@@ -470,10 +470,10 @@ describe('resolveProjects', () => {
 
   it('maps names to absolute cwd and Orca repo id in the requested order', () => {
     writeRegistry(SAMPLE);
-    const out = resolveProjects(loadRegistry(home)!, ['fms-web', 'fms-be'], home, repos());
+    const out = resolveProjects(loadRegistry(home)!, ['web-app', 'api-be'], home, repos());
     expect(out).toEqual([
-      { name: 'fms-web', cwd: path.join(home, 'work/web'), role: 'dev', repoId: 'repo-web', baseRef: null },
-      { name: 'fms-be', cwd: path.join(home, 'work/be'), role: 'dev', repoId: 'repo-be', baseRef: 'origin/dev' },
+      { name: 'web-app', cwd: path.join(home, 'work/web'), role: 'dev', repoId: 'repo-web', baseRef: null },
+      { name: 'api-be', cwd: path.join(home, 'work/be'), role: 'dev', repoId: 'repo-be', baseRef: 'origin/dev' },
     ]);
   });
 
@@ -482,7 +482,7 @@ describe('resolveProjects', () => {
     const reg = loadRegistry(home)!;
     expect(() => resolveProjects(reg, ['lms'], home, repos())).toThrow(/does not exist/);
     expect(() => resolveProjects(reg, ['nope'], home, repos())).toThrow(/not in the registry/);
-    expect(() => resolveProjects(reg, ['fms-be', 'fms-web'], home, [])).toThrow(/fms-be[\s\S]*fms-web/);
+    expect(() => resolveProjects(reg, ['api-be', 'web-app'], home, [])).toThrow(/api-be[\s\S]*web-app/);
   });
 });
 

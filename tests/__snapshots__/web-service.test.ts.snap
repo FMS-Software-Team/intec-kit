@@ -9,12 +9,12 @@ exports[`rendered service files > renders a Task Scheduler XML with logon trigge
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
-      <UserId>BOX\\vif</UserId>
+      <UserId>BOX\\dev</UserId>
     </LogonTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>BOX\\vif</UserId>
+      <UserId>BOX\\dev</UserId>
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
