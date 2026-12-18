@@ -45,12 +45,14 @@ Supported error `code` values and HTTP status mapping:
 | --- | --- | --- |
 | `BAD_REQUEST` | `400` | Invalid JSON body, invalid numeric `:id`/`round`, path traversal attempt (`../`) |
 | `UNAUTHORIZED` | `401` | Missing or expired Dashboard session cookie |
-| `NOT_FOUND` | `404` | Unknown todo id, missing preview log for requested round |
+| `NOT_FOUND` | `404` | Unknown todo id, missing preview log for requested round, unmatched authenticated `GET /api/*` or `/api` path |
 | `INVALID_TRANSITION` | `409` / `400` | Disallowed lifecycle state transition |
 | `CONFLICT` | `409` | Digest mismatch (`x-intec-image-digest`), concurrent lock conflict |
 | `INTERNAL_ERROR` | `500` | Unexpected I/O or runtime failure |
 
 *(Legacy action routes `/api/todos/:id/approve`, `/cancel`, `/retry`, `/send` preserve `{ "ok": false, "error": "<string>" }` for backward compatibility.)*
+
+Unmatched authenticated `GET /api/*` (and exact `/api`) paths return this structured `404 NOT_FOUND` error instead of the SPA `index.html` or a plain-text 404. Unauthenticated requests behave as described under Authentication & Authorization above, and non-GET unmatched paths keep their existing responses.
 
 ---
 
@@ -137,14 +139,14 @@ Returns flat summary items projected for Kanban cards, CLI triage, and consumer 
     {
       "id": 116,
       "title": "IK-25 Docker preview",
-      "project": "tms-web",
+      "project": "demo-web",
       "agent": "pi",
       "model": "litellm/opencode_go/deepseek-v4.1-flash",
       "lifecycleState": "ready",
       "kanbanColumn": "Ready",
       "round": 1,
       "maxTestRounds": 3,
-      "previewUrl": "https://intectest.t116.192.168.1.75.sslip.io:9543",
+      "previewUrl": "https://demotest.t116.preview.example.test:9543",
       "basicAuthUser": "intec-preview",
       "dbState": "shared",
       "phaseDurations": {
@@ -185,14 +187,14 @@ Returns full detail for a single todo using the **exact same serializer** (`seri
   "generatedAt": "2026-12-10T07:00:00.000Z",
   "id": 116,
   "title": "IK-25 Docker preview",
-  "project": "tms-web",
+  "project": "demo-web",
   "agent": "pi",
   "model": "litellm/opencode_go/deepseek-v4.1-flash",
   "lifecycleState": "ready",
   "kanbanColumn": "Ready",
   "round": 1,
   "maxTestRounds": 3,
-  "previewUrl": "https://intectest.t116.192.168.1.75.sslip.io:9543",
+  "previewUrl": "https://demotest.t116.preview.example.test:9543",
   "basicAuthUser": "intec-preview",
   "dbState": "shared",
   "phaseDurations": {},
@@ -342,7 +344,7 @@ Used by the Dashboard **"Mở preview"** button. Reads the `0600` basic auth cre
 ```json
 {
   "schemaVersion": "1",
-  "previewUrl": "https://intectest.t116.192.168.1.75.sslip.io:9543",
+  "previewUrl": "https://demotest.t116.preview.example.test:9543",
   "username": "intec-preview",
   "password": "<redacted-in-docs>"
 }
@@ -383,7 +385,7 @@ Request body (empty `{}` or omitted applies globally):
 
 ```json
 {
-  "project": "tms-web",
+  "project": "demo-web",
   "actor": "dashboard"
 }
 ```
@@ -396,7 +398,7 @@ Response (`200`):
   "ok": true,
   "paused": {
     "global": false,
-    "projects": ["tms-web"]
+    "projects": ["demo-web"]
   }
 }
 ```

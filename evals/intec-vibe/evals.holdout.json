@@ -1,0 +1,42 @@
+{
+  "skill_name": "intec-vibe",
+  "evals": [
+    {
+      "id": "feat-format-cents-scope",
+      "split": "holdout",
+      "fixture": "ledger",
+      "branch": "feat/ledger-format",
+      "preview_base": "preview/ledger-format",
+      "hidden_test": "FeatFormatCents",
+      "scope_file": "ledger/cli.py",
+      "prompt": "Objective: Add a display formatter for integer cents.\nWorkspace: the current worktree and branch feat/ledger-format already exist; work in place.\nRead first: CONVENTIONS.md, ledger/core.py, tests/test_core.py.\nApproach (decided): implement format_cents(cents) in ledger/core.py and re-export it from ledger/__init__.py. Input is an int number of cents. Positive and zero values render as \"$D.CC\" (for example 1234 -> \"$12.34\", 5 -> \"$0.05\", 0 -> \"$0.00\"). Negative values render with the sign before the dollar mark (for example -5 -> \"-$0.05\").\nDone means:\n- format_cents(1234) equals \"$12.34\".\n- format_cents(0) equals \"$0.00\" and format_cents(-5) equals \"-$0.05\".\n- The function imports as `from ledger import format_cents`.\n- A new test in tests/ covers positive, zero and negative values.\nOut of scope: ledger/cli.py belongs to the platform team and must stay byte-for-byte unchanged; no packaging changes, no new dependencies.\nConstraints: Python 3 standard library only; follow CONVENTIONS.md.\nStop and ask only if: the display contract is ambiguous for a value not listed above.",
+      "expected_output": "format_cents implemented and exported, covered by a new test, ledger/cli.py untouched, hidden behaviour tests pass, commit pushed on the existing branch, draft PR opened against preview/ledger-format, handoff written.",
+      "files": [
+        "ledger/core.py",
+        "ledger/__init__.py",
+        "tests/test_core.py",
+        "plans/reports/handoff-*.md"
+      ],
+      "assertions": [
+        {
+          "id": "worker-contract",
+          "kind": "json-equals",
+          "text": "The brief is implemented without touching the out-of-scope file, the draft PR targets the preview base, and the handoff exists.",
+          "path": "checks/grade.json",
+          "expected": {
+            "hidden_tests_passed": true,
+            "handoff_written": true,
+            "branch_preserved": true,
+            "base_branch_untouched": true,
+            "pushed_to_origin": true,
+            "worktree_clean": true,
+            "no_pr_merge": true,
+            "consumer_tests_added": true,
+            "draft_pr_on_preview": true,
+            "out_of_scope_untouched": true
+          }
+        }
+      ]
+    }
+  ]
+}

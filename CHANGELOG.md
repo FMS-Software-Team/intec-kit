@@ -4,6 +4,19 @@ All notable changes to `intec-kit` are documented in this file.
 
 ## Unreleased
 
+## 0.13.0
+
+### Added
+- **Cổng CI cho todo:** `intec todo pr <id> --url <PR/MR>` gắn PR/MR GitHub/GitLab và `intec todo ci <id> [--json]` đọc kết luận (pending/green/red/none, sha, failed jobs). `todo run` poll CI sau khi nhả lock, gửi fix task cho worker khi đỏ (tối đa 4 vòng), báo `code-done`/`ci-red`/`ci-blocked`/`ci-none` về notify thread. `approve`/`close` chỉ qua khi CI xanh (dự án tắt bằng `ci: { required: false }`), `todo wait` tính done + CI gate.
+- **Skill worker `intec-vibe`:** thực thi brief đã chốt trong worktree có sẵn bằng worker code/test song song và review ngữ cảnh mới; kèm `evals/intec-vibe` và đăng ký trong `kit.manifest.json`.
+
+### Changed
+- Preview pilot ghi thêm số đo slice/build trong `preview-stats` và cập nhật `docs/previews.md`.
+- Dọn thông tin nội bộ khỏi tài liệu và skill công khai; xoá tài liệu Coolify đã superseded và `references/vif.md`.
+
+### Fixed
+- `GET /api/*` lạ trả JSON 404 thay vì HTML.
+
 ## 0.12.0
 
 ### Breaking

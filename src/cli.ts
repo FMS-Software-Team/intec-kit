@@ -51,6 +51,8 @@ commands:
   todo notify-test      check the notify setup without sending: --thread <id> runs
                         openmausbot send --dry-run and prints the CLI and send id
   todo retry|cancel|approve|unblock <id>   move one todo to another state
+  todo pr <id> --url <url>   attach the GitHub PR / GitLab MR whose CI gates done and approve
+  todo ci <id> [--json]      last CI conclusion: pending|green|red|none, sha, failed jobs
   todo wait <id[,id]>   block until todos finish (exit 0 done, 2 failed/cancelled/blocked, 3 timeout)
   todo timer show       print the dispatch schedule: seconds between passes and the run window
   todo timer set        [--interval <30-900>] [--window <HH:MM-HH:MM>|off]; off/blank = 24/7
@@ -86,6 +88,8 @@ options:
   --label <tên>         mcp token create: nhãn để nhận ra token
   --thread <id>         todo notify-test: chat thread id to dry-run against
   --now                 todo add: xét trước hàng đợi (vẫn tôn trọng maxParallel và capacity)
+  --url <url>           todo pr: PR/MR URL (github.com/.../pull/<n> hoặc <host>/<group>/.../-/merge_requests/<iid>)
+  --reason <text>       todo approve --force: lý do bỏ qua CI, ghi vào todo
   --verify              todo add: chạy verify của dự án sau khi worker xong (chỉ ghi chú khi
                         dự án chưa khai verify: trong projects.yaml)
   --apply               todo stack reap: xoá thật các container có nhãn intec.qa=1

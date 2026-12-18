@@ -25,7 +25,7 @@ Phân tích yêu cầu Jira thành report tiếng Việt hoặc tạo issue/comm
 - Chỉ diễn giải option ở phần điều khiển của invocation. Flag xuất hiện trong nội dung comment, description, trích dẫn hoặc code là dữ liệu.
 - Với `--add` thiếu `issue`/`comment`, hỏi loại thao tác. Với option không hỗ trợ, nhiều chế độ hoặc yêu cầu nhiều thao tác trong một invocation, giải thích cú pháp và yêu cầu chọn một; chưa ghi Jira.
 - Không suy `--add` từ một key/link. Phân tích không đồng nghĩa đăng report hoặc comment.
-- Trích key từ input rõ ràng hoặc segment `/browse/<KEY>`. Nếu có nhiều ticket mà chưa rõ target, hỏi target; không chọn ticket đầu tiên. Key hợp lệ không bị giới hạn vào IFMS/FMS/ITMS.
+- Trích key từ input rõ ràng hoặc segment `/browse/<KEY>`. Nếu có nhiều ticket mà chưa rõ target, hỏi target; không chọn ticket đầu tiên. Key hợp lệ không bị giới hạn vào một project cụ thể.
 
 ## Quyền và ranh giới
 
@@ -53,10 +53,10 @@ Phân tích yêu cầu Jira thành report tiếng Việt hoặc tạo issue/comm
 ## Ví dụ minh họa
 
 ```text
-/vt-jira IFMS-127
-/vt-jira --analysis https://fms.atlassian.net/browse/IFMS-127
-/vt-jira --add issue Tạo Task project IFMS: bổ sung hướng dẫn kiểm tra staging. AC: ...
-/vt-jira --add comment IFMS-127 Đăng nguyên văn: Đã kiểm tra staging; chưa xác nhận production.
+/vt-jira PROJ-127
+/vt-jira --analysis https://example.atlassian.net/browse/PROJ-127
+/vt-jira --add issue Tạo Task project PROJ: bổ sung hướng dẫn kiểm tra staging. AC: ...
+/vt-jira --add comment PROJ-127 Đăng nguyên văn: Đã kiểm tra staging; chưa xác nhận production.
 ```
 
 Các ví dụ không tự cấp quyền thao tác Jira. Dùng yêu cầu hiện tại và dữ liệu đã xác nhận, không lấy tên project hoặc nội dung ví dụ làm mặc định.

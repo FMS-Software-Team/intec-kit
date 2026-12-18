@@ -19,7 +19,7 @@ flowchart TB
 
     subgraph P1["Phase 1: Verify Khép Kín & Control Room"]
         WP11["WP-1.1 (IK-25a): Docker Preview Core"]
-        WP12["WP-1.2 (IK-26): Thí điểm tms-web"]
+        WP12["WP-1.2 (IK-26): Thí điểm demo-web"]
         WP13["WP-1.3 (IK-25b): Kanban & Queue UI"]
         WP14["WP-1.4: PR Evidence Bundle"]
     end
@@ -102,12 +102,12 @@ flowchart TB
   - AI tester verify UI/API, đối chiếu `x-intec-image-digest`, xuất `verdict.md` và thông điệp cảnh báo dữ liệu test tại 6 vị trí quy định.
 - **Tiêu chí nghiệm thu (DoD):** Đạt 100% các AC thuộc phạm vi `IK-25a` trong SRS v5; unit/integration test mới cho Docker provider xanh toàn bộ.
 
-### WP-1.2 (`IK-26`): Thí điểm thực tế trên `tms-web`
+### WP-1.2 (`IK-26`): Thí điểm thực tế trên `demo-web`
 - **Phụ thuộc:** `WP-1.1`.
 - **Công việc chính:**
-  - Cấu hình `preview:` cho `tms-web`, cấu hình credential Mongo read-only thật và chạy probe từ trong container preview (chạm được quyền ghi ⇒ dừng và sửa ngay).
+  - Cấu hình `preview:` cho `demo-web`, cấu hình credential Mongo read-only thật và chạy probe từ trong container preview (chạm được quyền ghi ⇒ dừng và sửa ngay).
   - Đo thời gian build thật, mức tiêu thụ RAM/đĩa của `intec-preview.slice` và điều chỉnh thông số ngưỡng trước khi nhân rộng.
-- **Tiêu chí nghiệm thu (DoD):** Có báo cáo số liệu đo đạc thật và ít nhất 1 vòng todo trên `tms-web` tự verify UI/API thành công từ đầu đến cuối.
+- **Tiêu chí nghiệm thu (DoD):** Có báo cáo số liệu đo đạc thật và ít nhất 1 vòng todo trên `demo-web` tự verify UI/API thành công từ đầu đến cuối.
 
 ### WP-1.3 (`IK-25b`): Kanban & Queue Dashboard
 - **Phụ thuộc:** `WP-0.2`, `WP-1.1`, `WP-1.2`.

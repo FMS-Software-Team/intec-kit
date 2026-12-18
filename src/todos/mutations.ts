@@ -1,4 +1,6 @@
 
+import fs from "node:fs";
+import path from "node:path";
 import {
   appendJournalEntry, defaultPreviewCounters, projectPreviewState, transitionPreviewState,
   type PreviewActor, type TodoItemWithPreview, type TodoQueueWithPreview,
@@ -17,8 +19,10 @@ import {
 import {
   assertDependencies, clearVerifyResult, isEligible, loadTodos, normalizeNotifyPrompt,
   normalizeOptional, parseTimerInterval,
-  parseTimerWindow, requireTodo, saveTodos, withLock,
+  parseTimerWindow, requireTodo, saveTodos, shorten, withLock,
 } from "./store.js";
+import { attachPrFields, ciGateBlocksOf, parsePrUrl, remoteHostOf } from "./ci.js";
+import { expandHome } from "../paths.js";
 
 export function nextId(items: TodoItem[]): number {
   return items.reduce((max, i) => Math.max(max, i.id), 0) + 1;
@@ -38,7 +42,7 @@ export function slugify(text: string): string {
 
 /**
  * A brief often opens with a ticket link, so a name taken from the first line reads like
- * `https-vtxsolution-atlassian-net-browse-cb-46`. These shapes carry no intent.
+ * `https-example-atlassian-net-browse-cb-46`. These shapes carry no intent.
  */
 const JUNK_LINE_PATTERNS: readonly RegExp[] = [
   // A bare URL, optionally wrapped in angle brackets or a markdown autolink.
@@ -248,12 +252,32 @@ export function addTodo(home: string, input: AddTodoInput): TodoItem {
 }
 
 
-export function approveTodo(home: string, id: number): { item: TodoItem; unlocked: TodoItem[] } {
+export interface ApproveTodoOptions {
+  /** Approve even though the CI gate is not satisfied; `reason` is recorded on the todo. */
+  force?: boolean;
+  reason?: string;
+}
+
+export function approveTodo(home: string, id: number, opts: ApproveTodoOptions = {}): { item: TodoItem; unlocked: TodoItem[] } {
   return withLock(home, () => {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id);
     if (item.state !== 'done') {
       throw new Error(`todo #${id} is ${item.state}; only a done todo can be approved (the agent must finish first)`);
+    }
+    // A PR attached and no green CI yet: approval is a person's decision, never an accident.
+    if (ciGateBlocksOf(home, item)) {
+      const why = item.ci?.state ? `CI ${item.ci.state}` : 'CI chưa được đọc';
+      const reason = normalizeOptional(opts.reason);
+      if (!opts.force) {
+        throw new Error(`todo #${id} is done nhưng ${why}; chỉ approve khi CI xanh`
+          + ` (hoặc --force --reason "<lý do>" để bỏ qua CI)`);
+      }
+      if (!reason) {
+        throw new Error(`intec todo approve ${id} --force cần --reason "<lý do bỏ qua CI>"`);
+      }
+      item.ciForceApprovedBy = 'cli';
+      item.ciForceReason = reason;
     }
     item.state = 'approved';
     item.error = null;
@@ -329,6 +353,9 @@ export function closeTodo(home: string, id: number, opts: CloseTodoOptions = {})
       killPreviewWorker(home, item, opts.docker);
       cleanupPreviewResources(home, item, opts.docker, undefined, (o) => removeProxyRoute(o));
     }
+    // The gate is read before the worktrees go away: a done todo that still owes a PR (or whose CI is
+    // not green) must not look approved just because the close cleared its worktree pointer.
+    const gateBlocked = ciGateBlocksOf(home, item);
     const removed: string[] = [];
     const failed: CloseFailure[] = [];
     const closed: TodoClosedWorktree[] = [];
@@ -352,7 +379,8 @@ export function closeTodo(home: string, id: number, opts: CloseTodoOptions = {})
     }
     const wasDone = item.state === 'done';
     if (failed.length === 0) {
-      if (wasDone) item.state = 'approved';
+      // A red or unread CI keeps `done`: a close cleans up, it never approves work CI rejected.
+      if (wasDone && !gateBlocked) item.state = 'approved';
       item.error = null;
       // The close is the newer decision; a request typed before it must not revive the todo.
       item.pendingSend = undefined;
@@ -473,6 +501,9 @@ export function retryTodo(home: string, id: number, opts: { actor?: PreviewActor
     item.session = undefined;
     item.stoppedAt = undefined;
     item.stopEligibleAt = undefined;
+    // A fresh launch owes nothing to the previous PR requests.
+    item.prRequests = undefined;
+    item.prRequestSending = undefined;
     clearVerifyResult(item);
     item.notifyGaveUp = undefined;
     item.notifyAttempts = undefined;
@@ -492,10 +523,53 @@ export function unblockTodo(home: string, id: number, opts: { actor?: PreviewAct
     }
     item.state = 'ready';
     item.error = null;
+    // A person who unblocks starts the fix budget over instead of blocking on the next red.
+    item.ciFixRounds = 0;
+    item.lastFixSha = undefined;
+    item.prRequests = undefined;
+    item.prRequestSending = undefined;
     clearVerifyResult(item);
     saveTodos(home, queue);
     return item;
   });
+}
+
+/**
+ * Attaches the PR/MR whose CI gates this todo. The URL is the only input: its provider and host
+ * decide which CLI is asked, and a host that disagrees with the project remote is refused so a
+ * pasted URL never points the poll at someone else's repository.
+ */
+export function attachTodoPr(home: string, id: number, rawUrl: string): TodoItem {
+  const pr = parsePrUrl(rawUrl);
+  if (!pr) {
+    throw new Error(`không đọc được PR/MR từ "${shorten(rawUrl, 120)}" — cần `
+      + 'https://github.com/<owner>/<repo>/pull/<n> hoặc <host>/<group>/<repo>/-/merge_requests/<iid>');
+  }
+  return withLock(home, () => {
+    const queue = loadTodos(home);
+    const item = requireTodo(queue, id);
+    const entry = readRegistryQuietly(home)?.sessions.find((session) => session.name === item.projects[0]);
+    const cwd = entry ? path.resolve(expandHome(entry.cwd, home)) : null;
+    const remote = cwd && fs.existsSync(cwd) ? remoteHostOf(cwd) : null;
+    if (remote && remote !== pr.host) {
+      throw new Error(`PR/MR ở ${pr.host} không khớp remote của dự án "${item.projects[0]}" (${remote})`);
+    }
+    const clash = queue.items.find((other) => other.id !== item.id && other.pr?.url === pr.url
+      && other.state !== 'approved' && other.state !== 'cancelled');
+    if (clash) throw new Error(`${pr.url} đã gắn vào todo #${clash.id} (${clash.state}); đóng todo đó trước`);
+    // The same field reset discovery uses, so a discovered and a pasted PR behave identically.
+    attachPrFields(item, pr);
+    saveTodos(home, queue);
+    return item;
+  });
+}
+
+function readRegistryQuietly(home: string): { sessions: { name: string; cwd: string }[] } | null {
+  try {
+    return loadRegistry(home);
+  } catch {
+    return null;
+  }
 }
 
 export function setQueuePaused(

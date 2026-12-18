@@ -88,7 +88,7 @@ node dist/cli.js install    # apply toàn bộ kit vào các agent detect đư�
 | `intec new <name>` | scaffold skill mới (SKILL.md + frontmatter) và đăng ký vào manifest |
 | `intec project list\|add\|set\|remove\|resolve` | quản lý registry dự án per-máy `~/.config/intec/projects.yaml` (chạy được từ mọi thư mục); `set <name>` đặt `runner:` (agent/model/effort/skill) và giữ nguyên comment/khoá khác; `list` có cột model và skill của runner; `resolve <a,b> --json` trả `cwd` tuyệt đối + Orca repo id cho skill `advise-dispatch` |
 | `intec preview plan\|rotate-auth` | `plan <repo>`: phân tích repo, in kế hoạch onboarding Docker preview + unit `intec-preview.slice` (dry-run, không tự `sudo`); `rotate-auth`: xoay mật khẩu basic auth proxy Caddy (`0600`) |
-| `intec todo add\|list\|show\|ask\|reply\|send\|run\|verify\|test\|queue\|stack\|wait\|approve\|retry\|cancel\|unblock\|timer` | hàng đợi brief per-máy `~/.config/intec/todos.yaml`: xếp việc, giao qua Orca theo slot, `show <id> --json` (cùng serializer với `GET /api/todos/:id`), `test <id>` chạy AI tester, `queue pause\|resume\|priority`, `stack list\|reap` (QA + preview); `intec web` chạy `todo run` theo lịch cấu hình (mặc định 90 giây) |
+| `intec todo add\|list\|show\|ask\|reply\|send\|run\|verify\|test\|queue\|stack\|wait\|approve\|retry\|cancel\|unblock\|timer\|pr\|ci` | hàng đợi brief per-máy `~/.config/intec/todos.yaml`: xếp việc, giao qua Orca theo slot, `show <id> --json` (cùng serializer với `GET /api/todos/:id`), `test <id>` chạy AI tester, `queue pause\|resume\|priority`, `stack list\|reap` (QA + preview), `pr <id> --url` gắn PR/MR để CI quyết định done/approve, `ci <id>` đọc kết luận CI đã lưu; `intec web` chạy `todo run` theo lịch cấu hình (mặc định 90 giây) |
 | `intec web` | dashboard để xem dự án, todo, task pi đang chạy; duyệt/huỷ/retry todo, đặt model/effort mặc định, và tự chạy `intec todo run` theo nhịp/khung giờ trong `todos.yaml` (mặc định 90 giây, 24/7). `passwd` đặt mật khẩu; `start`/`stop`/`status`/`restart`/`logs` chạy nền; `service install\|uninstall\|status` cài service tự khởi động |
 
 ## Flags
@@ -104,7 +104,7 @@ version: 1
 maxParallel: 2
 items:
   - id: 1
-    projects: [fms-be]
+    projects: [api-be]
     agent: pi
     model: litellm/opencode_go/deepseek-v4.1-flash
     effort: high
@@ -136,13 +136,13 @@ Model/effort/skill được resolve **lúc chạy**, không chụp vào todo khi
 version: 1
 sessions:
   - name: intec-kit
-    cwd: ~/tuan-vu/intec-kit
+    cwd: ~/projects/intec-kit
     role: dev
     runner: { agent: pi, model: litellm/opencode_go/deepseek-v4.1-flash, effort: high, skill: ak-cook }   # skill tuỳ chọn
 ```
 
-`intec project add/remove` viết lại registry mà vẫn giữ nguyên `runner:`, `verify:` và `capacity:`;
-khối `review:` cũ (của review hai phiên đã gỡ) bị bỏ qua khi đọc và bị xoá ở lần ghi đó.
+`intec project add/remove` viết lại registry mà vẫn giữ nguyên `runner:`, `verify:`, `ci:` và
+`capacity:`; khối `review:` cũ (của review hai phiên đã gỡ) bị bỏ qua khi đọc và bị xoá ở lần ghi đó.
 `intec project set <name> --model … --skill "ak-cook"` (thêm `--unset model,skill` để xoá, `--dry-run`
 để xem trước) và dialog **Cấu hình runner** trên trang Dự án của `intec web` cùng ghi `runner:` qua một
 hàm, sửa trực tiếp trên YAML nên giữ nguyên comment và mọi khoá khác (`stopAfterDone`, `idleGraceSec`,
@@ -184,7 +184,7 @@ send/reply/show/list` giữ nguyên từng byte. Bật theo từng dự án tron
 ```yaml
 sessions:
   - name: intec-kit
-    cwd: ~/tuan-vu/intec-kit
+    cwd: ~/projects/intec-kit
     role: dev
     runner:
       agent: pi
@@ -295,15 +295,17 @@ lập runner: `runner: "pi"` là một field, không phải hình dạng riêng 
 | `intec todo ask [--json]` | đồng bộ với Orca rồi liệt kê các agent đang chờ bạn (`blocked`/`waiting` trong `orca agent list`), kèm tin nhắn cuối của agent (thường là câu hỏi) và lệnh trả lời |
 | `intec todo reply <id> <câu trả lời>` / `--text-file <f>\|-` | gõ câu trả lời vào terminal của agent trong worktree todo (`orca terminal send --enter`) như người ngồi trước bàn phím; báo lỗi nếu không có hoặc có nhiều hơn một terminal agent đang mở |
 | `intec todo send <id> <yêu cầu>` / `--text-file <f>\|-` | giao thêm việc hoặc yêu cầu chỉnh sửa cho worker của một todo `done`/`failed` đã có worktree, rồi đưa todo về `running`. Còn đúng một terminal của chính agent đó trong worktree thì gõ yêu cầu vào đó và giữ phiên cũ; không còn terminal agent thì `orca agent launch --worktree path:<worktree>` mở agent mới trong worktree đã có (cần model cấu hình). Terminal shell thường không bao giờ bị gõ vào; có từ hai terminal agent trở lên thì từ chối và báo gửi trong Orca. Không chờ slot vì worktree đã thuộc todo; file `runs/<id>.json` của worker được đặt lại `phase: working`, `report: null`, `reportMissing: false` (giữ `sessionId`/`workspace`/`startedAt`) để lượt trạng thái kế tiếp không đọc kết luận cũ thành `done` sớm; nhánh launch xoá run cũ như `retry` |
-| `intec todo show <id> [--json]` | in một todo dạng cây: `#id state branch`, worktree, model, skill đang resolve (kèm skill của lần chạy trước khi khác), verify, notify và request chờ gửi; `--json` in chi tiết cùng serializer với `GET /api/todos/<id>` |
+| `intec todo show <id> [--json]` | in một todo dạng cây: `#id state branch`, worktree, model, skill đang resolve (kèm skill của lần chạy trước khi khác), verify, notify, CI (nếu có PR) và request chờ gửi; `--json` in chi tiết cùng serializer với `GET /api/todos/<id>` |
 | `intec todo run` | một lượt rồi thoát: đồng bộ trạng thái từ `orca-ide agent list --json`, trả slot cho agent đã done hoặc biến mất, giao theo thứ tự id tới khi đủ N, rồi chạy `verify` của các todo đã xong việc |
 | `intec todo verify <id> [--dry-run] [--json]` | chạy `up/health/seed/test/down` của dự án ngay trong worktree của worker (không mở phiên agent thứ hai), bơm 6 biến `QA_*`, kết luận lấy từ exit code; `--dry-run` in kế hoạch mà không chạy lệnh nào |
 | `intec todo stack list` / `stack reap [--apply]` | xem container QA có nhãn `intec.qa=1` và các container "nghi stack bỏ quên" (không nhãn, chỉ để đọc); `reap` mặc định dry-run, chỉ xoá thật khi `--apply`, và **không bao giờ** chạm container thiếu nhãn |
 | `intec todo notify-test --thread <id>` | kiểm tra đường báo chat mà **không gửi tin nào**: tìm CLI như lúc gửi thật, sinh một `--send-id` hợp lệ, chạy `openmausbot send --dry-run`, in đường dẫn CLI, send-id và kết quả. Exit `0` khi dry-run ok, khác `0` khi không tìm thấy CLI hoặc dry-run lỗi |
-| `intec todo approve <id>` | đánh dấu đã duyệt và merge (chỉ từ `done`); in các todo vừa được mở khoá |
-| `intec todo close <id> [--force] [--keep-branch] [--dry-run] [--json]` | đóng một todo đã xong: xoá từng worktree qua `orca-ide worktree rm --json` (kèm `--delete-branch`, `--force` chỉ khi được yêu cầu), ghi `closedAt` và kết luận nhánh của Orca (`deleted`/`preserved`/…), rồi `done → approved` như `approve`. Chỉ nhận `done`/`approved`/`cancelled`; worktree xoá lỗi được giữ lại để lần `close` sau thử tiếp, và exit ≠ 0 khi còn worktree lỗi. `--keep-branch` giữ nhánh local, `--dry-run` in lệnh mà không chạy và không lưu |
+| `intec todo pr <id> --url <PR/MR url>` | gắn PR (GitHub) hoặc MR (GitLab, host có port và subgroup tùy ý) vào todo: lưu `pr: {url, number, provider, host, repo}` và reset `ci: {state: pending}` + `ciFixRounds = 0`; từ đây mỗi lượt `todo run` đọc CI qua `gh`/`glab` (xem mục CI bên dưới). Từ chối URL sai dạng, todo không tồn tại, URL đã gắn vào todo đang mở khác, và URL có host khác remote `origin` của dự án. Đưa URL mới = thay PR cũ và reset trạng thái CI |
+| `intec todo ci <id> [--json]` | in kết luận CI đã lưu (không gọi mạng): `pending\|green\|red\|none`, `sha`, `failed` (tên job lỗi), `provider`, `reason`, `checkedAt`. Exit 0 cho mọi trạng thái hợp lệ; exit 1 chỉ khi todo không tồn tại hoặc sai cú pháp |
+| `intec todo approve <id>` | đánh dấu đã duyệt và merge (chỉ từ `done`); in các todo vừa được mở khoá. Todo có PR mà CI chưa xanh thì **từ chối** (exit 1), trừ khi `--force --reason "<lý do>"` — khi đó ghi `ciForceApprovedBy`/`ciForceReason` lên todo |
+| `intec todo close <id> [--force] [--keep-branch] [--dry-run] [--json]` | đóng một todo đã xong: xoá từng worktree qua `orca-ide worktree rm --json` (kèm `--delete-branch`, `--force` chỉ khi được yêu cầu), ghi `closedAt` và kết luận nhánh của Orca (`deleted`/`preserved`/…), rồi `done → approved` như `approve` — **trừ khi** CI chưa xanh (khi đó todo ở lại `done`, close chỉ dọn worktree). Chỉ nhận `done`/`approved`/`cancelled`; worktree xoá lỗi được giữ lại để lần `close` sau thử tiếp, và exit ≠ 0 khi còn worktree lỗi. `--keep-branch` giữ nhánh local, `--dry-run` in lệnh mà không chạy và không lưu |
 | `intec todo retry <id>` / `cancel <id>` / `unblock <id>` | `failed → ready`, `→ cancelled`, `blocked → ready` |
-| `intec todo wait <id[,id]> [--timeout <s>] [--interval <s>] [--json]` | chặn tới khi các todo kết thúc, để bên điều phối (vd. mausbot) biết lúc nào giao bước tiếp. Mỗi lượt (mặc định 15 giây) đồng bộ trạng thái từ `orca-ide agent list` như `todo run` nhưng **không** giao việc. Exit `0` khi tất cả `done`/`approved`, `2` khi có mục `failed`/`cancelled`/`blocked`, `3` khi hết `--timeout` (mặc định không giới hạn), `4` khi có agent đang chờ bạn trả lời (`--ignore-input` để chờ tiếp). `--json` in một document `{outcome, items}` lúc kết thúc |
+| `intec todo wait <id[,id]> [--timeout <s>] [--interval <s>] [--json]` | chặn tới khi các todo kết thúc, để bên điều phối (vd. mausbot) biết lúc nào giao bước tiếp. Mỗi lượt (mặc định 15 giây) đồng bộ trạng thái từ `orca-ide agent list` như `todo run` nhưng **không** giao việc. Exit `0` khi tất cả `done`/`approved` **và** CI của todo có PR đã xanh (hoặc dự án đặt `ci: { required: false }`), `2` khi có mục `failed`/`cancelled`/`blocked`, `3` khi hết `--timeout` (mặc định không giới hạn), `4` khi có agent đang chờ bạn trả lời (`--ignore-input` để chờ tiếp). `--json` in một document `{outcome, items}` lúc kết thúc |
 
 Worker hỏi lại giữa chừng thì dùng skill `/todo-inbox`: tìm worker đang chờ, chốt câu trả lời với người dùng, gửi bằng `intec todo reply`, và theo dõi tới khi xong bằng `intec todo wait` (exit `4` là có worker chờ).
 
@@ -323,12 +325,12 @@ capacity:                 # trần của cả máy; thiếu khối này thì dù
   port_band: [3100, 3999] # start < end, mặc định [3100, 3999]
   agent_memory_budget_gb: 8  # trần RAM cho agent, mặc định 8, cho phép số lẻ
 sessions:
-  - name: fms-be
-    cwd: /path/to/FMS.Application
+  - name: api-be
+    cwd: /path/to/Sample.Api
     role: dev
     verify:
       kind: compose        # compose | process | none (bắt buộc)
-      namespace: fms       # tiền tố QA_PROJECT; mặc định là tên dự án
+      namespace: api       # tiền tố QA_PROJECT; mặc định là tên dự án
       ports: { web: 3000, api: 3200 }  # slot s dùng base + s*10
       up: docker compose -f compose.qa.yml up -d
       health: curl -fsS localhost:$QA_PORT_web/healthz
@@ -357,15 +359,86 @@ Kết luận lấy từ exit code, không cần file `verdict.md`: `test` exit 0
 thì `blocked` kèm số file.
 
 `intec todo stack list` in container có nhãn `intec.qa=1` (chỉ những container này reaper mới được
-chạm) và danh sách "nghi stack bỏ quên" theo tiền tố tên (`qa-`, `engstack-`, `fms-demo`, `fms-test`)
+chạm) và danh sách "nghi stack bỏ quên" theo tiền tố tên (`qa-`, `engstack-`, `demo-app`, `test-app`)
 để người đọc tự quyết định.
+
+### CI của PR/MR: `gh` + `glab`
+
+Một todo đã xong việc **chỉ** được coi là xong khi CI xanh, và kết luận CI chỉ đọc qua intec. Vì vậy
+`done` là trạng thái của *worker*, còn `ci` trên chính todo là kết luận của *provider*: bot không phải
+tự chạy `gh`/`glab`, không phải đoán, và không nhận tin `done` trước khi CI thật sự xanh.
+
+```bash
+intec todo pr 12 --url https://github.com/acme/app/pull/42
+intec todo pr 12 --url https://gitlab.example.com:8443/team/sub/app/-/merge_requests/7
+intec todo ci 12 --json          # {state, sha, failed, provider, reason, checkedAt}
+```
+
+Dùng đúng tài khoản CLI đã đăng nhập trên máy (`gh` cho github.com, `glab` cho GitLab); intec không
+lưu token nào. Cách đọc nằm ở [src/todos/ci.ts](../src/todos/ci.ts):
+
+- GitHub: một `gh pr view <n> --repo <owner/repo> --json number,state,isDraft,headRefOid,statusCheckRollup`
+  (không suy ra gì từ exit code của `gh pr checks`).
+- GitLab: `glab api --hostname <host>` đọc MR rồi **danh sách job** của `head_pipeline`, vì GitLab báo
+  `success` cho pipeline có job `allow_failure` bị fail. Theo quyết định PO 2026-12-11, job
+  `allow_failure: true` mà fail vẫn tính là **fail**. Job list chỉ một trang và không có job bridge,
+  nên khi chính pipeline tổng hợp là `failed`/`canceled`/đang chạy thì nó thành một check tên
+  `pipeline` — không bao giờ xanh nhờ danh sách job bị cắt.
+- `green` chỉ khi: PR/MR đang mở, không phải draft, check thuộc đúng sha đầu branch, có ít nhất một
+  check thật đã pass, không còn check pending/running/queued, và không có check failed/timed_out/cancelled.
+- Trạng thái lạ ⇒ `pending`; 0 check sau grace 90 giây (lúc gắn PR hoặc lúc có commit mới) ⇒ `none`,
+  **không bao giờ** `green`. Lỗi đọc (thiếu CLI, chưa đăng nhập, mạng, JSON hỏng) ⇒ giữ `pending`;
+  3 lần liên tiếp ⇒ `none` kèm lý do và báo một lần.
+- `red` ⇒ intec tự giao worker việc sửa (`intec todo send`, cùng worktree và branch), tối đa **4 vòng**;
+  hết 4 vòng ⇒ `blocked` + một tin báo. Vòng chỉ được tính khi việc sửa **đã giao thật** (request còn
+  chờ slot không tính, lượt sau thử lại). CI bị huỷ/timeout là lỗi hạ tầng: báo đỏ nhưng **không** giao
+  worker. Worker báo xong mà sha không đổi thì `blocked` ("chưa push commit mới").
+- PR đã merge ⇒ thôi đọc CI, không chặn; PR đóng mà chưa merge ⇒ `blocked`.
+
+#### Worker xong mà chưa có PR
+
+Todo `done` còn worktree, chưa gắn PR, dự án không tắt cổng và worktree có `origin` đọc được thì
+intec **tự đòi PR** thay vì chờ hook của từng harness: nó gửi worker đúng một yêu cầu qua đường
+`intec todo send` (terminal, resume, launch hoặc request chờ slot), bằng tiếng Anh, kêu mở PR/MR cho
+branch hiện tại vào base của dự án (`preview.base`, mặc định `dev`) và nhắc `intec todo pr <id> --url`.
+Trong lúc đó `done` **không** được báo: tin đi ra là `code-done` (chưa có PR), còn approve/close/wait
+vẫn coi todo là chưa xong.
+
+PR được gắn tự động, không cần worker dán URL: mỗi lượt `todo run` hỏi thẳng provider cho branch của
+worktree (`gh pr list --head <branch>`, hoặc `glab api …merge_requests?source_branch=…`), thấy PR đang
+mở thì gắn bằng đúng `pr`/`ci` như `intec todo pr`, và lượt sau `pollTodoCi` đọc CI — vòng sửa CI đỏ và
+tin `done` chỉ khi xanh cứ thế tiếp quản. Tối đa **2** yêu cầu mở PR cho một todo
+(`CI_MAX_PR_REQUESTS`): worker xong lần nữa mà vẫn không có PR thì todo `blocked` kèm lý do và lệnh gắn
+PR, không đòi mãi. Yêu cầu không giao được (chờ slot, Orca lỗi) không tính vào hạn mức; `retry`/`unblock`
+xoá bộ đếm. Worktree không có `origin` đọc được (hoặc dự án `ci: { required: false }`, hoặc todo preview)
+thì giữ nguyên hành vi cũ: `done` báo ngay, không đòi PR — intec không thể gắn hay đọc một PR nó không
+định danh được.
+
+Đọc CI nằm **ngoài** khoá queue (cùng kiểu với đọc catalogue skill): mỗi lượt `todo run` lấy danh sách
+todo cần đọc, gọi provider ngoài lock, rồi khoá lại để ghi — nên `gh`/`glab` và `openmausbot send`
+không bao giờ giữ khoá queue, và một lượt đọc chậm không chặn thao tác trên todo khác. Một provider
+call mỗi PR mỗi lượt, timeout 15 giây, chạy tuần tự (≤1 call đồng thời, trong trần 2). Todo không có
+PR, đã `approved`/`cancelled`/`blocked`, hoặc đang có preview thì không bị đọc (preview tự lo CI của nó).
+
+Mặc định cổng CI bật khi todo có PR. Dự án có thể tắt cho riêng mình trong `~/.config/intec/projects.yaml`:
+```yaml
+sessions:
+  - name: docs
+    cwd: /path/to/docs
+    role: dev
+    ci: { required: false }   # done/approve/wait không chờ CI xanh
+```
+
+`pr`, `ci`, `ciFixRounds`, `lastFixSha`, `ciForceApprovedBy`, `ciForceReason` chỉ được ghi khi có giá
+trị, nên `todos.yaml` cũ vẫn đọc được và bản cũ vẫn đọc được queue do bản mới ghi. Một todo đã được
+approve bằng `--force` thì `todo wait` coi như xong: người duyệt đã quyết rồi, không chờ CI nữa.
 
 ### Báo lại chat openmausbot (`--notify-thread`)
 
 Todo do bot openmausbot đặt vào queue thì báo lại đúng thread đã giao việc, để người dùng không phải hỏi lại:
 
 ```bash
-intec todo add --brief-file <f> --project tms --notify-thread "$OMB_THREAD_ID"
+intec todo add --brief-file <f> --project demo --notify-thread "$OMB_THREAD_ID"
 ```
 
 Mỗi lượt `intec todo run` (kể cả lượt 90 giây của `intec web`) gom các thay đổi chưa báo theo
@@ -375,7 +448,7 @@ thread rồi gửi **đúng một tin** cho mỗi thread. Có ba loại sự ki�
 phải đọc queue:
 
 ```text
-[intec todo] #12 done · worker đã mở PR (không tạo PR mới) · tms · branch todo/12-x · worktree /…/tms-12
+[intec todo] #12 done · worker đã mở PR (không tạo PR mới) · demo · branch todo/12-x · worktree /…/demo-12
 #13 blocked: repo has no default branch
 #14 cần trả lời: "Dùng Postgres hay SQLite?"
 → Nếu event là done và bạn là master phụ trách: kiểm handoff, push, tạo PR base dev gửi PO duyệt; todo ghi "worker đã mở PR" thì chỉ báo PO link PR, không tạo PR mới; KHÔNG approve/merge. Nếu failed/ask: dừng, không push, báo PO ngắn gọn. Bot khác: bỏ qua.
@@ -384,6 +457,13 @@ phải đọc queue:
 `worker đã mở PR (không tạo PR mới)` chỉ xuất hiện trên dòng của todo mà lần giao gần nhất chạy skill tự
 mở PR (`ak-vibe`, đọc từ `ranSkill` ghi lúc giao). Nó nằm trên dòng sự kiện chứ không ở footer, vì một tin
 có thể gộp nhiều todo chạy skill khác nhau; todo giao trước khi có skill không có dòng này.
+
+Todo có PR gắn qua `intec todo pr` báo thêm các sự kiện CI, mỗi loại có khoá riêng nên không lặp:
+`code-done` (`code-done#<vòng>`) khi worker xong mà CI chưa có kết luận — bot vẫn biết việc đã xong,
+không kẹt; nếu todo còn chưa có PR thì dòng này nói `chưa có PR (đã yêu cầu k/2) · đang yêu cầu worker mở PR`; `done` (`done#<vòng>`) chỉ khi CI xanh, dòng có `· CI xanh · [PR #12](url) · sha <sha7>`;
+`ci-red` (`ci-red#<sha7>`) một lần cho mỗi commit đỏ; `ci-blocked` (`ci-blocked#<sha7>`) khi hết 4 vòng;
+`ci-none` (`ci-none#<hash lý do>`) khi không đọc được CI. GitLab dùng `[MR !<n>](url)`. Todo `blocked`
+vì CI đỏ chỉ nhận **một** tin (`ci-blocked`), không thêm tin `failed`.
 
 Đoạn cuối tin là một prompt một dòng sửa được trong `~/.config/intec/todos.yaml` ở `defaults.notifyPrompt`; thiếu, `null`, rỗng hoặc toàn khoảng trắng thì dùng đúng dòng mặc định ở ví dụ trên (master phụ trách mới hành động, bot khác bỏ qua, và không bao giờ approve/merge). Xoá giá trị là reset về mặc định, và mặc định không bị ghi ngược vào file khi chưa từng đặt. Giá trị nhiều dòng được gộp thành một dòng (mỗi khoảng trắng liên tiếp thành một dấu cách, xong trim); giá trị không phải chuỗi là lỗi cấu hình. Prompt tự đặt có thể dùng `{ids}`, `{count}`, `{event}`, `{state}`, `{project}`, `{name}`, `{branch}`, `{worktree}`, `{thread}`: render một lượt nên giá trị chèn vào không được quét lại placeholder, token lạ giữ nguyên nguyên văn, trường rỗng render thành rỗng; tin gộp nhiều todo nối các giá trị theo todo bằng `, ` và bỏ trường rỗng, riêng `{ids}` dạng `#1,#2`. `{event}` và `{state}` đều là loại sự kiện của tin (`done` / `failed` / `ask`). Cố ý không có `{question}` hay `{error}` để chữ do agent sinh không lọt vào chỉ thị có thể push/mở PR. Footer sau render dài tối đa 1500 ký tự; quá thì cắt kèm `…`, không cắt giữa placeholder và không làm mất mệnh đề cấm approve/merge của mặc định. `POST /api/settings` cũng nhận `defaults.notifyPrompt` (chuỗi để đặt, `null` để xoá) qua đường patch defaults như `defaults.notifyThread`; chưa có ô nhập trên giao diện Cài đặt.
 
@@ -423,7 +503,10 @@ Năm trường này chỉ được ghi khi có giá trị, nên `todos.yaml` cũ
 
 Worker mở đầu prompt bằng `/skill:<tên> [đối số]`, vì pi chỉ nạp skill ở dạng đó (gõ `/ak-cook` trần không
 nạp skill nào). Mặc định là `ak-vibe --beta`: skill này tự review thay đổi rồi tự mở PR, nên intec không còn
-chạy review hai phiên (worker + reviewer trao đổi mail) của riêng mình. Thứ tự chọn skill nằm ở mục
+chạy review hai phiên (worker + reviewer trao đổi mail) của riêng mình. Repo cũng phân phối `intec-vibe`:
+skill thực thi một brief đã chốt trong worktree Orca có sẵn, chạy hai worker code/test song song, review
+bằng ngữ cảnh mới, mở draft PR khi dự án có `preview:` và ghi handoff `plans/reports/handoff-*.md`; chọn
+bằng `--skill "intec-vibe --beta"` như mọi skill khác. Thứ tự chọn skill nằm ở mục
 Model/effort/skill ở trên; chỗ đặt:
 
 - một todo: `intec todo add --skill "<tên> [--đối-số]"` hoặc tham số `skill` của MCP `todo_add`;

@@ -28,28 +28,28 @@ capacity:
   port_band: [3100, 3999]
   agent_memory_budget_gb: 8
 sessions:
-  - name: tms-web
-    cwd: ~/tuan-vu/tms-web
+  - name: demo-web
+    cwd: ~/projects/demo-web
     role: dev
     preview:
-      previewBaseDomain: 192.168.1.75.sslip.io
+      previewBaseDomain: preview.example.test
       proxyPort: 9543
-      backendNetwork: tms_application_default
+      backendNetwork: demo_application_default
       backendHost: host.docker.internal:50051
-      tenantHostPrefix: intectest
+      tenantHostPrefix: demotest
       base: dev
-      basePath: /tms
-      healthPath: /tms/login
-      loginPath: /tms/login
+      basePath: /demo
+      healthPath: /demo/login
+      loginPath: /demo/login
       apiOnly: false
       dockerfile: Dockerfile
       port: 4700
-      envFile: ~/.config/intec/stacks/tms-web.env
+      envFile: ~/.config/intec/stacks/demo-web.env
       buildArgsPublic:
         - NEXT_PUBLIC_API_URL
       submodules: archive
-      testAccountFile: ~/.config/intec/test-accounts/tms-web.json
-      testBackend: tms
+      testAccountFile: ~/.config/intec/test-accounts/demo-web.json
+      testBackend: demo
       sharedDb:
         mongo:
           requiredReadOnly: true
@@ -81,13 +81,13 @@ sessions:
 | `previewBaseDomain` | `<lan-ip>.sslip.io` | Base domain used to construct `<tenant>.t<todo>.<previewBaseDomain>` |
 | `proxyPort` | `9543` | Single host port published by the Caddy proxy container |
 | `backendNetwork` | required | Docker network the preview container joins to reach backend services |
-| `backendHost` | — | Optional `host:port` probed for DNS/TCP connectivity before testing (e.g. `tms-be:50051`) |
+| `backendHost` | — | Optional `host:port` probed for DNS/TCP connectivity before testing (e.g. `demo-be:50051`) |
 | `tenantHostPrefix` | project alias | Valid DNS label (`[a-z0-9-]+`) prepended to preview hostname |
 | `base` | `main` | Base branch for rebase before push and PR target |
 | `healthPath` | `basePath` or `/` | Path probed for HTTP 2xx on container startup |
 | `loginPath` | — | Optional app login endpoint checked during smoke probe |
 | `apiOnly` | `false` | When `true`, requires `GET /healthz` returning `{ commit, imageDigest, builtAt }` |
-| `basePath` | `''` | Sub-path where the app is mounted (e.g. `/tms`) |
+| `basePath` | `''` | Sub-path where the app is mounted (e.g. `/demo`) |
 | `dockerfile` | `Dockerfile` | Dockerfile path relative to repository root |
 | `port` | `3000` | Internal container port proxied by Caddy (never published to host) |
 | `envFile` | — | Path to `0600` env file passed via `--env-file` at `docker run` |
@@ -329,7 +329,7 @@ To offboard a project:
 
 ### Pilot Probe & Measurements (IK-26)
 
-Two commands back the real-host pilot (runbook: [pilots/ik-26-tms-web.md](pilots/ik-26-tms-web.md)):
+Two commands back the real-host pilot:
 
 - `intec preview probe <project> [--todo <id>] [--image mongo:7] [--json]` runs `mongosh` in a throwaway container on `backendNetwork`, or inside the network namespace of todo `<id>`'s running preview container (`--network container:<name>`). It reads the URI named by `sharedDb.mongo.readOnlyUriEnv` from `envFile` and passes it through the container environment, never argv. It connects, lists the user's roles, tries one `insertOne` into `__intec_ro_probe` (deleted again if it succeeds) and TCP-checks every Mongo host plus `backendHost`. Verdict `pass` needs the insert to be refused and no built-in write role; `fail` (insert succeeded or a write role is held) and `error` exit 1. The redacted result is saved to `~/.config/intec/preview-probes/<project>.json` (`0600`).
 - `intec preview pilot-report <project> [--out <file>] [--json]` reads `preview-builds.jsonl`, the project's preview images, Docker disk, `intec-preview.slice` `memory.current`/`memory.peak`, the saved probe and the queue. It prints build p50/p90/max, image size, disk and slice RAM, recommends `previewTimeoutMin` (`max(p90×1.5, max×1.2)` rounded up to 5 min), `capacity.disk_floor_gb` (`max(25, image×3)`) and `capacity.max_running_previews` (`floor((sliceMax − build.memoryGb − 0.5) / run.memoryGb)`), and ticks the IK-26 DoD.
@@ -434,6 +434,11 @@ CPUQuota=300%
 TasksMax=2048
 ```
 
+Because systemd maps dashes in slice names to hierarchy, `intec-preview.slice` lives at
+`/sys/fs/cgroup/intec.slice/intec-preview.slice/` (the parent `intec.slice` is created automatically).
+The dashboard only treats the slice as active when `memory.current` exists and `memory.max` is a
+finite value: a transient slice with `MemoryMax=infinity` still reports `degraded`.
+
 ### Monitoring, Disk Delta & Port Band
 
 - **`docker stats` ring:** Polled every **15 seconds** for running preview containers, stored in a **10-minute per-todo RAM ring buffer**. `/api/capacity` exposes the latest sample, 10-minute max, `memory.current` from `intec-preview.slice`, and `75%` (yellow) / `90%` (red) warning levels. Dead/exited containers return `null` without HTTP errors.
@@ -504,7 +509,7 @@ verify:
     type: ui
     steps:
       - "Open /todos?view=kanban"
-      - "Filter by project tms-web"
+      - "Filter by project demo-web"
     selector: "[data-kanban-col='ready']"
     expectText: "dữ liệu test, không phải môi trường thật"
     screenshot: true

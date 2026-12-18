@@ -385,12 +385,12 @@ describe('add', () => {
 
 describe('defaultName', () => {
   it('takes the slug from the heading when the brief opens with a bare URL', () => {
-    const brief = 'https://vtxsolution.atlassian.net/browse/CB-46\n\n# Fix todo slug (IK-22)\n\nBody text.\n';
+    const brief = 'https://example.atlassian.net/browse/ABC-46\n\n# Fix todo slug (IK-22)\n\nBody text.\n';
     expect(defaultName(brief, 7)).toBe('fix-todo-slug-ik-22');
   });
 
   it('takes the slug from the heading when the brief opens with a markdown link', () => {
-    const brief = '[CB-46](https://vtxsolution.atlassian.net/browse/CB-46)\n\n## Derive slug from heading\n';
+    const brief = '[ABC-46](https://example.atlassian.net/browse/ABC-46)\n\n## Derive slug from heading\n';
     expect(defaultName(brief, 7)).toBe('derive-slug-from-heading');
   });
 
@@ -402,11 +402,11 @@ describe('defaultName', () => {
 
   it('falls back to todo-<id> when every line is junk or the brief is empty', () => {
     const junk = [
-      'https://vtxsolution.atlassian.net/browse/CB-46',
-      '[CB-46](https://vtxsolution.atlassian.net/browse/CB-46)',
+      'https://example.atlassian.net/browse/ABC-46',
+      '[ABC-46](https://example.atlassian.net/browse/ABC-46)',
       '![screenshot](https://example.test/shot.png)',
-      'Jira: https://vtxsolution.atlassian.net/browse/CB-46',
-      '- https://vtxsolution.atlassian.net/browse/CB-46',
+      'Jira: https://example.atlassian.net/browse/ABC-46',
+      '- https://example.atlassian.net/browse/ABC-46',
     ].join('\n');
     expect(defaultName(junk, 9)).toBe('todo-9');
     expect(defaultName('', 9)).toBe('todo-9');
@@ -418,14 +418,14 @@ describe('defaultName', () => {
   });
 
   it('uses the first non-junk line when the brief has no heading', () => {
-    const brief = 'https://vtxsolution.atlassian.net/browse/CB-46\n\nFix the slug from the body\n';
+    const brief = 'https://example.atlassian.net/browse/ABC-46\n\nFix the slug from the body\n';
     expect(defaultName(brief, 7)).toBe('fix-the-slug-from-the-body');
   });
 
   it('lets an explicit --name win over the heuristic', () => {
     const item = addTodo(home, {
       projects: ['be'],
-      brief: 'https://vtxsolution.atlassian.net/browse/CB-46\n\n# Fix todo slug (IK-22)\n',
+      brief: 'https://example.atlassian.net/browse/ABC-46\n\n# Fix todo slug (IK-22)\n',
       name: 'custom',
     });
     expect(item.name).toBe('custom');
@@ -433,7 +433,7 @@ describe('defaultName', () => {
 
   it('CLI todo add names a URL-first brief from its heading', () => {
     const briefFile = path.join(home, 'brief.md');
-    fs.writeFileSync(briefFile, 'https://vtxsolution.atlassian.net/browse/CB-46\n\n# Fix todo slug (IK-22)\n');
+    fs.writeFileSync(briefFile, 'https://example.atlassian.net/browse/ABC-46\n\n# Fix todo slug (IK-22)\n');
     todoCommand(home, { 'brief-file': briefFile, project: 'be' }, ['add']);
     const item = loadTodos(home).items[0];
     expect(item.name).toBe('fix-todo-slug-ik-22');
@@ -3287,15 +3287,20 @@ describe('notify for a worker that opened its own PR', () => {
     state: 'done', branch: `feat/job-${id}`, notifyThread: 'thread-1', ...overrides,
   });
 
-  it('marks only the vibe todo of a merged message, with one shared footer', () => {
-    seed([doneItem(1, { ranSkill: 'ak-vibe --beta' }), doneItem(2, { ranSkill: 'ak-cook' })]);
+  it('marks only the PR-opening skill todos of a merged message, with one shared footer', () => {
+    seed([
+      doneItem(1, { ranSkill: 'ak-vibe --beta' }),
+      doneItem(2, { ranSkill: 'ak-cook' }),
+      doneItem(3, { ranSkill: 'intec-vibe --beta' }),
+    ]);
     const queue = loadTodos(home);
     const text = buildNotificationText(pendingNotifications(queue), resolveNotifyPrompt(queue));
     const lines = text.split('\n');
     expect(lines[0]).toBe('[intec todo] #1 done · worker đã mở PR (không tạo PR mới) · be · branch feat/job-1');
     expect(lines[1]).toBe('#2 done · be · branch feat/job-2');
-    expect(lines).toHaveLength(3);
-    expect(lines[2]).toBe(DEFAULT_NOTIFY_PROMPT);
+    expect(lines[2]).toBe('#3 done · worker đã mở PR (không tạo PR mới) · be · branch feat/job-3');
+    expect(lines).toHaveLength(4);
+    expect(lines[3]).toBe(DEFAULT_NOTIFY_PROMPT);
     expect(DEFAULT_NOTIFY_PROMPT).toContain('worker đã mở PR');
     expect(DEFAULT_NOTIFY_PROMPT).not.toMatch(/review-agreed|review-blocked/);
   });

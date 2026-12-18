@@ -36,11 +36,11 @@ function sessionDir(worktreePath: string): string {
 
 describe('pi session path', () => {
   it('maps a worktree path to the directory name pi uses', () => {
-    expect(piSessionDirName('/home/vif/orca/workspaces/ChatbotX/cb39-master-agent-popup'))
-      .toBe('--home-vif-orca-workspaces-ChatbotX-cb39-master-agent-popup--');
+    expect(piSessionDirName('/home/dev/orca/workspaces/sample-app/cb39-master-agent-popup'))
+      .toBe('--home-dev-orca-workspaces-sample-app-cb39-master-agent-popup--');
     expect(piSessionDirName('/a-b/c.d/E')).toBe('--a-b-c.d-E--');
-    expect(piSessionDirName('/home/vif/orca/workspaces/intec-kit/web-ax/'))
-      .toBe('--home-vif-orca-workspaces-intec-kit-web-ax--');
+    expect(piSessionDirName('/home/dev/orca/workspaces/intec-kit/web-ax/'))
+      .toBe('--home-dev-orca-workspaces-intec-kit-web-ax--');
     expect(piSessionDirName('/one/two/three/four/five/six')).toBe('--one-two-three-four-five-six--');
     expect(piSessionDirName('/')).toBe('----');
   });

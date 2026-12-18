@@ -56,6 +56,14 @@ export interface ProjectEntry {
   verify?: VerifyConfig;
   /** Docker self-hosted preview & AI verification configuration. */
   preview?: PreviewProjectConfig;
+  /** Whether a PR's CI gates the done report and approval; absent keeps the gate active. */
+  ci?: ProjectCiConfig;
+}
+
+/** `ci:` in projects.yaml: the per-project switch for the CI gate. */
+export interface ProjectCiConfig {
+  /** False lets `approve`/`wait`/`done` through without a green CI for this project. */
+  required?: boolean;
 }
 
 export interface ProjectRegistry {
@@ -108,6 +116,18 @@ function parseAgentModelConfig(raw: unknown, where: string): AgentModelConfig {
       throw new Error(`${where}.idleGraceSec must be an integer >= 0`);
     }
     out.idleGraceSec = grace;
+  }
+  return out;
+}
+
+/** `ci:` in projects.yaml: only `required` is known, and only `false` changes behaviour. */
+function parseCiConfig(raw: unknown, where: string): ProjectCiConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${where} must be a mapping`);
+  const o = raw as Record<string, unknown>;
+  const out: ProjectCiConfig = {};
+  if (o.required !== undefined) {
+    if (typeof o.required !== 'boolean') throw new Error(`${where}.required must be true or false`);
+    out.required = o.required;
   }
   return out;
 }
@@ -186,6 +206,9 @@ export function loadRegistry(home: string): ProjectRegistry | null {
     if (e.preview !== undefined && e.preview !== null) {
       entry.preview = parsePreviewConfig(e.preview, `${where}.preview`, readGlobalPreview());
     }
+    if (e.ci !== undefined && e.ci !== null) {
+      entry.ci = parseCiConfig(e.ci, `${where}.ci`);
+    }
     return entry;
   });
   return { version: 1, sessions, capacity: parseCapacity(o.capacity, `${file}: capacity`) };
@@ -193,7 +216,7 @@ export function loadRegistry(home: string): ProjectRegistry | null {
 
 /**
  * Writes the registry back without losing anything the reader does not own: `capacity:` and every
- * session's `runner:`/`verify:` blocks (plus any other key a person added) survive
+ * session's `runner:`/`verify:`/`ci:` blocks (plus any other key a person added) survive
  * `project add`/`remove`. Only the keys `name`, `cwd` and `role` are rewritten, and the retired
  * `review:` block is removed.
  */
@@ -228,13 +251,16 @@ export function saveRegistry(home: string, reg: ProjectRegistry): string {
       if (entry.preview && !node.has('preview')) {
         node.set('preview', doc.createNode(entry.preview));
       }
+      if (entry.ci && !node.has('ci')) {
+        node.set('ci', doc.createNode(entry.ci));
+      }
       sessions.add(node);
     } else {
-      if (entry.preview) {
-        sessions.add(doc.createNode({ name: entry.name, cwd: entry.cwd, role: entry.role, preview: entry.preview }));
-      } else {
-        sessions.add(doc.createNode({ name: entry.name, cwd: entry.cwd, role: entry.role }, { flow: true }));
-      }
+      const fresh: Record<string, unknown> = { name: entry.name, cwd: entry.cwd, role: entry.role };
+      if (entry.preview) fresh.preview = entry.preview;
+      if (entry.ci) fresh.ci = entry.ci;
+      if (Object.keys(fresh).length > 3) sessions.add(doc.createNode(fresh));
+      else sessions.add(doc.createNode(fresh, { flow: true }));
     }
   }
   doc.set('sessions', sessions);

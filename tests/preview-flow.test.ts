@@ -62,12 +62,12 @@ function makePreviewConfig(overrides: Record<string, unknown> = {}): PreviewProj
     {
       previewBaseDomain: '10.0.0.5.sslip.io',
       proxyPort: 9543,
-      backendNetwork: 'tms_application_default',
-      backendHost: 'tms-be:50051',
+      backendNetwork: 'demo_application_default',
+      backendHost: 'demo-be:50051',
       base: 'dev',
       healthPath: '/healthz',
       apiOnly: true,
-      testBackend: 'tms-be',
+      testBackend: 'demo-be',
       previewTimeoutMin: 40,
       previewBuildQueueTimeoutMin: 180,
       previewKeepHours: 4,
@@ -81,7 +81,7 @@ function makePreviewConfig(overrides: Record<string, unknown> = {}): PreviewProj
 function makeItem(id: number, overrides: Partial<TodoItemWithPreview> = {}): TodoItemWithPreview {
   return {
     id,
-    projects: ['tms-web'],
+    projects: ['demo-web'],
     agent: 'pi',
     model: 'litellm/default',
     effort: null,
@@ -245,7 +245,7 @@ describe('preview-flow end-to-end orchestration', () => {
   });
 
   it('AC-10 & AC-12: waits on --after backend with 0 builds; blocks on DNS probe fail; handles <60s crash vs OOMKilled', async () => {
-    const cfg = makePreviewConfig({ backendHost: 'tms-be:50051', maxTestRounds: 3 });
+    const cfg = makePreviewConfig({ backendHost: 'demo-be:50051', maxTestRounds: 3 });
     let dockerCalls = 0;
     const countingDocker: DockerPreviewRunner = {
       exec() {
@@ -303,7 +303,7 @@ describe('preview-flow end-to-end orchestration', () => {
           return { ok: true, code: 0, stdout: JSON.stringify([{ State: { Running: false, Status: 'exited', ExitCode: 137, OOMKilled: true }, Config: { Labels: {} }, NetworkSettings: { Networks: {} } }]), stderr: '' };
         }
         if (cmd === 'docker' && args[0] === 'exec' && args.includes('getent')) {
-          return { ok: false, code: 2, stdout: '', stderr: 'could not resolve host tms-be' };
+          return { ok: false, code: 2, stdout: '', stderr: 'could not resolve host demo-be' };
         }
         if (cmd === 'docker' && args[0] === 'logs') {
           return { ok: true, code: 0, stdout: 'API_SECRET=leaked\nError: crash at boot\n', stderr: '' };
@@ -364,7 +364,7 @@ describe('preview-flow end-to-end orchestration', () => {
         phase: 'building',
         round: 1,
         workerPid: 55555,
-        buildContainerName: 'intec-preview-tms-web-t116-r1',
+        buildContainerName: 'intec-preview-demo-web-t116-r1',
       },
     });
     writePreviewWorkerPid(home, 116, 55555);
@@ -402,7 +402,7 @@ describe('preview-flow end-to-end orchestration', () => {
     expect(signals[0]).toEqual({ pid: 55555, signal: 'SIGTERM' });
     expect(signals.some((s) => s.signal === 'SIGKILL')).toBe(true);
     expect(killRes.elapsedMs).toBeLessThanOrEqual(30_000);
-    expect(killRes.removedContainers).toContain('intec-preview-tms-web-t116-r1');
+    expect(killRes.removedContainers).toContain('intec-preview-demo-web-t116-r1');
     expect(fs.existsSync(previewBuildPidPath(home, 116))).toBe(false);
     expect(dockerRmCalls.some((c) => c[0] === 'rm' && c[1] === '-f')).toBe(true);
 
@@ -618,7 +618,7 @@ describe('preview-flow end-to-end orchestration', () => {
       preview: okRes.item!.preview!,
       config: cfg,
       round: 1,
-      previewHost: 'tms-web.t31.10.0.0.5.sslip.io',
+      previewHost: 'demo-web.t31.10.0.0.5.sslip.io',
       testerModel: 'pi',
       username: 'qa',
       env: {},

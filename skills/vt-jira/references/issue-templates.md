@@ -43,7 +43,7 @@ Là <vai trò/người dùng>, tôi muốn <nhu cầu>, để <giá trị nhận
 
 Không tự bịa persona/lợi ích cho đủ câu. Viết yêu cầu nghiệp vụ trong phần Yêu cầu và AC kiểm chứng kết quả. Dùng checklist cho tình huống đơn giản; dùng Given/When/Then khi có tiền điều kiện hoặc chuyển trạng thái cần làm rõ.
 
-Ví dụ minh họa, không phải contract FMS đã xác nhận:
+Ví dụ minh họa, không phải contract dự án đã xác nhận:
 
 ```gherkin
 Feature: Lọc danh sách đơn hàng theo trạng thái

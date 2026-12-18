@@ -65,7 +65,7 @@ beforeEach(() => {
   fs.mkdirSync(path.dirname(registryPath(home)), { recursive: true });
   fs.writeFileSync(registryPath(home), YAML.stringify({
     version: 1,
-    sessions: [{ name: 'tms-web', cwd: path.join(home, 'tms-web'), role: 'dev' }],
+    sessions: [{ name: 'demo-web', cwd: path.join(home, 'demo-web'), role: 'dev' }],
   }));
 });
 
@@ -78,7 +78,7 @@ afterEach(async () => {
 function sampleItem(overrides: Partial<TodoItemWithPreview> = {}): TodoItemWithPreview {
   return {
     id: 7,
-    projects: ['tms-web'],
+    projects: ['demo-web'],
     agent: 'pi',
     model: 'litellm/m',
     effort: 'high',
@@ -97,7 +97,7 @@ function sampleItem(overrides: Partial<TodoItemWithPreview> = {}): TodoItemWithP
       phase: 'ready',
       round: 1,
       maxRounds: 3,
-      previewUrl: 'https://intec:supersecret@pr-7.preview.local/tms',
+      previewUrl: 'https://intec:supersecret@pr-7.preview.local/demo',
       imageDigest: 'sha256:abc123',
       contextDigest: 'ctx:def456',
       counters: { test: 0, lint: 0, ci: 0 },
@@ -119,7 +119,7 @@ describe('EvidenceBundle build, security, caps & persistence', () => {
         '',
         '| id | result | steps | evidence | expected | actual |',
         '| --- | --- | --- | --- | --- | --- |',
-        '| AC-1 | PASS | GET /tms | HTTP 200 | 200 | 200 |',
+        '| AC-1 | PASS | GET /demo | HTTP 200 | 200 | 200 |',
       ].join('\n'),
     );
 
@@ -128,7 +128,7 @@ describe('EvidenceBundle build, security, caps & persistence', () => {
     const bundle = buildEvidenceBundle({ home, item, gitDiffFiles: files, now: Date.UTC(2026, 11, 2, 0, 0, 0) });
 
     expect(bundle.schemaVersion).toBe('1');
-    expect(bundle.previewUrl).toBe('https://pr-7.preview.local/tms');
+    expect(bundle.previewUrl).toBe('https://pr-7.preview.local/demo');
     expect(bundle.previewUrl).not.toContain('supersecret');
     expect(bundle.changedFiles).toHaveLength(EVIDENCE_BUNDLE_CHANGED_FILES_LIMIT);
     expect(bundle.totalChangedFiles).toBe(150);
@@ -173,7 +173,7 @@ describe('EvidenceBundle build, security, caps & persistence', () => {
     expect(jsonRes.status).toBe(200);
     const jsonBody = await jsonRes.json() as { evidenceBundle: { todoId: number; previewUrl: string } | null };
     expect(jsonBody.evidenceBundle?.todoId).toBe(11);
-    expect(jsonBody.evidenceBundle?.previewUrl).toBe('https://pr-7.preview.local/tms');
+    expect(jsonBody.evidenceBundle?.previewUrl).toBe('https://pr-7.preview.local/demo');
 
     const mdRes = await fetch(`http://127.0.0.1:${server.port}/api/todos/11.md`, { headers: { cookie } });
     expect(mdRes.status).toBe(200);
@@ -198,7 +198,7 @@ describe('EvidenceBundle build, security, caps & persistence', () => {
       item: bareItem,
       thread: 'thr-1',
       key: 'done#0',
-      line: '#20 (tms-web) xong · nhánh - · không mở worktree',
+      line: '#20 (demo-web) xong · nhánh - · không mở worktree',
     };
     const withoutBundle = buildNotificationText([bareEvent], 'custom footer', home);
     expect(withoutBundle).toBe(`[intec todo] ${bareEvent.line}\ncustom footer`);
@@ -224,7 +224,7 @@ describe('EvidenceBundle build, security, caps & persistence', () => {
         item: queue.items[0],
         thread: 'thr-1',
         key: 'done#0',
-        line: '#21 (tms-web) xong',
+        line: '#21 (demo-web) xong',
       }],
       {
         notify: (_thread, text) => {
@@ -240,7 +240,7 @@ describe('EvidenceBundle build, security, caps & persistence', () => {
     expect(sentTexts).toHaveLength(1);
     const msg = sentTexts[0];
     expect(msg).toContain('evidence: changed 2 file(s)');
-    expect(msg).toContain('preview: https://pr-7.preview.local/tms');
+    expect(msg).toContain('preview: https://pr-7.preview.local/demo');
     expect(msg).not.toContain('supersecret');
     expect(msg.indexOf('evidence: changed 2 file(s)')).toBeLessThan(msg.indexOf('footer prompt here'));
   });

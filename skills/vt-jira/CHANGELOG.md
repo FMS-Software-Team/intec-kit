@@ -18,4 +18,4 @@
 
 ## 1.0.0 — 2026-10-03
 
-- Đổi tên skill `fms:jira-task-analysis` thành `vt-jira`; giữ workflow đọc/phân tích và report tại `plans/tasks/`.
+- Đổi tên skill `jira-task-analysis` thành `vt-jira`; giữ workflow đọc/phân tích và report tại `plans/tasks/`.

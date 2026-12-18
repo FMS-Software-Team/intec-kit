@@ -1,6 +1,6 @@
 {
   "name": "intec-kit",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "resources": [
     {
       "type": "skill",
@@ -189,6 +189,16 @@
     {
       "type": "skill",
       "path": "skills/ik-preview-onboarding",
+      "targets": [
+        "pi",
+        "omp",
+        "codex",
+        "claude"
+      ]
+    },
+    {
+      "type": "skill",
+      "path": "skills/intec-vibe",
       "targets": [
         "pi",
         "omp",

@@ -3,11 +3,11 @@ import { csvFlag } from '../args.js';
 import { renderTable } from '../table.js';
 import { loadRegistry, type ProjectRegistry } from '../projects.js';
 import {
-  addTodo, approveTodo, cancelTodo, closeTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile, requireTodo,
+  addTodo, approveTodo, attachTodoPr, cancelTodo, closeTodo, dispatchNow, loadTodos, probeNotifyThread, readBriefFile, requireTodo,
   replyTodo, resolveRunner, resolveTimer, retryTodo, runQueue, sendTodo,
   todosNeedingInput, todosPath, todoShowLines, unblockTodo, updateQueueSettings,
   verifyConfigOf, verifyTodo, waitForTodos, TIMER_INTERVAL_MAX,
-  TIMER_INTERVAL_MIN, WAIT_SUCCESS_STATES, type DispatchNowResult, type TimerPatch, type TodoItem, type TodoQueue,
+  TIMER_INTERVAL_MIN, WAIT_SUCCESS_STATES, CI_MAX_FIX_ROUNDS, type DispatchNowResult, type TimerPatch, type TodoItem, type TodoQueue,
   type WaitOutcome,
 } from '../todos.js';
 import { capacityOf, diskGate, execDocker, pickVerifySlot, verifyOutDir } from '../verify.js';
@@ -52,7 +52,11 @@ commands:
                         openmausbot send --dry-run and prints the CLI and send id
   retry <id>            requeue a failed todo
   cancel <id>           cancel a ready/failed/blocked/done todo
-  approve <id>          mark a done todo approved and merged, unlocking its dependents
+  pr <id> --url <url>    attach the GitHub PR / GitLab MR whose CI gates done and approve;
+                        re-running with a new URL replaces it and resets the CI state
+  ci <id> [--json]      last CI conclusion: pending|green|red|none, sha, failed jobs
+  approve <id>          mark a done todo approved and merged, unlocking its dependents;
+                        refuses unless CI is green (--force --reason "<text>" overrides)
   close <id>            remove the todo's worktrees through Orca, then mark it closed
                         [--force] [--keep-branch] [--dry-run] [--json]
                         only done/approved/cancelled; a failed worktree stays for a retry
@@ -478,11 +482,62 @@ function todoStateChange(home: string, sub: string, arg: string | undefined): vo
   if (sub === 'retry') console.log('  the next run dispatches it when a slot frees');
 }
 
-function todoApprove(home: string, arg: string | undefined): void {
-  const id = parseTodoId(arg, 'usage: intec todo approve <id>');
-  const { item, unlocked } = approveTodo(home, id);
+function todoApprove(home: string, arg: string | undefined, flags: Record<string, string | boolean>): void {
+  const usage = 'usage: intec todo approve <id> [--force --reason "<text>"]';
+  const id = parseTodoId(arg, usage);
+  const { item, unlocked } = approveTodo(home, id, {
+    force: flags.force === true,
+    reason: optionalFlag(flags, 'reason') ?? undefined,
+  });
   console.log(`approved #${item.id} (${item.name}) — approved and merged`);
+  if (item.ciForceReason) console.log(`  bỏ qua CI (${item.ci?.state ?? 'chưa đọc'}): ${item.ciForceReason}`);
   for (const next of unlocked) console.log(`  unlocked #${next.id} (${next.name}) — ready to dispatch`);
+}
+
+/** `intec todo pr`: attach the PR/MR whose CI gates this todo. */
+function todoPr(home: string, flags: Record<string, string | boolean>, args: string[]): void {
+  const usage = 'usage: intec todo pr <id> --url <PR-or-MR-url>';
+  const id = parseTodoId(args[0], usage);
+  const url = optionalFlag(flags, 'url');
+  if (!url) throw new Error(usage);
+  const item = attachTodoPr(home, id, url);
+  const pr = item.pr;
+  if (!pr) return;
+  const label = pr.provider === 'gitlab' ? `MR !${pr.number}` : `PR #${pr.number}`;
+  console.log(`#${id} gắn ${label} — ${pr.url}`);
+  console.log(`  đọc bằng ${pr.provider === 'gitlab' ? 'glab' : 'gh'} trên ${pr.host} (project ${pr.repo})`);
+  console.log('  CI: pending — mỗi lượt intec todo run đọc lại; approve/wait chờ CI xanh');
+}
+
+/** `intec todo ci`: the stored conclusion, never a provider call. */
+function todoCi(home: string, flags: Record<string, string | boolean>, arg: string | undefined): void {
+  const id = parseTodoId(arg, 'usage: intec todo ci <id> [--json]');
+  const item = requireTodo(loadTodos(home), id);
+  const ci = item.ci;
+  const doc = {
+    state: ci?.state ?? 'none',
+    sha: ci?.sha ?? null,
+    failed: ci?.failed ?? [],
+    provider: item.pr?.provider ?? null,
+    reason: ci?.reason ?? null,
+    checkedAt: ci?.checkedAt ?? null,
+  };
+  if (flags.json === true) {
+    console.log(JSON.stringify(doc, null, 2));
+    return;
+  }
+  if (!item.pr) {
+    console.log(`#${id}: chưa gắn PR/MR — intec todo pr ${id} --url <PR-or-MR-url>`);
+    return;
+  }
+  const label = item.pr.provider === 'gitlab' ? `MR !${item.pr.number}` : `PR #${item.pr.number}`;
+  const rounds = item.ciFixRounds ? ` · vòng sửa ${item.ciFixRounds}/${CI_MAX_FIX_ROUNDS}` : '';
+  const sha = doc.sha ? ` · sha ${doc.sha.slice(0, 7)}` : '';
+  console.log(`#${id} ${label} ${item.pr.url}`);
+  console.log(`  CI ${doc.state}${sha}${rounds}`);
+  if (doc.reason) console.log(`  lý do: ${doc.reason}`);
+  if (doc.failed.length) console.log(`  job lỗi: ${doc.failed.join(', ')}`);
+  if (doc.checkedAt) console.log(`  đọc lúc ${doc.checkedAt}`);
 }
 
 /** `intec todo close`: the whole close, or the planned argv when `--dry-run` is passed. */
@@ -642,7 +697,13 @@ export function todo(home: string, flags: Record<string, string | boolean>, posi
       todoStateChange(home, sub, arg);
       return;
     case 'approve':
-      todoApprove(home, arg);
+      todoApprove(home, arg, flags);
+      return;
+    case 'pr':
+      todoPr(home, flags, positional.slice(1));
+      return;
+    case 'ci':
+      todoCi(home, flags, arg);
       return;
     case 'close':
       todoClose(home, arg, flags);

@@ -37,10 +37,10 @@ function buildVerdictText(
 ): string {
   const fields: Record<string, string> = {
     todo: '116',
-    project: 'tms-web',
+    project: 'demo-web',
     branch: 'feat/116',
     tested_sha: SHA,
-    preview_host: 'tms-web.t116.10.0.0.5.sslip.io',
+    preview_host: 'demo-web.t116.10.0.0.5.sslip.io',
     image_digest: IMG_DIGEST,
     context_digest: CTX_DIGEST,
     round: '1',

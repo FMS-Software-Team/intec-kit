@@ -47,6 +47,40 @@ export interface TodoClosedWorktree {
   branchDeleteOutcome: string | null;
 }
 
+/** The provider conclusion for one head sha; `none` means CI could not be read or does not exist. */
+export type CiState = 'pending' | 'green' | 'red' | 'none';
+
+/** The pull request / merge request a todo's CI is read from. */
+export interface TodoPr {
+  url: string;
+  number: number;
+  provider: 'github' | 'gitlab';
+  /** Hostname the provider CLI queries: `github.com` or a GitLab host such as `gitlab.example.com`. */
+  host: string;
+  /** `owner/repo` on GitHub; the project path (subgroups included) on GitLab. */
+  repo: string;
+}
+
+/** What the last CI read concluded, kept on the todo so the gate, `show` and the web can name it. */
+export interface TodoCi {
+  state: CiState;
+  /** Head commit the conclusion belongs to; null until the provider reported one. */
+  sha: string | null;
+  /** Names of the failed checks, deduped and stable-ordered; never their output. */
+  failed: string[];
+  checkedAt: string | null;
+  /** ISO time until which 0 checks still mean "the provider has not created them yet". */
+  graceUntil?: string;
+  /** Why the state is not a plain pass/fail: a cancelled pipeline, no checks, a closed PR. */
+  reason?: string;
+  /** The red run is infrastructure (cancelled/timed out), so no fix task is sent for it. */
+  infra?: boolean;
+  /** Consecutive provider read failures; one successful read resets it. */
+  failures?: number;
+  /** The PR was merged: polling stops and the gate no longer blocks. */
+  merged?: true;
+}
+
 /** One request handed to a finished worker, kept so the queue explains why it runs again. */
 export interface TodoFollowUp {
   at: string;
@@ -135,6 +169,21 @@ export interface TodoItem {
   priority?: number;
   /** Docker preview & AI verification substate; absent on non-preview projects. */
   preview?: PreviewData;
+  /** PR/MR whose CI gates this todo's done report and approval; absent means no CI gate. */
+  pr?: TodoPr;
+  /** Last CI conclusion read from the provider; absent until a PR is attached. */
+  ci?: TodoCi;
+  /** Fix rounds already handed to the worker for a red CI, capped by {@link CI_MAX_FIX_ROUNDS}. */
+  ciFixRounds?: number;
+  /** Head sha the last fix task was sent for, so a finish without a new commit is caught. */
+  lastFixSha?: string;
+  /** Times intec asked the worker to open a PR for a finished todo that had none. */
+  prRequests?: number;
+  /** A PR request is being handed over: the follow-up count that proves it was delivered. */
+  prRequestSending?: number;
+  /** Set when a person approved despite CI, so the override stays readable on the todo. */
+  ciForceApprovedBy?: string;
+  ciForceReason?: string;
   /**
    * Skill the person pinned for this todo (`<name> [--arg …]`); absent or null resolves from the
    * project's `runner.skill`, then `defaults.skill`, then {@link DEFAULT_SKILL}.
@@ -167,6 +216,21 @@ export interface LegacyReviewer {
    */
   since?: string;
 }
+
+/** Red CI rounds intec may hand back to the worker before it blocks the todo. */
+export const CI_MAX_FIX_ROUNDS = 4;
+/** Times intec may ask the same todo's worker to open a PR before it blocks the todo. */
+export const CI_MAX_PR_REQUESTS = 2;
+/** Where intec asks a worker to open its PR when the project names no preview base. */
+export const CI_DEFAULT_PR_BASE = 'dev';
+/** How long after a PR is attached (or a new commit appears) 0 checks still mean "pending". */
+export const CI_GRACE_MS = 90_000;
+/** Failed job names kept on the todo and reported to the chat. */
+export const CI_MAX_FAILED = 20;
+/** Consecutive provider read failures after which CI reads as `none` instead of `pending`. */
+export const CI_MAX_READ_FAILURES = 3;
+/** One `gh`/`glab` call may take this long; the pass never waits on a provider for longer. */
+export const CI_TIMEOUT_MS = 15_000;
 
 /** How many failed sends one event may cost before the queue stops retrying it. */
 export interface NotifyConfig {
@@ -236,7 +300,7 @@ export const BUILTIN_SKILL_MISS_REFRESH_MS = 10 * 60 * 1000;
 /** Every follow-up turn is "more work on the same branch", whatever skill started the todo. */
 export const CONTINUE_SKILL = 'ak-cook';
 /** Skills that open their own pull request, so the master bot must not open a second one. */
-export const PR_OPENING_SKILLS: readonly string[] = ['ak-vibe'];
+export const PR_OPENING_SKILLS: readonly string[] = ['ak-vibe', 'intec-vibe'];
 /** Longest `<name> [--arg …]` a skill setting may hold. */
 export const SKILL_SPEC_MAX_CHARS = 120;
 /** Failed sends allowed per event before the item stops retrying; 1..10. */
@@ -296,7 +360,14 @@ export interface RunOptions {
   skillRun?: SkillRun;
   /** pi executable the skill catalogue is read with; resolved from PATH when absent. */
   piCommand?: string;
+  /** Test seam: the `gh`/`glab` call that reads a PR's CI, instead of the real binaries. */
+  ciRunner?: CiRunner;
+  /** Test seam: the `todo send` that hands a red CI back to the worker; `false` = not delivered. */
+  ciSend?: (item: TodoItem, text: string) => boolean | undefined;
 }
+
+/** One provider call: `{status, stdout, stderr}` exactly like the CLI that produced it. */
+export type CiRunner = (cmd: string, args: string[]) => { status: number; stdout: string; stderr?: string };
 
 export type AdmissionReason = 'over-slot' | 'over-cpu' | 'over-disk' | 'over-memory';
 
