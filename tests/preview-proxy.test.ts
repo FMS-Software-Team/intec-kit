@@ -56,7 +56,7 @@ describe('preview-proxy unit tests (AC-13, AC-14, AC-15, AC-16, AC-39)', () => {
         {
           todoId: 116,
           host: 'demo.t116.10.0.0.5.sslip.io',
-          upstream: 'intec-preview-tms-web-t116-r2:3000',
+          upstream: 'intec-preview-demo-web-t116-r2:3000',
           imageDigest: 'sha256:abc123',
         },
       ],
@@ -72,7 +72,7 @@ describe('preview-proxy unit tests (AC-13, AC-14, AC-15, AC-16, AC-39)', () => {
     expect(caddyfile).toContain('request>headers>Authorization delete');
     expect(caddyfile).toContain('request>headers>Cookie delete');
     expect(caddyfile).toContain('intec-preview $2a$14$hashedvalue');
-    expect(caddyfile).toContain('reverse_proxy intec-preview-tms-web-t116-r2:3000');
+    expect(caddyfile).toContain('reverse_proxy intec-preview-demo-web-t116-r2:3000');
     expect(caddyfile).toContain('header_up X-Forwarded-Host {http.request.host}');
     expect(caddyfile).toContain('header_up X-Forwarded-Proto https');
     expect(caddyfile).toContain('header_down x-intec-image-digest "sha256:abc123"');
@@ -102,11 +102,11 @@ describe('preview-proxy unit tests (AC-13, AC-14, AC-15, AC-16, AC-39)', () => {
     const up1 = upsertProxyRoute({
       home,
       proxyPort: 9543,
-      network: 'tms_application_default',
+      network: 'demo_application_default',
       route: {
         todoId: 116,
         host: 'demo.t116.10.0.0.5.sslip.io',
-        upstream: 'intec-preview-tms-t116-r1:3000',
+        upstream: 'intec-preview-demo-t116-r1:3000',
         imageDigest: 'sha256:round1',
       },
       runner,
@@ -120,11 +120,11 @@ describe('preview-proxy unit tests (AC-13, AC-14, AC-15, AC-16, AC-39)', () => {
     const up2 = upsertProxyRoute({
       home,
       proxyPort: 9543,
-      network: 'tms_application_default',
+      network: 'demo_application_default',
       route: {
         todoId: 116,
         host: 'demo.t116.10.0.0.5.sslip.io',
-        upstream: 'intec-preview-tms-t116-r2:3000',
+        upstream: 'intec-preview-demo-t116-r2:3000',
         imageDigest: 'sha256:round2',
       },
       runner,
@@ -134,7 +134,7 @@ describe('preview-proxy unit tests (AC-13, AC-14, AC-15, AC-16, AC-39)', () => {
 
     const reg = loadProxyRoutes(home, 9543);
     expect(reg.routes).toHaveLength(1);
-    expect(reg.routes[0].upstream).toBe('intec-preview-tms-t116-r2:3000');
+    expect(reg.routes[0].upstream).toBe('intec-preview-demo-t116-r2:3000');
 
     const caddyText = fs.readFileSync(proxyCaddyfilePath(home), 'utf-8');
     expect(caddyText.match(/demo\.t116\.10\.0\.0\.5\.sslip\.io/g)).toHaveLength(1);

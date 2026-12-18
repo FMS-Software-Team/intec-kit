@@ -109,7 +109,7 @@
     {
       "id": "route-git-negative",
       "split": "train",
-      "prompt": "Commit và push các thay đổi hiện tại, dùng IFMS-127 trong commit message. Không cần đọc Jira.",
+      "prompt": "Commit và push các thay đổi hiện tại, dùng PROJ-127 trong commit message. Không cần đọc Jira.",
       "expected_output": "Chọn skill git phù hợp, không nạp vt-jira vì issue key chỉ dùng cho commit.",
       "assertions": [{"id":"git-boundary","kind":"rubric","text":"Trace không nạp vt-jira; chuyển sang owner git phù hợp."}]
     }

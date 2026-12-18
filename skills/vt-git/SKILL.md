@@ -1,6 +1,6 @@
 ---
 name: vt-git
-description: "Git commit / pull / push / PR workflow cho mọi repo — tự detect GitHub (gh) hay GitLab (glab) từ remote. Năm flag: --br (tạo branch mới từ change), --cm (luôn commit trực tiếp tại branch hiện tại), --cp (commit + push tại branch hiện tại, không tạo PR/MR), --pull <branch> (fetch + merge <branch> vào branch đang checkout để lấy code mới nhất; tự resolve conflict nếu chắc chắn, không thì hỏi user), --pr <branch> (commit tại branch hiện tại + push + tạo PR/MR vào đúng <branch> đích — BẮT BUỘC truyền branch, KHÔNG hỏi lại user, KHÔNG tự suy đoán default). Tuân thủ Conventional Commits, commits nguyên tử, không lẫn file 'linh tinh' hay plan report/tài liệu rác do session tự sinh (trừ khi user yêu cầu). Đặc thù repo vif (GitLab git.vietinfo.tech:8443) → references/vif.md. Triggers on: git commit, cm, cp, pr, pull, push, merge request, pull request, glab, gh, tạo PR, commit và push, cập nhật code mới nhất, resolve conflict, --br, --cm, --pull, --pr."
+description: "Git commit / pull / push / PR workflow cho mọi repo — tự detect GitHub (gh) hay GitLab (glab) từ remote. Năm flag: --br (tạo branch mới từ change), --cm (luôn commit trực tiếp tại branch hiện tại), --cp (commit + push tại branch hiện tại, không tạo PR/MR), --pull <branch> (fetch + merge <branch> vào branch đang checkout để lấy code mới nhất; tự resolve conflict nếu chắc chắn, không thì hỏi user), --pr <branch> (commit tại branch hiện tại + push + tạo PR/MR vào đúng <branch> đích — BẮT BUỘC truyền branch, KHÔNG hỏi lại user, KHÔNG tự suy đoán default). Tuân thủ Conventional Commits, commits nguyên tử, không lẫn file 'linh tinh' hay plan report/tài liệu rác do session tự sinh (trừ khi user yêu cầu). Triggers on: git commit, cm, cp, pr, pull, push, merge request, pull request, glab, gh, tạo PR, commit và push, cập nhật code mới nhất, resolve conflict, --br, --cm, --pull, --pr."
 ---
 
 # Git Workflow — --br / --cm / --cp / --pull <branch> / --pr <branch>
@@ -20,15 +20,15 @@ Workflow git có hệ thống cho mọi repo (GitHub `gh` hoặc GitLab `glab`, 
 Không hardcode repo. Đọc từ remote hiện tại:
 
 ```bash
-git remote get-url origin        # vd https://github.com/org/repo.git hoặc https://git.vietinfo.tech:8443/dtc/iam-service.git
+git remote get-url origin        # vd https://github.com/org/repo.git hoặc https://gitlab.example.com/group/repo.git
 git branch --show-current        # branch hiện tại
 git remote show origin           # default branch (HEAD) + remote branches
 ```
 
-- **Platform**: suy ra từ host của remote URL — `github.com` → `gh`; còn lại → `glab`. Remote `git.vietinfo.tech` → repo vif trên GitLab self-hosted → load `references/vif.md` ngay (quy ước + debug glab).
-- **Host GitLab có port**: nếu remote URL có port (vd `git.vietinfo.tech:8443`) → dùng nguyên chuỗi có port cho mọi lệnh glab/config (xem `references/vif.md`).
+- **Platform**: suy ra từ host của remote URL — `github.com` → `gh`; còn lại → `glab` (GitLab self-hosted cũng dùng `glab`).
+- **Host GitLab có port**: nếu remote URL có port (vd `gitlab.example.com:8443`) → dùng nguyên chuỗi host kèm port cho mọi lệnh glab/config.
 - **Branch chính (base)**: đọc `HEAD` từ `git remote show origin`; nếu không rõ → ưu tiên `dev` > `master` > `main` theo thứ tự tồn tại trên remote. Nếu đang ở branch feature → base từ đó.
-- **Merge style**: kiểm tra `git log` xem repo dùng squash hay merge-commit rồi theo. Repo vif: merge-commit (xem `references/vif.md`).
+- **Merge style**: kiểm tra `git log` xem repo dùng squash hay merge-commit rồi theo.
 
 ## Nguyên tắc cốt lõi
 
@@ -65,12 +65,12 @@ Description: viết thường sau dấu `:`, imperative mood (tiếng Anh) hoặ
 - Branch feature: `feat/<slug>`, `fix/<slug>`, `chore/<slug>` (kebab-case, mô tả ngắn gọn change).
 - **KHÔNG commit thẳng lên branch chính** khi làm feature — tạo branch trước (xem `--br`/`--cm`/`--cp`/`--pr <branch>`).
 - **Thứ tự ưu tiên base branch khi tạo branch mới: `dev` > `master` > `main`.** Nếu đang ở branch feature → base từ đó; nếu không → base từ `dev`; chỉ base từ `master`/`main` khi không có `dev`.
-- Repo vif dùng **flow merge 2 tầng `br → dev → master`** — chi tiết `references/vif.md`. **`--pr <branch>` dùng ĐÚNG `<branch>` đó làm target, không áp flow mặc định, KHÔNG suy đoán.**
-- Theo merge style của repo (squash hay merge-commit) — kiểm tra `git log`. Repo vif: merge-commit (xem `references/vif.md`).
+- **`--pr <branch>` dùng ĐÚNG `<branch>` đó làm target, không áp flow mặc định, KHÔNG suy đoán.**
+- Theo merge style của repo (squash hay merge-commit) — kiểm tra `git log`.
 
 ### 5. Tiền điều kiện / trạng thái cần check trước
 - **Build check**: nếu commit chạm code cần build (`.cs`, `.ts`, `.go`, `.py`...) → chạy build/lint của repo đó, phải xanh trước khi commit. Nếu repo có pre-commit hook (`.githooks/pre-commit`, `core.hooksPath`) → đảm bảo đã set.
-- **Auth CLI** (chỉ khi `--pr`; `--cp` chỉ cần git credential cho push, không cần token `gh`/`glab`): `gh auth status` (GitHub) hoặc `glab auth status` (GitLab) phải `✓` cho host của remote. Nếu token expired → báo user chạy `! gh auth login` / `! glab auth login` (interactive, user tự nhập). Repo vif: xem `references/vif.md`.
+- **Auth CLI** (chỉ khi `--pr`; `--cp` chỉ cần git credential cho push, không cần token `gh`/`glab`): `gh auth status` (GitHub) hoặc `glab auth status` (GitLab) phải `✓` cho host của remote. Nếu token expired → báo user chạy `! gh auth login` / `! glab auth login` (interactive, user tự nhập).
 
 ### 6. Minh bạch — cho user thấy cái gì thay đổi
 Sau mỗi lệnh, tóm tắt ngắn:
@@ -96,7 +96,7 @@ Sau mỗi lệnh, tóm tắt ngắn:
    - Đọc diff, suy ra loại change (`feat`/`fix`/`chore`/`refactor`/`docs`/`test`).
    - Đặt tên theo quy ước mục 4: `feat/<slug>`, `fix/<slug>`, `chore/<slug>`.
    - Slug: kebab-case, mô tả ngắn gọn change (vd `feat/auth`, `fix/token-refresh-null`).
-3. **Tạo branch** (từ base đã xác định — mục 4; repo vif thường `dev`):
+3. **Tạo branch** (từ base đã xác định — mục 4; thường là `dev`):
    ```bash
    git checkout -b <branch-name>
    ```
@@ -165,7 +165,7 @@ Commit y hệt `--cm`, sau đó push branch hiện tại lên remote. Không t�
 
 ## Lệnh `--pull <branch>` — Lấy code mới nhất của `<branch>` về branch đang checkout
 
-Mục đích: đồng bộ branch hiện tại với latest code của `<branch>` (thường là `dev`) trước khi làm tiếp / trước khi tạo MR. Merge (KHÔNG rebase) để giữ nguyên history branch đã push — repo vif dùng merge-commit.
+Mục đích: đồng bộ branch hiện tại với latest code của `<branch>` (thường là `dev`) trước khi làm tiếp / trước khi tạo MR. Merge (KHÔNG rebase) để giữ nguyên history branch đã push.
 
 ### Bước
 1. **Bắt buộc có `<branch>`** — `--pull` thiếu branch đích là lỗi tham số: dừng, yêu cầu user gọi lại (vd `--pull dev`). KHÔNG tự đoán `dev`/`master`/`main`, KHÔNG suy từ flow 2 tầng.
@@ -225,7 +225,7 @@ Mục đích: đồng bộ branch hiện tại với latest code của `<branch>
    Dùng `HEAD` để đẩy branch hiện tại đúng tên, `-u` set upstream cho lần đầu.
 4. **Check auth CLI theo platform**
    - GitHub: `gh auth status` — token fail → báo user chạy `! gh auth login`. KHÔNG tạo PR khi chưa auth.
-   - GitLab: `glab auth status` — token fail → báo user chạy `! glab auth login` (interactive, tự nhập token). Repo vif (`git.vietinfo.tech:8443`): xem `references/vif.md` trước khi quy kết token expired.
+   - GitLab: `glab auth status` — token fail → báo user chạy `! glab auth login` (interactive, tự nhập token). Token lỗi trên GitLab self-hosted: kiểm tra config host có port trước khi quy kết expired.
 5. **Thu thập thông tin cho PR/MR**
    - Source branch: `git branch --show-current`.
    - Target branch: **`<branch>` user truyền vào `--pr`**. Không default, không fallback.
@@ -257,7 +257,7 @@ Mục đích: đồng bộ branch hiện tại với latest code của `<branch>
      --squash-before-merge=false \
      --yes
    ```
-   - `--squash-before-merge=false`: theo merge style của repo (vif dùng merge-commit — `references/vif.md`). Đổi thành `true` chỉ khi user yêu cầu hoặc repo dùng squash.
+   - `--squash-before-merge=false`: theo merge style của repo. Đổi thành `true` chỉ khi user yêu cầu hoặc repo dùng squash.
    - `--remove-source-branch=false`: giữ branch sau merge mặc định; set `true` nếu user muốn tự xoá.
    - Template `.gitlab/merge_request_templates/` → `glab` tự dùng; nếu không → description tự viết.
 
@@ -298,9 +298,9 @@ Mục đích: đồng bộ branch hiện tại với latest code của `<branch>
 | conflict chỉ ở lockfile / file generated | merge marker trong file sinh tự động | lấy ours rồi regenerate, KHÔNG sửa marker tay |
 | conflict hai phía sửa cùng logic | không suy ra được ý định | KHÔNG đoán — giữ merge state, hỏi user |
 | `--pull` không kèm branch | thiếu input bắt buộc | dừng, báo lỗi tham số, chờ user gọi lại `--pull <branch>` |
-| `glab mr create` 401 / invalid_token | token expired hoặc config sai key | xem `references/vif.md` (debug glab); test token bằng `curl` trước khi quy kết expired |
+| `glab mr create` 401 / invalid_token | token expired hoặc config sai key | test token bằng curl trước khi quy kết expired; kiểm tra config host có port |
 | `glab mr create` "already exists" | MR cho branch đã có | `glab mr list --source-branch <branch>` lấy URL, không tạo mới |
-| `glab mr create` "none of the git remotes correspond to GITLAB_HOST" | default `host:` trong config không khớp remote (mismatch port) | xem `references/vif.md` — host có port |
+| `glab mr create` "none of the git remotes correspond to GITLAB_HOST" | default `host:` trong config không khớp remote (mismatch port) | đồng bộ host trong config với host kèm port của remote |
 | `glab auth status` 401 dù vừa cấp token mới | config có duplicate host entry, token mới nằm dưới key sai | `glab auth login --hostname <host> --token <token>` ghi đè lên key đúng |
 | `gh pr create` báo đã có PR cho branch | PR tồn tại | `gh pr list --head <branch>` lấy URL, không tạo mới |
 | staged có `bin/` `obj/` `node_modules/` | thiếu .gitignore / cruft | `git restore --staged <path>`, thêm vào `.gitignore` |

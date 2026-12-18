@@ -193,7 +193,7 @@ function detectLogin(root: string, pkg: Record<string, unknown> | null): string 
   if (deps['next-auth']) return '/api/auth/callback/credentials';
   const candidates = [
     'app/login/page.tsx', 'app/login/page.ts', 'pages/login.tsx', 'src/pages/login.tsx',
-    'src/app/login/page.tsx', 'app/tms/login/page.tsx',
+    'src/app/login/page.tsx', 'app/demo/login/page.tsx',
   ];
   return candidates.some((rel) => exists(root, rel)) ? '/login' : null;
 }

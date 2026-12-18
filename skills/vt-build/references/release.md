@@ -24,7 +24,7 @@ Repo không có convention mà vẫn tạo `CHANGELOG.md` mới = tự đặt co
 
 ## 2. Viết nội dung release note
 
-Ngôn ngữ: **tiếng Việt** (theo thói quen tài liệu repo vif). Cấu trúc đã dùng tốt:
+Ngôn ngữ: **tiếng Việt** (theo thói quen tài liệu repo). Cấu trúc đã dùng tốt:
 
 ```markdown
 ## Tổng quan

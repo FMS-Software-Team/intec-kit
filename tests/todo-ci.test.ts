@@ -112,7 +112,7 @@ afterEach(() => {
 });
 
 const PR_URL = 'https://github.com/acme/app/pull/12';
-const MR_URL = 'https://git.vietinfo.tech:8443/team/sub/app/-/merge_requests/7';
+const MR_URL = 'https://gitlab.example.com:8443/team/sub/app/-/merge_requests/7';
 
 function baseItem(id: number, overrides: Partial<TodoItem> = {}): TodoItem {
   return {
@@ -212,7 +212,7 @@ describe('parsePrUrl', () => {
 
   it('reads a GitLab merge request URL with a port and nested subgroups', () => {
     expect(parsePrUrl(MR_URL)).toEqual({
-      url: MR_URL, number: 7, provider: 'gitlab', host: 'git.vietinfo.tech', repo: 'team/sub/app',
+      url: MR_URL, number: 7, provider: 'gitlab', host: 'gitlab.example.com', repo: 'team/sub/app',
     });
   });
 
@@ -226,7 +226,7 @@ describe('parsePrUrl', () => {
 
 describe('provider reads', () => {
   const github = { url: PR_URL, number: 12, provider: 'github' as const, host: 'github.com', repo: 'acme/app' };
-  const gitlab = { url: MR_URL, number: 7, provider: 'gitlab' as const, host: 'git.vietinfo.tech', repo: 'team/sub/app' };
+  const gitlab = { url: MR_URL, number: 7, provider: 'gitlab' as const, host: 'gitlab.example.com', repo: 'team/sub/app' };
 
   it('maps a running check run to pending and asks only for the fields it reads', () => {
     const calls: string[][] = [];
@@ -249,7 +249,7 @@ describe('provider reads', () => {
       { name: 'lint', status: 'failed' },
     ]);
     expect(calls[1][1]).toBe('api');
-    expect(calls[1][3]).toBe('git.vietinfo.tech');
+    expect(calls[1][3]).toBe('gitlab.example.com');
     expect(calls[1].join(' ')).toContain('pipelines/77/jobs');
   });
 
@@ -338,7 +338,7 @@ describe('the CI state machine', () => {
 
   it('pending → red on GitLab too, naming the failed job', () => {
     const obs = readGitlabCi(fakeCli({ glab: [glMr('bbb2222', 'failed'), GL_JOBS_RED] }), {
-      url: MR_URL, number: 7, provider: 'gitlab', host: 'git.vietinfo.tech', repo: 'team/sub/app',
+      url: MR_URL, number: 7, provider: 'gitlab', host: 'gitlab.example.com', repo: 'team/sub/app',
     });
     const ev = evaluateCi(doneItem(), obs, now);
     expect(ev.outcome).toBe('red');
@@ -361,7 +361,7 @@ describe('the CI state machine', () => {
 
   it('never greens a GitLab pipeline GitLab itself calls failed, even when every listed job passed', () => {
     const obs = readGitlabCi(fakeCli({ glab: [glMr('bbb2222', 'failed'), GL_JOBS_GREEN] }), {
-      url: MR_URL, number: 7, provider: 'gitlab', host: 'git.vietinfo.tech', repo: 'team/sub/app',
+      url: MR_URL, number: 7, provider: 'gitlab', host: 'gitlab.example.com', repo: 'team/sub/app',
     });
     const ev = evaluateCi(doneItem(), obs, now);
     expect(ev.outcome).toBe('red');
@@ -371,7 +371,7 @@ describe('the CI state machine', () => {
   it('reads a `locked` GitLab MR as open, not closed', () => {
     const obs = readGitlabCi(fakeCli({
       glab: [JSON.stringify({ state: 'locked', draft: false, sha: 'bbb2222', head_pipeline: null })],
-    }), { url: MR_URL, number: 7, provider: 'gitlab', host: 'git.vietinfo.tech', repo: 'team/sub/app' });
+    }), { url: MR_URL, number: 7, provider: 'gitlab', host: 'gitlab.example.com', repo: 'team/sub/app' });
     expect(obs.kind === 'ok' ? obs.prState : null).toBe('open');
   });
 
@@ -576,7 +576,7 @@ describe('the poll pass inside todo run', () => {
   it('polls GitLab with the stored host and reports an MR link', () => {
     seed([baseItem(1, {
       state: 'done',
-      pr: { url: MR_URL, number: 7, provider: 'gitlab', host: 'git.vietinfo.tech', repo: 'team/sub/app' },
+      pr: { url: MR_URL, number: 7, provider: 'gitlab', host: 'gitlab.example.com', repo: 'team/sub/app' },
       ci: { state: 'pending', sha: null, failed: [], checkedAt: null },
     })]);
     const rec = recorder();
@@ -588,7 +588,7 @@ describe('the poll pass inside todo run', () => {
     const greenMessage = rec.sent.find((entry) => entry.text.includes('CI xanh'));
     expect(greenMessage?.text).toContain(`[MR !7](${MR_URL})`);
     expect(calls[1][0]).toBe('glab');
-    expect(calls[1].join(' ')).toContain('--hostname git.vietinfo.tech');
+    expect(calls[1].join(' ')).toContain('--hostname gitlab.example.com');
   });
 
   it('skips todos with no PR, with a preview stack, or already approved/cancelled', () => {

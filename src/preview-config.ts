@@ -153,7 +153,7 @@ function integerInRange(value: unknown, where: string, min: number, max: number,
 
 export function normalizeBasePath(value: unknown, where: string): string {
   if (value === undefined || value === null) return '';
-  if (typeof value !== 'string') throw new PreviewConfigError(`${where} must be a string such as "/tms"`);
+  if (typeof value !== 'string') throw new PreviewConfigError(`${where} must be a string such as "/demo"`);
   const trimmed = value.trim();
   if (!trimmed || trimmed === '/') return '';
   if (!trimmed.startsWith('/')) throw new PreviewConfigError(`${where} must start with "/" (got "${trimmed}")`);

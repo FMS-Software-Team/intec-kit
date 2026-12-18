@@ -22,7 +22,7 @@
 ```mermaid
 flowchart LR
     P0["Phase 0 (2-3 tuần)<br/>Nền tảng & Hợp nhất Todo<br/>Tách todos.ts/server.ts + Lint + Hợp nhất mausbot-orca"]
-    P1["Phase 1 (4-6 tuần)<br/>Verify Khép Kín (Không Coolify)<br/>IK-25a Docker Preview -> IK-26 tms-web -> IK-25b Kanban + Evidence"]
+    P1["Phase 1 (4-6 tuần)<br/>Verify Khép Kín (Không Coolify)<br/>IK-25a Docker Preview -> IK-26 demo-web -> IK-25b Kanban + Evidence"]
     P2["Phase 2 (4-6 tuần)<br/>Vận hành Tin cậy & Giảm Phụ thuộc<br/>Execution/Notify Seam + intec doctor + Telemetry + Bounded CI Fix"]
     P3["Phase 3 (Theo nhu cầu)<br/>Tối ưu hóa Dài hạn<br/>Pin piPackages/Offline, Model Routing, Multi-runner/MicroVM"]
 
@@ -44,7 +44,7 @@ flowchart LR
 - **Mục tiêu:** Hiện thực hóa chuỗi đặc tả đã hoạch định trong [docs/specs/README.md](specs/README.md): loại bỏ hoàn toàn Coolify, để AI tester và PO tự verify trực tiếp qua UI/API từ bản build Docker độc lập, đồng thời giảm thời gian PO đọc diff thủ công bằng gói bằng chứng tự động.
 - **Phạm vi chính:**
   - **IK-25a:** Docker Preview tự build (`git archive`), giới hạn RAM qua `intec-preview.slice` (10 GB), proxy Caddy HTTPS + basic auth `0600`, AI tester + `verdict.md` + `x-intec-image-digest`.
-  - **IK-26:** Thí điểm thực tế trên `tms-web` (đo thời gian build, đĩa, probe read-only DB).
+  - **IK-26:** Thí điểm thực tế trên `demo-web` (đo thời gian build, đĩa, probe read-only DB).
   - **IK-25b:** Bảng Kanban 7 cột, màn Queue và panel Capacity hiển thị `intec-preview.slice` trên `intec web`.
   - **PR Evidence Bundle:** Tổng hợp link preview (không kèm credential), digest image, kết quả verify và tóm tắt review 2 phiên vào mỗi PR/thông báo duyệt.
 - **Kết quả đo được:** Todo có giao diện/API hoàn thành trọn vòng `ready → running → preview → review agreed → PR Ready` mà PO chỉ cần đối chiếu Evidence Bundle và link preview một lần cuối; 0 phụ thuộc vào Coolify.

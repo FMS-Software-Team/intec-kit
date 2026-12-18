@@ -40,7 +40,7 @@ beforeEach(() => {
     cli: '/opt/intec-kit/dist/cli.js',
     port: 4317,
     host: '127.0.0.1',
-    user: 'BOX\\vif',
+    user: 'BOX\\dev',
   });
 });
 
@@ -80,7 +80,7 @@ describe('rendered service files', () => {
     expect(xml).toContain('<Hidden>true</Hidden>');
     expect(xml).toContain('<Command>/usr/bin/node</Command>');
     expect(xml).toContain('web --port 4317 --host 127.0.0.1');
-    expect(xml).toContain('BOX\\vif');
+    expect(xml).toContain('BOX\\dev');
     expect(portable(xml)).toMatchSnapshot();
   });
 
@@ -402,7 +402,7 @@ describe('public hosts in the service file', () => {
       port: 4317,
       host: '127.0.0.1',
       publicHosts: ['intec.example.com', 'intec.example.com:8443'],
-      user: 'BOX\\vif',
+      user: 'BOX\\dev',
     });
     const args = 'web --port 4317 --host 127.0.0.1 --public-host intec.example.com --public-host intec.example.com:8443';
     expect(renderSystemdUnit(withHosts)).toContain(`ExecStart=/usr/bin/node /opt/intec-kit/dist/cli.js ${args}`);

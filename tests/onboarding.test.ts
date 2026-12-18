@@ -32,13 +32,13 @@ function writeWebAppRepo(opts: { withMongo?: boolean; withSubmodule?: boolean; w
   }
   fs.writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({ name: 'sample-web', dependencies: deps, scripts }));
   fs.writeFileSync(path.join(repoDir, 'Dockerfile'), 'FROM node:22-alpine\nEXPOSE 4700\n');
-  fs.writeFileSync(path.join(repoDir, 'next.config.ts'), 'export default { basePath: "/tms" };\n');
+  fs.writeFileSync(path.join(repoDir, 'next.config.ts'), 'export default { basePath: "/demo" };\n');
   fs.writeFileSync(path.join(repoDir, 'middleware.ts'), 'export function middleware(req) { const tenant = req.headers.get("host").split(".")[0]; }\n');
   fs.writeFileSync(
     path.join(repoDir, '.env.example'),
     [
-      'GRPC_HOST=tms-be:50051',
-      ...(opts.withMongo ? ['MONGO_URI=mongodb://example/tms'] : []),
+      'GRPC_HOST=demo-be:50051',
+      ...(opts.withMongo ? ['MONGO_URI=mongodb://example/demo'] : []),
     ].join('\n'),
   );
   if (opts.withSubmodule) {
@@ -56,22 +56,22 @@ describe('onboarding planner (AC-48)', () => {
 
     const plan = planPreviewOnboarding(repoDir, {
       home,
-      tenantHostPrefix: 'intectest',
+      tenantHostPrefix: 'demotest',
       previewDomain: '192.168.1.10.sslip.io',
-      backendNetwork: 'tms_application_default',
+      backendNetwork: 'demo_application_default',
       sliceCgroupPath: sliceMissingPath,
     });
 
     expect(plan.decision).toBe('ok');
     expect(plan.facts.port).toBe(4700);
-    expect(plan.facts.basePath).toBe('/tms');
-    expect(plan.facts.healthPath).toBe('/tms');
+    expect(plan.facts.basePath).toBe('/demo');
+    expect(plan.facts.healthPath).toBe('/demo');
     expect(plan.facts.multiTenantByHost).toBe(true);
     expect(plan.facts.submodules).toEqual([{ name: 'proto', path: 'proto' }]);
     expect(plan.facts.lintScripts.scripts).toEqual(['lint', 'typecheck']);
     expect(plan.slice.status).toBe('none');
     expect(plan.preview.submodules).toBe('archive');
-    expect(plan.preview.backendNetwork).toBe('tms_application_default');
+    expect(plan.preview.backendNetwork).toBe('demo_application_default');
 
     const rendered = renderPreviewPlan(plan);
     expect(rendered).toContain('port 4700');
@@ -103,7 +103,7 @@ describe('onboarding planner (AC-48)', () => {
 
     // Writable admin Mongo user in envFile refused
     const envFile = path.join(home, 'ro.env');
-    fs.writeFileSync(envFile, 'MONGO_RO_URI=mongodb+srv://admin:pw@cluster.example/tms\n', { mode: 0o600 });
+    fs.writeFileSync(envFile, 'MONGO_RO_URI=mongodb+srv://admin:pw@cluster.example/demo\n', { mode: 0o600 });
     const adminMongo = planPreviewOnboarding(repoDir, {
       home,
       mongoReadOnlyUriEnv: 'MONGO_RO_URI',

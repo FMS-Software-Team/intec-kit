@@ -91,7 +91,7 @@ Cơ chế duy nhất là CLI của watcher, chạy bằng shell tool của bot:
 ```bash
 mausbot-orca submit \
   --thread "$OMB_THREAD_ID" \
-  --project tms --agent claude \
+  --project demo --agent claude \
   --request-id "$(printf '%s' "$OMB_THREAD_ID:$SPEC_HASH" | sha256sum | cut -c1-16)" \
   --spec-file -
 ```
@@ -209,9 +209,9 @@ Registry trong config mausbot, không suy đoán từ chat:
 ```json
 {
   "projects": {
-    "tms":  {"repo": "id:repo_123", "path": "/home/vif/tuan-vu/tms", "agent": "claude",
+    "demo":  {"repo": "id:repo_123", "path": "/home/dev/projects/api", "agent": "claude",
              "base_branch": "develop", "setup": "run", "check": "pnpm test --filter api"},
-    "hrm":  {"repo": "id:repo_456", "path": "/home/vif/vif/dt/duongthuy", "agent": "codex",
+    "hrm":  {"repo": "id:repo_456", "path": "/home/dev/projects/sample-web", "agent": "codex",
              "setup": "skip", "check": "pnpm -w typecheck"}
   },
   "defaults": {"max_attempts": 2, "wait_timeout_ms": 30000}

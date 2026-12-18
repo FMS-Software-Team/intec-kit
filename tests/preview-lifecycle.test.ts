@@ -41,7 +41,7 @@ afterEach(() => {
 function makeItem(overrides: Partial<TodoItemWithPreview> = {}): TodoItemWithPreview {
   return {
     id: 116,
-    projects: ['tms-web'],
+    projects: ['demo-web'],
     agent: 'pi',
     model: 'litellm/default',
     effort: null,
@@ -155,7 +155,7 @@ describe('preview-lifecycle (AC-23, AC-24, AC-25, GAP-10)', () => {
         items: [
           {
             id: 201,
-            projects: ['tms-web'],
+            projects: ['demo-web'],
             agent: 'pi',
             model: null,
             effort: null,
@@ -364,7 +364,7 @@ describe('loadTodosTolerant keeps what the store keeps', () => {
   const todosFile = () => path.join(home, '.config', 'intec', 'todos.yaml');
   const fullItem = (id: number, extra: Record<string, unknown> = {}) => ({
     id,
-    projects: ['tms-web'],
+    projects: ['demo-web'],
     agent: 'pi',
     model: null,
     effort: null,
@@ -403,7 +403,7 @@ describe('loadTodosTolerant keeps what the store keeps', () => {
       maxParallel: 3,
       defaults: { agent: 'pi', model: null, effort: null, skill: 'ak-cook', notifyThread: 'chat-1' },
       timer: { intervalSeconds: 120, window: '08:00-18:00' },
-      paused: { projects: ['tms-web'] },
+      paused: { projects: ['demo-web'] },
       items: [fullItem(1), fullItem(2, { state: 'running', skill: 'ak-cook --fast' })],
     }));
     const strict = loadTodos(home);

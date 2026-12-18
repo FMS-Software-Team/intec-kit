@@ -55,7 +55,7 @@ export interface TodoPr {
   url: string;
   number: number;
   provider: 'github' | 'gitlab';
-  /** Hostname the provider CLI queries: `github.com` or a GitLab host such as `git.vietinfo.tech`. */
+  /** Hostname the provider CLI queries: `github.com` or a GitLab host such as `gitlab.example.com`. */
   host: string;
   /** `owner/repo` on GitHub; the project path (subgroups included) on GitLab. */
   repo: string;

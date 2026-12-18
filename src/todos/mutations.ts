@@ -42,7 +42,7 @@ export function slugify(text: string): string {
 
 /**
  * A brief often opens with a ticket link, so a name taken from the first line reads like
- * `https-vtxsolution-atlassian-net-browse-cb-46`. These shapes carry no intent.
+ * `https-example-atlassian-net-browse-cb-46`. These shapes carry no intent.
  */
 const JUNK_LINE_PATTERNS: readonly RegExp[] = [
   // A bare URL, optionally wrapped in angle brackets or a markdown autolink.

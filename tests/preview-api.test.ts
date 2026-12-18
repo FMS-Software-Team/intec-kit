@@ -68,7 +68,7 @@ function fakeOrca(): OrcaRun {
 }
 
 function seedRegistryAndQueue(): void {
-  const repoDir = path.join(home, 'repos', 'tms-web');
+  const repoDir = path.join(home, 'repos', 'demo-web');
   const legacyDir = path.join(home, 'repos', 'be');
   fs.mkdirSync(repoDir, { recursive: true });
   fs.mkdirSync(legacyDir, { recursive: true });
@@ -79,14 +79,14 @@ function seedRegistryAndQueue(): void {
       version: 1,
       sessions: [
         {
-          name: 'tms-web',
+          name: 'demo-web',
           cwd: repoDir,
           role: 'dev',
           preview: {
             previewBaseDomain: '10.0.0.5.sslip.io',
             proxyPort: 9543,
-            backendNetwork: 'tms_application_default',
-            testBackend: 'tms-be',
+            backendNetwork: 'demo_application_default',
+            testBackend: 'demo-be',
           },
         },
         {
@@ -105,10 +105,10 @@ function seedRegistryAndQueue(): void {
     path.join(worktree116, 'plans', 'reports', 'verdict.md'),
     [
       'todo: 116',
-      'project: tms-web',
+      'project: demo-web',
       'branch: feat/116',
       'tested_sha: abc123',
-      'preview_host: tms-web.t116.10.0.0.5.sslip.io',
+      'preview_host: demo-web.t116.10.0.0.5.sslip.io',
       'image_digest: sha256:digest116',
       'context_digest: sha256:ctx116',
       'round: 1/3',
@@ -136,7 +136,7 @@ function seedRegistryAndQueue(): void {
 
   const previewItem: TodoItemWithPreview = {
     id: 116,
-    projects: ['tms-web'],
+    projects: ['demo-web'],
     agent: 'pi',
     model: 'litellm/m',
     effort: null,
@@ -156,8 +156,8 @@ function seedRegistryAndQueue(): void {
       round: 1,
       blockedReason: 'test-fail',
       blockedMessage: 'exhausted test rounds',
-      previewHost: 'tms-web.t116.10.0.0.5.sslip.io',
-      previewUrl: 'https://intec-preview:supersecret@tms-web.t116.10.0.0.5.sslip.io:9543',
+      previewHost: 'demo-web.t116.10.0.0.5.sslip.io',
+      previewUrl: 'https://intec-preview:supersecret@demo-web.t116.10.0.0.5.sslip.io:9543',
       imageDigest: 'sha256:digest116',
       contextDigest: 'sha256:ctx116',
       envFingerprint: '0123456789abcdef',
@@ -168,7 +168,7 @@ function seedRegistryAndQueue(): void {
 
   const queuedItem: TodoItemWithPreview = {
     id: 117,
-    projects: ['tms-web'],
+    projects: ['demo-web'],
     agent: 'pi',
     model: 'litellm/m',
     effort: null,
@@ -265,7 +265,7 @@ describe('preview HTTP API, AX parity, compatibility, and hygiene', () => {
     // Basic auth password must never appear in /api/todos
     expect(JSON.stringify(todosBody)).not.toContain(creds.password);
     expect(JSON.stringify(todosBody)).not.toContain('supersecret');
-    expect(todosBody.items[0].previewUrl).toBe('https://tms-web.t116.10.0.0.5.sslip.io:9543');
+    expect(todosBody.items[0].previewUrl).toBe('https://demo-web.t116.10.0.0.5.sslip.io:9543');
 
     // GET /api/capacity
     const capRes = await authed(handle, '/api/capacity');
@@ -301,7 +301,7 @@ describe('preview HTTP API, AX parity, compatibility, and hygiene', () => {
       ok: true,
       username: creds.username,
       password: creds.password,
-      previewUrl: 'https://tms-web.t116.10.0.0.5.sslip.io:9543',
+      previewUrl: 'https://demo-web.t116.10.0.0.5.sslip.io:9543',
     });
 
     // POST /api/queue/pause & /resume (with GAP-13 error on invalid project)
@@ -316,15 +316,15 @@ describe('preview HTTP API, AX parity, compatibility, and hygiene', () => {
     const pauseRes = await authed(handle, '/api/queue/pause', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ project: 'tms-web' }),
+      body: JSON.stringify({ project: 'demo-web' }),
     });
     expect(pauseRes.status).toBe(200);
-    expect(await pauseRes.json()).toMatchObject({ schemaVersion: '1', ok: true, paused: { projects: ['tms-web'] } });
+    expect(await pauseRes.json()).toMatchObject({ schemaVersion: '1', ok: true, paused: { projects: ['demo-web'] } });
 
     const resumeRes = await authed(handle, '/api/queue/resume', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ project: 'tms-web' }),
+      body: JSON.stringify({ project: 'demo-web' }),
     });
     expect(resumeRes.status).toBe(200);
     expect(await resumeRes.json()).toMatchObject({ schemaVersion: '1', ok: true, paused: {} });
@@ -378,7 +378,7 @@ describe('preview HTTP API, AX parity, compatibility, and hygiene', () => {
 
     const mdTodo = await (await authed(handle, '/api/todos/116.md')).text();
     expect(mdTodo).toContain('#116');
-    expect(mdTodo).toContain('tms-web');
+    expect(mdTodo).toContain('demo-web');
 
     const mdState = await (await authed(handle, '/api/state.md')).text();
     expect(mdState).toContain('#116');

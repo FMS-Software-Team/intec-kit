@@ -680,8 +680,8 @@ export function previewDigestOf(container: StackContainer): string | null {
   return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
 }
 
-/** Names a QA stack is built with: `qa-dt15-1`, `qa-cb1-db`, `fms-demo-pg`, `engstack-api`. */
-export const SUSPECT_NAME_RE = /^(qa|engstack|fms-demo|fms-test)[-_]/i;
+/** Names a QA stack is built with: `qa-dt15-1`, `qa-cb1-db`, `demo-app-pg`, `engstack-api`. */
+export const SUSPECT_NAME_RE = /^(qa|engstack|demo-app|test-app)[-_]/i;
 
 /**
  * Read-only list for a person: containers whose name looks like a QA stack but that carry no

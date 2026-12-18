@@ -57,13 +57,13 @@ beforeEach(() => {
   fs.mkdirSync(path.dirname(registryPath(home)), { recursive: true });
   fs.writeFileSync(registryPath(home), YAML.stringify({
     version: 1,
-    sessions: [{ name: 'tms-web', cwd: path.join(home, 'tms-web'), role: 'dev' }],
+    sessions: [{ name: 'demo-web', cwd: path.join(home, 'demo-web'), role: 'dev' }],
   }));
 
   const items: TodoItemWithPreview[] = [
     {
       id: 1,
-      projects: ['tms-web'],
+      projects: ['demo-web'],
       agent: 'pi',
       model: null,
       effort: null,
@@ -80,7 +80,7 @@ beforeEach(() => {
     },
     {
       id: 2,
-      projects: ['tms-web'],
+      projects: ['demo-web'],
       agent: 'pi',
       model: null,
       effort: null,
@@ -115,7 +115,7 @@ describe('queue ETA p50 threshold (<5 vs >=5 samples)', () => {
   it('returns null etaSec and renders "—" when fewer than 5 build samples exist', () => {
     for (let i = 0; i < 4; i += 1) {
       recordBuildDuration(home, {
-        project: 'tms-web',
+        project: 'demo-web',
         todoId: 1,
         round: i + 1,
         durationSec: 120 + i * 10,
@@ -131,7 +131,7 @@ describe('queue ETA p50 threshold (<5 vs >=5 samples)', () => {
     const secs = [60, 120, 180, 240, 300];
     secs.forEach((durationSec, idx) => {
       recordBuildDuration(home, {
-        project: 'tms-web',
+        project: 'demo-web',
         todoId: 1,
         round: idx + 1,
         durationSec,
@@ -158,13 +158,13 @@ describe('queue pause/resume/priority HTTP & AX endpoints', () => {
     const pauseRes = await fetch(`http://127.0.0.1:${server.port}/api/queue/pause`, {
       method: 'POST',
       headers: { cookie, 'content-type': 'application/json' },
-      body: JSON.stringify({ project: 'tms-web' }),
+      body: JSON.stringify({ project: 'demo-web' }),
     });
     expect(pauseRes.status).toBe(200);
     expect(await pauseRes.json()).toEqual({
       schemaVersion: '1',
       ok: true,
-      paused: { projects: ['tms-web'] },
+      paused: { projects: ['demo-web'] },
     });
 
     const prioRes = await fetch(`http://127.0.0.1:${server.port}/api/todos/2/priority`, {
@@ -188,7 +188,7 @@ describe('queue pause/resume/priority HTTP & AX endpoints', () => {
     const resumeRes = await fetch(`http://127.0.0.1:${server.port}/api/queue/resume`, {
       method: 'POST',
       headers: { cookie, 'content-type': 'application/json' },
-      body: JSON.stringify({ project: 'tms-web' }),
+      body: JSON.stringify({ project: 'demo-web' }),
     });
     expect(resumeRes.status).toBe(200);
     expect(await resumeRes.json()).toEqual({
@@ -201,21 +201,21 @@ describe('queue pause/resume/priority HTTP & AX endpoints', () => {
   it('handles capacity 75%/90% alerts, degraded slice state, dead container null-safety, and ?view=capacity&format=md', async () => {
     const now = Date.now();
     const collector = new PreviewStatsCollector();
-    collector.recordSample(1, 'intec-preview-tms-1', {
+    collector.recordSample(1, 'intec-preview-demo-1', {
       at: now,
       cpuPct: 85,
       memoryBytes: 800 * 1024 * 1024,
       memoryLimitBytes: 1024 * 1024 * 1024,
       diskDeltaBytes: 120 * 1024 * 1024,
     }, now);
-    collector.recordSample(2, 'intec-preview-tms-2', {
+    collector.recordSample(2, 'intec-preview-demo-2', {
       at: now,
       cpuPct: 95,
       memoryBytes: 950 * 1024 * 1024,
       memoryLimitBytes: 1024 * 1024 * 1024,
       diskDeltaBytes: 64 * 1024 * 1024,
     }, now);
-    collector.recordSample(2, 'intec-preview-tms-2', null, now);
+    collector.recordSample(2, 'intec-preview-demo-2', null, now);
 
     const base: CapacityPayload = {
       schemaVersion: '1',
