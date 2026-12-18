@@ -121,7 +121,7 @@ export interface WorktreeRemoval {
 /** Orca's answer when the worktree was already removed by hand or pruned. */
 function isWorktreeNotFound(parsed: Record<string, unknown>, message: string): boolean {
   const code = text(obj(parsed.error).code);
-  return code === 'worktree_not_found' || /^worktree not found\b/i.test(message);
+  return code === 'worktree_not_found' || /worktree not found\b/i.test(message);
 }
 
 /**
@@ -231,6 +231,9 @@ export function removeWorktree(
       if (reply) return reply;
     }
     const error = output.stderr || output.message;
+    if (/worktree not found\b/i.test(error)) {
+      return { ok: true, branchDeleteOutcome: null, uncommitted: false, missing: true, error: null };
+    }
     return { ok: false, branchDeleteOutcome: null, uncommitted: isDirtyWorktreeRefusal(error), error };
   }
 }

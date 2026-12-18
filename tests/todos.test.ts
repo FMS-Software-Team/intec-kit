@@ -701,6 +701,24 @@ describe('close a finished todo', () => {
     expect(closed.item.error).toBe('dirty');
   });
 
+  it('cleans the preview resources when a partial close left a preview todo without its main worktree', () => {
+    let execs = 0;
+    const docker = { exec: () => { execs += 1; return { ok: true, code: 0, stdout: '', stderr: '' }; } };
+    seed([baseItem(1, {
+      state: 'blocked', error: 'dirty', worktreePath: wt('main'), orphanWorktrees: [wt('old')],
+      preview: { ...blankPreviewData(1), phase: 'blocked', blockedReason: 'infrastructure', previewUrl: 'http://localhost:1' },
+    })]);
+    const partial = closeTodo(home, 1, {
+      run: fakeRemove([], (p) => (p === wt('old') ? 'Worktree has uncommitted or untracked changes.' : null)),
+      docker,
+    });
+    expect(partial.item.worktreePath).toBeNull();
+    expect(partial.item.preview?.previewUrl).toBe('http://localhost:1');
+    const retried = retryTodo(home, 1, { docker });
+    expect(retried.preview).toBeUndefined();
+    expect(execs).toBeGreaterThan(0);
+  });
+
   it('roundtrips orphanWorktrees through todos.yaml', () => {
     seed([baseItem(1, { state: 'failed', orphanWorktrees: [wt('old')] }), baseItem(2, { state: 'failed' })]);
     const loaded = loadTodos(home);
@@ -779,6 +797,10 @@ describe('close a finished todo', () => {
     expect(dirty).toMatchObject({ ok: false, uncommitted: true });
     const other = parseWorktreeRemoval(JSON.stringify({ ok: false, error: { code: 'worktree_not_found', message: 'no such worktree' } }));
     expect(other).toMatchObject({ ok: true, missing: true, uncommitted: false });
+    const otherText = parseWorktreeRemoval(JSON.stringify({ ok: false, error: { code: 'runtime_error', message: 'Error: worktree not found' } }));
+    expect(otherText).toMatchObject({ ok: true, missing: true, uncommitted: false });
+    const plainMissing = Object.assign(new Error('Command failed: fake-orca worktree rm\nError: worktree not found'), { stderr: 'Error: worktree not found\n' });
+    expect(removeWorktree('fake-orca', () => { throw plainMissing; }, wt('y'))).toMatchObject({ ok: true, missing: true });
     // A thrown command keeps only the reason, never the `Command failed: …` line execFileSync adds.
     const thrown = Object.assign(
       new Error('Command failed: fake-orca worktree rm\nWorktree has uncommitted or untracked changes.'),

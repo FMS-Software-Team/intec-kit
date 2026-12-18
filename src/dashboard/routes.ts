@@ -322,7 +322,7 @@ export function createRequestHandler(ctx: RouterContext): (req: http.IncomingMes
           res,
           409,
           "CONFLICT",
-          `close: ${result.failed.length} worktree chưa xoá — ${result.failed.map((f) => `${f.path}: ${f.error}`).join('; ')}`,
+          `close: ${result.failed.length}/${result.removed.length + result.failed.length} worktree chưa xoá — ${result.failed.map((f) => `${f.path}: ${f.error}`).join('; ')}`,
           {
             removed: result.removed,
             failed: result.failed,

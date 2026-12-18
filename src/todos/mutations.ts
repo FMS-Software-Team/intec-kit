@@ -471,6 +471,7 @@ function requeueBlockedPreviewTodo(
   queue: TodoQueue,
   item: TodoItemWithPreview,
   actor: PreviewActor,
+  docker?: DockerPreviewRunner,
 ): TodoItem {
   const from = projectPreviewState(item, queue);
   transitionPreviewState({
@@ -489,6 +490,10 @@ function requeueBlockedPreviewTodo(
     delete item.preview.keepUntil;
     delete item.preview.workerPid;
     if (!item.worktreePath) {
+      // A partial close may have removed the worktree while a failed one kept the preview;
+      // dropping the preview now would strand its worker and containers.
+      killPreviewWorker(home, item, docker);
+      cleanupPreviewResources(home, item, docker, undefined, (o) => removeProxyRoute(o));
       item.preview = undefined;
     }
   }
@@ -502,12 +507,12 @@ function requeueBlockedPreviewTodo(
 }
 
 /** A retry starts a fresh launch, so the previous worktree pointers are dropped (except preview blocked). */
-export function retryTodo(home: string, id: number, opts: { actor?: PreviewActor } = {}): TodoItem {
+export function retryTodo(home: string, id: number, opts: { actor?: PreviewActor; docker?: DockerPreviewRunner } = {}): TodoItem {
   return withLock(home, () => {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id) as TodoItemWithPreview;
     if (item.preview && item.state === 'blocked') {
-      return requeueBlockedPreviewTodo(home, queue, item, opts.actor ?? 'cli');
+      return requeueBlockedPreviewTodo(home, queue, item, opts.actor ?? 'cli', opts.docker);
     }
     if (item.state !== 'failed') throw new Error(`todo #${id} is ${item.state}; only a failed todo can be retried`);
     detachWorktrees(item);
@@ -535,13 +540,13 @@ export function retryTodo(home: string, id: number, opts: { actor?: PreviewActor
   });
 }
 
-export function unblockTodo(home: string, id: number, opts: { actor?: PreviewActor } = {}): TodoItem {
+export function unblockTodo(home: string, id: number, opts: { actor?: PreviewActor; docker?: DockerPreviewRunner } = {}): TodoItem {
   return withLock(home, () => {
     const queue = loadTodos(home);
     const item = requireTodo(queue, id) as TodoItemWithPreview;
     if (item.state !== 'blocked') throw new Error(`todo #${id} is ${item.state}; only a blocked todo can be unblocked`);
     if (item.preview) {
-      return requeueBlockedPreviewTodo(home, queue, item, opts.actor ?? 'cli');
+      return requeueBlockedPreviewTodo(home, queue, item, opts.actor ?? 'cli', opts.docker);
     }
     // The next dispatch creates a new worktree, so the old one becomes an orphan for close.
     detachWorktrees(item);
